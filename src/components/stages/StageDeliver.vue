@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -17,7 +17,7 @@ import {
 import { useRouter } from 'vue-router'
 import FieldRow from '@/components/FieldRow.vue'
 import { fieldHint, fieldLabel } from '@/domain/fieldLabels'
-import { deliveryFields, hasCjkOutsideD, langOf } from '@/domain/lang'
+import { hasCjkOutsideD, langOf, type Lang } from '@/domain/lang'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
@@ -181,6 +181,8 @@ const {
   films,
   redoing,
   redoFilm,
+  keepFilm,
+  clips,
   latestJob,
   latestBusy,
   rebuildable,
@@ -312,19 +314,14 @@ const views = computed(() => {
 const active = computed(() => views.value[activeSegment.value] ?? null)
 
 /**
- * 交付看的那一份：跟着工作语言走（见 `domain/lang` 的 deliveryFields）。
+ * 英文终稿已经就绪的段数（英文侧有任意内容就算翻过）。
  *
- * 以前这里是「英文有内容就用英文」，不看 workLanguage —— 中文工作稿模式下
- * 页面显示英文终稿、门禁看的却是中文那份，于是「字段明明填着，却报 21 处为空」。
- * 现在显示 / 门禁 / 打包 / 导出都走同一个函数，不存在两套说法。
+ * 跑片提交的是英文（见 `domain/packInput` 的 promptFields），所以"还差几段"
+ * 是交付页最该盯的数字 —— 缺的那几段会静默回退中文，跑出来和预期不一样。
  */
-function finalFieldsOf(v: SegmentView | null): Record<string, string> {
-  if (!v) return {}
-  return v.delivery
-}
-
-/** 是否已经切到英文终稿（阶段⑤ 完成） */
-const finalMode = computed(() => settings.value.workLanguage === 'en')
+const enReadyCount = computed(
+  () => views.value.filter((v) => Object.values(v.fieldsEn ?? {}).some((x) => (x ?? '').trim())).length
+)
 
 /** 模型字段基于旧内容生成、现在已不可信的段数 */
 const staleCount = computed(() => views.value.filter((v) => v.stale).length)
@@ -370,13 +367,18 @@ const orphanCount = computed(() => {
 /** 缺场景/说话人绑定的片段：组合时被跳过（或带着校验错误进组），交付前必须补上 */
 const unboundCount = computed(() => list.value.filter((b) => !isComposable(b)).length)
 
-/** 还在中文工作稿里、但已经混进英文的字段（本地化没做干净的信号） */
+/**
+ * 英文终稿里残留中文的字段（本地化没做干净的信号）。
+ *
+ * 只看英文侧，不看"当前工作语言是哪边"——双栏之后英文侧一直在屏上，
+ * 它脏没脏跟语言开关无关；而中文侧本来就该是中文，不算问题。
+ */
 const cjkFields = computed(() => {
   const out: string[] = []
-  if (!finalMode.value) return out
   for (const v of views.value) {
+    const en = v.fieldsEn ?? {}
     for (const f of project.fieldSchema) {
-      if (hasCjkOutsideD(finalFieldsOf(v)[f.key])) out.push(`${f.key}@${v.group.id}`)
+      if (hasCjkOutsideD(en[f.key])) out.push(`${f.key}@${v.group.id}`)
     }
   }
   return out
@@ -428,7 +430,8 @@ const fieldNav = computed<SectionNavItem[]>(() => {
       const empty = !fieldValue(f.key).trim()
       out.push({
         id: `dl-f-${f.key}`,
-        label: f.label || f.key,
+        // 目录是给人扫的，不是给导出对的：用中文名，英文 key 留在字段的悬停浮层里
+        label: fieldLabel(f) || f.key,
         hint: empty ? '空' : undefined,
         tone: empty ? 'err' : 'default'
       })
@@ -674,9 +677,58 @@ async function copyExportDir() {
 /** 整片弹窗 */
 const showFilm = ref(false)
 
+/* ------------------------------------------------------------------ *
+ * 成片留档：剧本台本地那一份
+ *
+ * ComfyUI 的 output 与缓存都不归剧本台管，清了就没了。留档把成片收进
+ * 项目自己的 assets 目录（打包项目会一起带走），交付页这里只是它的入口。
+ * ------------------------------------------------------------------ */
+
+const showClips = ref(false)
+
+function openClips() {
+  showClips.value = true
+  const pid = project.currentId
+  if (pid) void clips.load(pid)
+}
+
+/** 字节数说人话：整片动辄几百兆，看 "123456789" 判断不出什么 */
+function clipSize(bytes: number): string {
+  if (!bytes) return '—'
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+async function removeClip(key: string, label: string) {
+  const pid = project.currentId
+  if (!pid) return
+  try {
+    await clips.remove(pid, key)
+    message.success(`已删掉「${label}」这份留档（ComfyUI 上的原件没动）`)
+  } catch (err) {
+    message.error(`删除失败：${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// 切集要换一份留档清单：同一个组件实例会一直挂着，不跟着项目走就会串台
+watch(
+  () => project.currentId,
+  (pid) => {
+    if (pid) void clips.load(pid)
+  },
+  { immediate: true }
+)
+
 /** 段字段的权威值（终稿那一份） */
+/**
+ * 这个字段"算不算有内容"：两侧任一有字就算。
+ *
+ * 双栏之后不能再只看当前工作语言那一侧 —— 英文翻好了、中文没写（或反过来）
+ * 都是正常状态，只按一侧判空会把它们标成"空的"。
+ */
 function fieldValue(key: string): string {
-  return finalFieldsOf(active.value)[key] ?? ''
+  return sideText(key, 'zh') || sideText(key, 'en')
 }
 
 /* ------------------------------------------------------------------ *
@@ -695,26 +747,34 @@ interface FieldDraft {
 }
 
 const drafts = ref<Record<string, FieldDraft>>({})
-const draftKey = (groupId: ID, key: string) => `${groupId}|${key}`
+/*
+ * 草稿键带上语言：`段 | zh|en | 字段`。
+ *
+ * 双栏之后同一个字段在屏上同时有两格，只按「段|字段」存会让两侧互相覆盖 ——
+ * 在英文格里打一个字，中文格跟着变，提交时还会把两边写成同一份。
+ */
+const draftKey = (groupId: ID, key: string, lang: Lang) => `${groupId}|${lang}|${key}`
 
-/** 库里的权威值（不是草稿） */
-function libValue(key: string): string {
-  return finalFieldsOf(active.value)[key] ?? ''
+/** 库里某一侧的权威值（不是草稿）。zh = 中文工作稿，en = 英文终稿 */
+function libValue(key: string, lang: Lang): string {
+  const v = active.value
+  if (!v) return ''
+  const side = lang === 'en' ? v.fieldsEn : v.fields
+  return side?.[key] ?? ''
 }
 
-function draftOf(groupId: ID, key: string): string {
-  const k = draftKey(groupId, key)
-  const d = drafts.value[k]
+function draftOf(groupId: ID, key: string, lang: Lang): string {
+  const d = drafts.value[draftKey(groupId, key, lang)]
   if (d) return d.value
-  return libValue(key)
+  return libValue(key, lang)
 }
 
-function onDraft(groupId: ID, key: string, value: string) {
-  const k = draftKey(groupId, key)
+function onDraft(groupId: ID, key: string, lang: Lang, value: string) {
+  const k = draftKey(groupId, key, lang)
   const prev = drafts.value[k]
   drafts.value = {
     ...drafts.value,
-    [k]: { value, base: prev?.base ?? libValue(key) }
+    [k]: { value, base: prev?.base ?? libValue(key, lang) }
   }
 }
 
@@ -722,23 +782,23 @@ function onDraft(groupId: ID, key: string, value: string) {
  * 这个字段是否有"别人先改了"的冲突：
  * 我动过它（value ≠ base），而库里的值也变了（≠ base 且 ≠ 我的输入）。
  */
-function draftConflict(groupId: ID, key: string): boolean {
-  const d = drafts.value[draftKey(groupId, key)]
+function draftConflict(groupId: ID, key: string, lang: Lang): boolean {
+  const d = drafts.value[draftKey(groupId, key, lang)]
   if (!d || d.value === d.base) return false
-  const lib = libValue(key)
+  const lib = libValue(key, lang)
   return lib !== d.base && lib !== d.value
 }
 
 /** 放弃自己的输入，换成库里（别处写入）的值 */
-function adoptLibValue(groupId: ID, key: string) {
-  const k = draftKey(groupId, key)
+function adoptLibValue(groupId: ID, key: string, lang: Lang) {
+  const k = draftKey(groupId, key, lang)
   const next = { ...drafts.value }
   delete next[k]
   drafts.value = next
 }
 
-async function commitField(groupId: ID, key: string) {
-  const k = draftKey(groupId, key)
+async function commitField(groupId: ID, key: string, lang: Lang) {
+  const k = draftKey(groupId, key, lang)
   const d = drafts.value[k]
   if (!d) return
   const next = { ...drafts.value }
@@ -748,17 +808,18 @@ async function commitField(groupId: ID, key: string) {
   const pid = project.currentId
   if (!pid) return
 
-  const lib = libValue(key)
+  const lib = libValue(key, lang)
   // 值没变就没有写库的必要（也避免无谓地把别人的改动时间戳刷掉）
   if (d.value === lib) return
   const conflicted = d.value !== d.base && lib !== d.base
 
   /*
-   * 写到**当前工作语言**那一侧：中文工作稿模式下写 zh、英文终稿模式下写 en。
-   * 以前 summary 写死 'en'，中文工作稿里点一次「AI 写」就把英文终稿覆盖成中文，
-   * 而且页面上还看不出变化（显示的是另一侧）。
+   * 写到**这一格对应的那一侧**：中文格写 zh、英文格写 en。
+   *
+   * 原来是"写当前工作语言那一侧"—— 双栏之后这条规则会变成：在英文格里改，
+   * 却把中文稿覆盖了，而且界面上看不出任何变化（改的是看不见的另一侧）。
    */
-  const side = langOf(settings.value)
+  const side = lang
   if (key === 'summary') await assembly.setSummary(pid, groupId, d.value, side)
   else await assembly.setField(pid, groupId, key, d.value, side)
 
@@ -777,7 +838,9 @@ async function commitAll() {
   const prefix = `${v.group.id}|`
   const pending = Object.keys(drafts.value).filter((k) => k.startsWith(prefix))
   for (const k of pending) {
-    await commitField(v.group.id, k.slice(prefix.length))
+    // 键是 `段 | 语言 | 字段`，这里只剥掉段号，语言和字段名都得带回去
+    const [lang, key] = k.slice(prefix.length).split('|')
+    await commitField(v.group.id, key, (lang as Lang) ?? 'zh')
   }
 }
 
@@ -802,6 +865,7 @@ watch(
 
 /** 切项目 / 离开工作台会把组件卸载掉，草稿得抢在之前发出去 */
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', autosizeAll)
   void commitAll()
 })
 
@@ -819,9 +883,10 @@ async function unlockField(key: string) {
   if (key === 'summary') await assembly.clearSummary(project.currentId, v.group.id)
   else await assembly.clearFields(project.currentId, v.group.id, [key])
 
-  const k = draftKey(v.group.id, key)
+  // 「恢复自动」是对整个字段说的，两侧没提交的草稿都要丢掉
   const next = { ...drafts.value }
-  delete next[k]
+  delete next[draftKey(v.group.id, key, 'zh')]
+  delete next[draftKey(v.group.id, key, 'en')]
   drafts.value = next
   message.success(`${key} 已恢复自动生成`)
 }
@@ -835,10 +900,65 @@ async function unlockAll() {
   message.success('本段全部字段已恢复自动生成')
 }
 
-function rowsFor(groupId: ID, key: string) {
-  const text = draftOf(groupId, key)
-  return Math.min(18, Math.max(2, text.split('\n').length || 1))
+function rowsFor(groupId: ID, key: string, lang: Lang) {
+  const text = draftOf(groupId, key, lang)
+  // 空字段给两行放提示语；有内容就按内容行数来 ——
+  // 一刀切「最少两行」会让一行字的字段白占 19px，六个字段就是一百多像素的空跑道
+  if (!text.trim()) return 2
+  return Math.min(18, Math.max(1, text.split('\n').length))
 }
+
+/**
+ * 文本框高度按内容实测。
+ *
+ * rows 只能数换行符，可长段落是"软折行"的：一行 200 字的 description 在 1150px
+ * 宽的条里折成三行，rows=1 会把后两行直接裁掉（看起来像内容丢了）。
+ * scrollHeight 才是真实高度，量它一次就好。
+ */
+function autosizeEl(el: HTMLTextAreaElement | null) {
+  if (!el) return
+  el.style.height = 'auto'
+  // 60vh 封顶：再长的字段交给 textarea 自己滚，别把整页顶下去
+  el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.6)}px`
+}
+function autosizeAll() {
+  nextTick(() => {
+    document
+      .querySelectorAll<HTMLTextAreaElement>('#dl-fields textarea.dl-field-input')
+      .forEach((el) => autosizeEl(el))
+  })
+}
+function onFieldInput(groupId: ID, key: string, lang: Lang, e: Event) {
+  const el = e.target as HTMLTextAreaElement
+  onDraft(groupId, key, lang, el.value)
+  autosizeEl(el)
+}
+
+/** 当前段某一侧的值（含未提交的草稿）——模板里少写几个字 */
+function sideText(key: string, lang: Lang): string {
+  const v = active.value
+  return v ? draftOf(v.group.id, key, lang) : ''
+}
+
+/**
+ * 名字徽章的颜色：两侧都空才算「空」（红），任一侧有冲突给「warn」。
+ * 只按英文侧判空的话，还没本地化的项目会整页标红 —— 那是「还没做」，不是「做错了」。
+ */
+function fieldTone(key: string): 'plain' | 'empty' | 'warn' {
+  const v = active.value
+  if (!v) return 'plain'
+  const zh = sideText(key, 'zh')
+  const en = sideText(key, 'en')
+  if (!zh.trim() && !en.trim()) return 'empty'
+  if (draftConflict(v.group.id, key, 'zh') || draftConflict(v.group.id, key, 'en')) return 'warn'
+  return 'plain'
+}
+/* 切段、切窗口宽度都会让同一段文字折成不同行数 —— 都要重量 */
+watch([activeSegment, () => active?.value?.group.id], autosizeAll, { flush: 'post' })
+onMounted(() => {
+  autosizeAll()
+  window.addEventListener('resize', autosizeAll)
+})
 
 /* ---------------- AI 修复 ---------------- */
 
@@ -978,7 +1098,7 @@ const AI_FIELD_PRESETS: Record<string, string[]> = {
   non_diegetic_music: ['这段不要配乐，填 N/A', '给一段克制的弦乐']
 }
 
-async function genField(f: FieldSchema, brief = '') {
+async function genField(f: FieldSchema, brief = '', lang: Lang = 'en') {
   const v = active.value
   if (!v || !project.currentId || f.source !== 'llm') return
   if (!gate.gates.assemble.passed) {
@@ -990,7 +1110,7 @@ async function genField(f: FieldSchema, brief = '') {
     return
   }
 
-  const busyKey = `${v.group.id}|${f.key}`
+  const busyKey = `${v.group.id}|${f.key}|${lang}`
   aiField.value = busyKey
   try {
     const fields = await pipeline.runSegmentFill(
@@ -1001,22 +1121,24 @@ async function genField(f: FieldSchema, brief = '') {
         seamFromPrev: v.seam,
         nextSeam: v.nextSeam,
         existing: {
-          ...v.delivery,
-          summary: assembly.getSummary(v.group.id, langOf(settings.value)) || v.delivery.summary || ''
+          ...(lang === 'en' ? v.fieldsEn : v.fields),
+          summary: assembly.getSummary(v.group.id, lang) || ''
         },
         segmentIndex: views.value.findIndex((x) => x.group.id === v.group.id),
         segmentTotal: views.value.length,
         frames: v.frames,
         requirement: brief.trim() || undefined
       },
-      settings.value
+      // 生成哪一侧就按哪种语言要求模型：在英文格里点「AI 写」却吐中文，
+      // 是双栏里最容易踩的坑（模型只看 settings，不看你要填哪一格）
+      { ...settings.value, workLanguage: lang }
     )
     const value = (fields[f.key] ?? '').trim()
     if (!value) throw new Error('模型没有返回这一项内容')
     // 走草稿 → 提交：和手打一样落库，"采用新值 / 外部已更新"那套标记也跟着对
-    onDraft(v.group.id, f.key, value)
-    await commitField(v.group.id, f.key)
-    message.success(`${fieldLabel(f)} 已生成`)
+    onDraft(v.group.id, f.key, lang, value)
+    await commitField(v.group.id, f.key, lang)
+    message.success(`${fieldLabel(f)} 已生成${lang === 'en' ? '（英文）' : ''}`)
   } catch (e) {
     message.error((e as Error).message || '生成失败', { duration: 8000 })
   } finally {
@@ -1198,10 +1320,31 @@ function moveSchema(idx: number, dir: -1 | 1) {
   <div style="height: 100%; display: flex; flex-direction: column">
     <div class="panel-head dl-head" style="border-radius: 0">
       <div class="row" style="gap: 10px; flex-wrap: wrap; min-width: 0">
-        <span>交付</span>
+        <span class="dl-title">交付</span>
         <n-tag size="small" :bordered="false">{{ views.length }} 段</n-tag>
-        <n-tag v-if="!finalMode" size="small" type="warning" :bordered="false">中文工作稿</n-tag>
-        <n-tag v-else size="small" type="success" :bordered="false">英文终稿</n-tag>
+        <!--
+          以前这里是「中文工作稿 / 英文终稿」二选一 —— 但双栏之后两侧同时在屏上，
+          再挂一个"当前是哪份"的牌子只会让人以为另一侧是废的。
+          改成报**英文终稿的覆盖进度**：跑片提交的是英文，缺几段才是真问题。
+        -->
+        <n-tag v-if="!views.length" size="small" :bordered="false" type="warning">中文工作稿</n-tag>
+        <n-tag
+          v-else-if="enReadyCount === views.length"
+          size="small"
+          type="success"
+          :bordered="false"
+        >
+          英文终稿
+        </n-tag>
+        <n-tag
+          v-else
+          size="small"
+          :type="enReadyCount ? 'warning' : 'default'"
+          :bordered="false"
+          :title="'英文终稿还没翻完的段，跑片时会用中文工作稿顶上'"
+        >
+          {{ enReadyCount ? `英文 ${enReadyCount}/${views.length} 段` : '仅中文（未本地化）' }}
+        </n-tag>
         <n-tag v-if="stats.errors" size="small" type="error" :bordered="false">
           {{ stats.errors }} 个错误
         </n-tag>
@@ -1242,6 +1385,21 @@ function moveSchema(idx: number, dir: -1 | 1) {
         <n-button size="small" quaternary :disabled="!films.length" @click="showFilm = true">
           整片成片
           <span v-if="films.length" class="tag-chip" style="margin-left: 6px">{{ films.length }}</span>
+        </n-button>
+        <n-button
+          size="small"
+          quaternary
+          :title="
+            clips.count
+              ? `剧本台里存了 ${clips.count} 份成片（分段 + 整片），换台机器、清对面缓存都不影响`
+              : '把成片在剧本台留一份：导出时自动收，也可以在这里补'
+          "
+          @click="openClips"
+        >
+          留档
+          <span v-if="clips.count" class="tag-chip is-clip" style="margin-left: 6px">
+            {{ clips.count }}
+          </span>
         </n-button>
         <n-button size="small" quaternary @click="openSchema">字段配置</n-button>
         <n-button
@@ -1677,26 +1835,27 @@ function moveSchema(idx: number, dir: -1 | 1) {
           :class="{ on: activeSegment === i, picked: isPicked(i) }"
           @click="activeSegment = i"
         >
-          <div class="row-between">
-            <div class="row" style="gap: 6px; min-width: 0">
-              <n-checkbox
-                :checked="isPicked(i)"
-                size="small"
-                @click.stop
-                @update:checked="togglePick(i)"
-              />
-              <span style="font-weight: 600">seg{{ String(i + 1).padStart(2, '0') }}</span>
-              <span
-                v-if="i > 0 && linked[i]"
-                class="seg-ref"
-                :title="`引用上段：生成时用 seg${String(i).padStart(2, '0')} 的末帧当参考，两段同属一条链`"
-              >
-                ↳ 引用上段
-              </span>
-            </div>
-            <span class="muted mono" style="font-size: 11px">{{ v.frames }}f</span>
-          </div>
-          <div class="row" style="gap: 4px; margin-top: 4px; flex-wrap: wrap">
+          <!--
+            一行清单：段号 / 引用上段 / 状态 / 帧数全在同一行。
+            以前是「名字一行 + 胶囊一行」，7 段就要多花一倍的纵向空间，
+            一屏只放得下五六段；段号是等宽字，本来就窄，没必要各占一行。
+          -->
+          <n-checkbox
+            class="seg-cb"
+            :checked="isPicked(i)"
+            size="small"
+            @click.stop
+            @update:checked="togglePick(i)"
+          />
+          <span class="seg-no mono">seg{{ String(i + 1).padStart(2, '0') }}</span>
+          <span
+            v-if="i > 0 && linked[i]"
+            class="seg-ref"
+            :title="`引用上段：生成时用 seg${String(i).padStart(2, '0')} 的末帧当参考，两段同属一条链`"
+          >
+            ↳
+          </span>
+          <span class="seg-tags">
             <span v-if="v.over" class="tag-chip err">超限</span>
             <span
               v-else-if="v.nextSeam?.kind === 'transition'"
@@ -1706,22 +1865,15 @@ function moveSchema(idx: number, dir: -1 | 1) {
             </span>
             <span
               v-if="v.issues.some((x) => x.level === 'error')"
-              class="tag-chip"
-              style="background: var(--err-soft); color: var(--err-ink)"
+              class="tag-chip seg-errc"
             >
               {{ v.issues.filter((x) => x.level === 'error').length }} 错
-            </span>
-            <span
-              v-if="chainTag(i)"
-              class="tag-chip seg-chain"
-              :title="`引用上段：本段和 ${chainTag(i)} 同属一条链。一采可以只跑这一段，二采要整条链一起跑`"
-            >
-              链 {{ chainTag(i) }}
             </span>
             <span class="tag-chip seg-prod" :class="productHint(i).tone">
               {{ productHint(i).text }}
             </span>
-          </div>
+          </span>
+          <span class="seg-frames mono">{{ v.frames }}f</span>
         </div>
       </div>
 
@@ -1780,18 +1932,18 @@ function moveSchema(idx: number, dir: -1 | 1) {
       <!-- 字段编辑 -->
       <div style="flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column">
         <div style="flex: 1; min-height: 0; position: relative; display: flex">
-        <div class="scroll-pane" id="dl-fields" style="flex: 1; padding: 16px">
-        <n-alert v-if="orphanCount" type="error" :bordered="false" style="margin-bottom: 12px">
+        <div class="scroll-pane" id="dl-fields" style="flex: 1; padding: 10px 12px 18px">
+        <div v-if="orphanCount" class="dl-warnbar is-err">
           有 {{ orphanCount }} 个片段不在任何段里，不会出现在交付结果里。
           <InfoTip :width="300" text="去「③ 组合与缝合」把它们并入相邻段。" />
-        </n-alert>
-        <n-alert v-if="unboundCount" type="error" :bordered="false" style="margin-bottom: 12px">
+        </div>
+        <div v-if="unboundCount" class="dl-warnbar is-err">
           有 {{ unboundCount }} 个片段缺场景 / 说话人绑定，交付结果不可信。
           <InfoTip
             :width="360"
             text="组合时这些片段会被跳过，或带着「未指定场景」错误留在段里。&#10;回「② 细节填充」补好绑定，再回「③」重新组合。"
           />
-        </n-alert>
+        </div>
         <div v-if="staleCount" class="stale-box">
           <div class="stale-line">
             <b>{{ staleCount }} 段模型字段已过期</b>
@@ -1813,49 +1965,56 @@ function moveSchema(idx: number, dir: -1 | 1) {
             </button>
           </div>
         </div>
-        <div v-if="!finalMode" class="dl-mini">
-          中文工作稿
+        <div v-if="enReadyCount < views.length" class="dl-mini">
+          还有 {{ views.length - enReadyCount }} 段没有英文终稿，跑片时这几段会退回中文
           <InfoTip
             :width="380"
-            text="交付前请到「④ 中英本地化」做一次转换：派生字段会由引擎用英文词条重新渲染，模型字段（summary / overall_soundscape / non_diegetic_music）需要翻译一遍。"
+            text="跑片提交的是英文终稿（参考图槽位 / 镜头语法在导入端只认英文）。&#10;到「④ 中英本地化」做一次转换：派生字段由引擎用英文词条重渲染，模型字段（summary / overall_soundscape / non_diegetic_music）需要翻译一遍。"
           />
         </div>
-        <div v-else-if="cjkFields.length" class="dl-mini is-err">
-          已切英文终稿，但仍有 {{ cjkFields.length }} 处字段残留中文
+        <div v-if="cjkFields.length" class="dl-mini is-err">
+          英文终稿里还有 {{ cjkFields.length }} 处字段残留中文
           <InfoTip
             :width="320"
             text="多半是词条表没翻全。回「④ 中英本地化」补翻词条后再看。"
           />
         </div>
 
-        <n-alert
+        <!--
+          这一条只是"有几个错、要不要叫 AI 修"，不值得按 n-alert 的规格给
+          （图标 + 内边距 + 1.65 行高，一条提示吃掉 95px）。
+          压成一行自绘条：数字、说明、按钮并排，30px。
+        -->
+        <div
           v-if="active && active.issues.filter((i) => i.level === 'error').length"
-          type="error"
-          :bordered="false"
-          style="margin-bottom: 12px"
+          class="dl-errbar"
         >
-          <div class="row-between">
-            <span>
-              {{ active.issues.filter((i) => i.level === 'error').length }} 个错误需要处理
-              <span v-if="fixableCount" class="muted">· 其中 {{ fixableCount }} 个可交给 AI 修</span>
+          <span class="dl-errbar-n">
+            {{ active.issues.filter((i) => i.level === 'error').length }}
+          </span>
+          <span class="dl-errbar-txt">
+            个错误需要处理
+            <span v-if="fixableCount" class="dl-errbar-sub">
+              · 其中 {{ fixableCount }} 个可交给 AI 修
             </span>
-            <n-button
-              size="tiny"
-              type="warning"
-              ghost
-              :disabled="!fixableCount || !provider.ready"
-              @click="showFix = true"
-            >
-              AI 修复
-            </n-button>
-          </div>
-        </n-alert>
+          </span>
+          <span class="dl-field-spacer" />
+          <n-button
+            size="tiny"
+            type="warning"
+            ghost
+            :disabled="!fixableCount || !provider.ready"
+            @click="showFix = true"
+          >
+            AI 修复
+          </n-button>
+        </div>
 
         <template v-if="active">
           <div id="dl-overview" class="panel dl-block">
             <div class="panel-head">
               <div class="row" style="gap: 8px">
-                <span class="mono" style="font-weight: 600">
+                <span class="dl-seg-no mono">
                   seg{{ String(activeSegment + 1).padStart(2, '0') }}
                 </span>
                 <span class="mono" style="font-size: 12px; color: var(--label)">
@@ -1914,9 +2073,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             </div>
           </div>
 
-          <n-alert v-if="prodError" type="warning" :bordered="false" style="margin-bottom: 12px">
-            {{ prodError }}
-          </n-alert>
+          <div v-if="prodError" class="dl-warnbar" :title="prodError">{{ prodError }}</div>
 
           <!-- 这一段的产物就长在这一段上：一采/二采 + 只作用于这段的两个动作 -->
           <SegmentOutput
@@ -1959,75 +2116,99 @@ function moveSchema(idx: number, dir: -1 | 1) {
                 class="dl-field"
                 :label="fieldLabel(f)"
                 :field-key="f.key"
-                :tone="
-                  !fieldValue(f.key).trim()
-                    ? 'empty'
-                    : draftConflict(active.group.id, f.key)
-                      ? 'warn'
-                      : 'plain'
-                "
+                :tone="fieldTone(f.key)"
               >
-                <div class="dl-field-meta">
-                  <span class="mono dl-field-key">{{ f.key }}</span>
-                  <span class="chip" :class="SOURCE_CHIP[f.source] ?? 'mute'">
-                    {{ SOURCE_LABEL[f.source] ?? f.source }}
-                  </span>
-                  <span
-                    v-if="lockedSet.has(f.key)"
-                    class="chip warn"
-                    title="已手改锁定，引擎不再自动派生这个字段"
-                  >
-                    手改锁定
-                  </span>
-                  <span v-if="!fieldValue(f.key).trim()" class="chip err">空</span>
-                  <span
-                    v-if="draftConflict(active.group.id, f.key)"
-                    class="chip warn"
-                    title="你改这个字段的同时，别处也改过它"
-                  >
-                    外部已更新
-                  </span>
-                  <span class="dl-field-spacer" />
-                  <AiWrite
-                    v-if="f.source === 'llm'"
-                    :title="`生成「${fieldLabel(f)}」`"
-                    :hint="fieldHint(f) || f.promptHint || '只重写这一项，其余字段不动。'"
-                    :presets="AI_FIELD_PRESETS[f.key] ?? ['换个写法', '别堆形容词，写具体']"
-                    :busy="aiField === `${active.group.id}|${f.key}`"
-                    :disabled="
-                      !provider.ready ||
-                      (!!aiField && aiField !== `${active.group.id}|${f.key}`)
-                    "
-                    :disabled-reason="provider.ready ? '另一个字段正在生成' : '还没配置文本模型'"
-                    variant="chip"
-                    label="AI 写"
-                    :placement="'bottom-end'"
-                    @run="(brief: string) => genField(f, brief)"
-                  />
-                  <button
-                    v-if="draftConflict(active.group.id, f.key)"
-                    class="dl-mini"
-                    @click="adoptLibValue(active.group.id, f.key)"
-                  >
-                    采用新值
-                  </button>
-                  <button
-                    v-if="lockedSet.has(f.key)"
-                    class="dl-mini"
-                    @click="unlockField(f.key)"
-                  >
-                    恢复自动
-                  </button>
-                  <button class="dl-mini" @click="copyText(fieldValue(f.key))">复制</button>
+                <!--
+                  双栏：左中文工作稿、右英文终稿。
+
+                  为什么要并排：本地化做完以后，交付的是英文，但中文稿仍然是
+                  "这段话本来是什么意思"的唯一参照 —— 只显示一侧，另一侧就变成
+                  要来回切标签才能确认的暗知识。并排之后改英文时眼睛随时能对上原意。
+                -->
+                <div class="dl-dual">
+                  <!-- 左：中文工作稿 -->
+                  <div class="dl-side is-zh">
+                    <div class="dl-side-head">
+                      <span class="dl-side-tag">中</span>
+                      <span v-if="!sideText(f.key, 'zh').trim()" class="dl-side-flag err">空</span>
+                      <span
+                        v-if="lockedSet.has(f.key)"
+                        class="dl-side-flag warn"
+                        title="已手改锁定，引擎不再自动派生这个字段"
+                      >
+                        锁定
+                      </span>
+                      <span
+                        v-if="draftConflict(active.group.id, f.key, 'zh')"
+                        class="dl-side-flag warn"
+                        title="你改这个字段的同时，别处也改过它"
+                      >
+                        外部已更新
+                      </span>
+                      <span class="dl-field-spacer" />
+                      <button
+                        v-if="draftConflict(active.group.id, f.key, 'zh')"
+                        class="dl-mini"
+                        @click="adoptLibValue(active.group.id, f.key, 'zh')"
+                      >
+                        采用新值
+                      </button>
+                      <button
+                        v-if="lockedSet.has(f.key)"
+                        class="dl-mini"
+                        @click="unlockField(f.key)"
+                      >
+                        恢复自动
+                      </button>
+                      <button class="dl-mini" @click="copyText(sideText(f.key, 'zh'))">复制</button>
+                    </div>
+                    <textarea
+                      class="dl-field-input"
+                      :rows="rowsFor(active.group.id, f.key, 'zh')"
+                      :value="draftOf(active.group.id, f.key, 'zh')"
+                      :placeholder="f.promptHint ?? ''"
+                      @input="onFieldInput(active.group.id, f.key, 'zh', $event)"
+                      @blur="commitField(active.group.id, f.key, 'zh')"
+                    />
+                  </div>
+
+                  <!-- 右：英文终稿（跑片时提交的就是这一份） -->
+                  <div class="dl-side is-en">
+                    <div class="dl-side-head">
+                      <span class="dl-side-tag is-en">EN</span>
+                      <span v-if="!sideText(f.key, 'en').trim()" class="dl-side-flag err">空</span>
+                      <span class="dl-side-src" :class="SOURCE_CHIP[f.source] ?? 'mute'">
+                        {{ SOURCE_LABEL[f.source] ?? f.source }}
+                      </span>
+                      <span class="dl-field-spacer" />
+                      <AiWrite
+                        v-if="f.source === 'llm'"
+                        :title="`生成「${fieldLabel(f)}」的英文`"
+                        :hint="fieldHint(f) || f.promptHint || '只重写这一项，其余字段不动。'"
+                        :presets="AI_FIELD_PRESETS[f.key] ?? ['换个写法', '别堆形容词，写具体']"
+                        :busy="aiField === `${active.group.id}|${f.key}|en`"
+                        :disabled="
+                          !provider.ready ||
+                          (!!aiField && aiField !== `${active.group.id}|${f.key}|en`)
+                        "
+                        :disabled-reason="provider.ready ? '另一个字段正在生成' : '还没配置文本模型'"
+                        variant="chip"
+                        label="AI 写"
+                        :placement="'bottom-end'"
+                        @run="(brief: string) => genField(f, brief, 'en')"
+                      />
+                      <button class="dl-mini" @click="copyText(sideText(f.key, 'en'))">复制</button>
+                    </div>
+                    <textarea
+                      class="dl-field-input"
+                      :rows="rowsFor(active.group.id, f.key, 'en')"
+                      :value="draftOf(active.group.id, f.key, 'en')"
+                      placeholder="英文终稿（跑片提交的就是这一份）"
+                      @input="onFieldInput(active.group.id, f.key, 'en', $event)"
+                      @blur="commitField(active.group.id, f.key, 'en')"
+                    />
+                  </div>
                 </div>
-                <textarea
-                  class="dl-field-input"
-                  :rows="rowsFor(active.group.id, f.key)"
-                  :value="draftOf(active.group.id, f.key)"
-                  :placeholder="f.promptHint ?? ''"
-                  @input="onDraft(active.group.id, f.key, ($event.target as HTMLTextAreaElement).value)"
-                  @blur="commitField(active.group.id, f.key)"
-                />
               </FieldRow>
             </div>
           </section>
@@ -2614,7 +2795,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
           <div class="dl-mini">
             导演包 zip 给 MiniMax H3 Director 的「导入导演包」用
             <InfoTip :width="280" text="下面的 JSON 只是给人看的自检文本。" />
-            <span v-if="!finalMode" style="color: var(--warn-ink)">· 当前仍是中文工作稿</span>
+            <span v-if="enReadyCount < views.length" style="color: var(--warn-ink)">
+              · {{ views.length - enReadyCount }} 段还没英文终稿，包里会是中文
+            </span>
           </div>
           <div class="row" style="gap: 10px; margin-bottom: 10px; flex-wrap: wrap; align-items: center">
             <span class="muted" style="font-size: 12.5px">输出分辨率（{{ CANVAS_MULTIPLE }} 的倍数）</span>
@@ -2770,9 +2953,74 @@ function moveSchema(idx: number, dir: -1 | 1) {
             <div class="film-name">
               <span :title="o.filename">{{ o.filename }}</span>
               <a :href="o.url" target="_blank" rel="noreferrer">打开</a>
+              <button
+                type="button"
+                class="film-keep"
+                title="把这一条整片复制到剧本台本机（清对面缓存、换机器都还在）"
+                @click="keepFilm(o)"
+              >
+                留一份
+              </button>
             </div>
           </div>
         </div>
+      </div>
+    </n-modal>
+
+    <!--
+      成片留档：剧本台本地那一份。
+      这里不做"浏览 ComfyUI 上的片"那种事 —— 那是「整片成片」和段详情的活。
+      这一屏只回答一个问题：这一集的成片，在剧本台自己身上有没有一份。
+    -->
+    <n-modal v-model:show="showClips" preset="card" title="成片留档" style="max-width: 980px">
+      <div class="clips-head">
+        <span class="muted clips-note">
+          存在剧本台本机（项目的 assets 目录，打包项目会一起带走）。
+          同一段再留一次会覆盖旧的那份，不会越导越多。
+        </span>
+        <span class="tag-chip">{{ clipSize(clips.totalBytes) }}</span>
+        <n-button size="tiny" quaternary :loading="clips.loading" @click="openClips">刷新</n-button>
+      </div>
+
+      <div v-if="clips.error" class="clips-err">
+        留档清单没读出来：{{ clips.error }}
+      </div>
+      <div v-else-if="!clips.ordered.length" class="clips-empty">
+        <div>还没有留档。</div>
+        <div class="muted">
+          在「导出」里导一次成片就会自动收进来（分段 + 整片）；
+          只想留整片的话，去「整片成片」点那一条上的「留一份」。
+        </div>
+      </div>
+
+      <div v-else class="clips-grid">
+        <div v-for="c in clips.ordered" :key="c.key" class="clip-card" :class="`is-${c.kind}`">
+          <video :src="clips.urlOf(c.key)" controls playsinline preload="metadata" />
+          <div class="clip-info">
+            <div class="clip-name">
+              <b>{{ c.label || c.key }}</b>
+              <span v-if="c.kind === 'full'" class="clip-kind">整片</span>
+              <span v-else class="clip-kind">分段</span>
+            </div>
+            <div class="clip-meta">
+              <span class="mono">{{ clipSize(c.bytes) }}</span>
+              <span class="muted">{{ at(c.at) }}</span>
+            </div>
+            <div class="clip-actions">
+              <a :href="clips.urlOf(c.key)" target="_blank" rel="noreferrer" :download="c.filename">
+                另存
+              </a>
+              <button type="button" class="clip-del" @click="removeClip(c.key, c.label || c.key)">
+                删掉
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="clips.lastFailed.length" class="clips-failed">
+        <b>上一条没留住的：</b>
+        <span v-for="(f, i) in clips.lastFailed" :key="i">{{ f.key }} — {{ f.reason }}</span>
       </div>
     </n-modal>
 
@@ -2798,12 +3046,91 @@ function moveSchema(idx: number, dir: -1 | 1) {
  */
 .dl-head {
   flex-wrap: wrap;
-  row-gap: 8px;
+  row-gap: 6px;
+  /* 交付页的门楣：琥珀底色带 + 左侧 4px 实条，和页内其他卡片一眼分开 */
+  background: linear-gradient(90deg, var(--stage-soft, var(--panel-2)) 0%, var(--panel-2) 42%);
+  box-shadow: inset 4px 0 0 var(--stage, var(--accent));
+}
+.dl-head::before {
+  display: none; /* 用上面那条 4px 替换通用 panel-head 的 3px 着色条 */
+}
+.dl-head .dl-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--stage-ink, var(--text));
+}
+.dl-head .tag-chip {
+  font-size: 10.5px;
+  padding: 0 6px;
+  line-height: 16px;
 }
 
 /* 交付页里的"块"统一间距：概览 / 产物 / 字段模块 / 检查 之间不再各写一个 margin */
 .dl-block {
-  margin-bottom: 12px;
+  margin-bottom: 8px;
+}
+
+/*
+ * 页内状态条（错误计数 / 产物告警）。
+ * 原来是两个 n-alert：自带的图标列 + 16px 内距 + 1.65 行高，一条提示就是 95px，
+ * 而它传达的信息只有"有几个错 / 出片失败了"。这里按状态条的规格重画：
+ * 彩底 + 一行文字 + 28px 高，视觉上仍比正文醒目，但不占版面。
+ */
+.dl-errbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  margin-bottom: 6px;
+  padding: 2px 6px 2px 9px;
+  border: 1px solid var(--err-line);
+  border-radius: 6px;
+  background: var(--err-soft);
+  color: var(--err-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.dl-errbar-n {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+.dl-errbar-sub {
+  opacity: 0.78;
+}
+.dl-warnbar {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-bottom: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--warn-line);
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+/* 需要立刻处理的（孤立片段 / 绑定缺失）：和产物告警同一个壳，只换色 */
+.dl-warnbar.is-err {
+  border-color: var(--err-line);
+  background: var(--err-soft);
+  color: var(--err-ink);
+}
+.dl-block > .panel-head {
+  padding: 6px 10px;
+}
+.dl-block > .panel-body {
+  padding: 8px 10px 10px;
+}
+/* 段号是这一页的锚点：放到 14px + 本页身份色，滚到哪儿都能一眼找回"这是第几段" */
+.dl-seg-no {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  color: var(--stage-ink, var(--text));
 }
 
 /* ------------------------------------------------------------------ *
@@ -2819,11 +3146,16 @@ function moveSchema(idx: number, dir: -1 | 1) {
   --mod-line: var(--m-blue-line);
   --mod-ink: var(--m-blue-ink);
 
-  margin-bottom: 12px;
+  margin-bottom: 5px;
   border: 1px solid var(--line);
-  border-radius: var(--r-lg);
+  border-radius: 8px;
   background: var(--panel);
-  box-shadow: var(--shadow-1);
+  /*
+   * 交付页不用悬浮卡片（其它页是 --shadow-1 的白卡）。
+   * 这里一组字段就是账本上的一条：靠卡头的模块色带 + 一条细边分层，
+   * 不再给阴影 —— 四组叠起来不给"四张卡片"，而是一张连续的落版单。
+   */
+  box-shadow: none;
   overflow: hidden;
 }
 .dl-mod.tone-violet {
@@ -2855,11 +3187,13 @@ function moveSchema(idx: number, dir: -1 | 1) {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 12px 8px 14px;
-  background: var(--panel-2);
-  border-bottom: 1px solid var(--line);
+  gap: 6px;
+  /* 卡头只做"这是哪一组"的锚点，不是内容：一行 22px 就够，别按标题栏的规格给 */
+  min-height: 22px;
+  padding: 2px 10px 2px 11px;
+  /* 卡头直接用模块色：四组字段各有各的颜色身份，扫一眼就知道读到哪一组 */
+  background: var(--mod-soft);
+  border-bottom: 1px solid var(--mod-line);
 }
 /* 竖条用绝对定位贴边，卡头就不用为了它多留内距 */
 .dl-mod-bar {
@@ -2878,7 +3212,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   min-width: 0;
 }
 .dl-mod-hint {
-  font-size: var(--fs-xs);
+  font-size: 10.5px;
   color: var(--muted);
   min-width: 0;
   overflow: hidden;
@@ -2886,28 +3220,113 @@ function moveSchema(idx: number, dir: -1 | 1) {
   white-space: nowrap;
 }
 .dl-mod-body {
-  padding: 10px 12px 12px;
+  padding: 4px 9px 5px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 3px;
+}
+/* 字段条内距收一行：徽章列和正文条是同一行文字，上下各留 4px 已经够呼吸 */
+#dl-fields :deep(.frow-body) {
+  padding: 3px 9px 4px;
 }
 
 /* 模块里的字段：和其他页同一个写法 —— 名字徽章 + 正文条。
    条内第一行是给导出对的 key、来源、状态，下面是可编辑的 textarea。 */
-.dl-field-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 3px;
-}
-.dl-field-key {
-  font-size: 10.5px;
-  letter-spacing: -0.2px;
-  color: var(--muted);
-}
+/* 模块里的字段：名字徽章 + 双栏正文（左中文工作稿 / 右英文终稿） */
 .dl-field-spacer {
   flex: 1;
+}
+.dl-field {
+  position: relative;
+}
+
+/*
+ * 双栏：中文工作稿 | 英文终稿。
+ *
+ * 两栏等宽、顶部各一行 14px 的侧标。不做折叠、不做切换 ——
+ * 本地化之后「这句话原来是什么意思」只有中文稿能回答，
+ * 而「跑片真正提交的是什么」只有英文稿能回答，谁都不该被藏起来。
+ */
+.dl-dual {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  min-width: 0;
+}
+.dl-side {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 英文侧是交付口径：一条竖线把它和中文件分开，扫一眼知道读到哪边 */
+.dl-side.is-en {
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+}
+.dl-side-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 13px;
+  margin-bottom: 0;
+}
+.dl-side-tag {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  letter-spacing: 0.2px;
+}
+.dl-side-tag.is-en {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.dl-side-flag {
+  flex: none;
+  font-size: 10px;
+  line-height: 1;
+}
+.dl-side-flag.err {
+  color: var(--err-ink);
+}
+.dl-side-flag.warn {
+  color: var(--warn-ink);
+}
+.dl-side-src {
+  flex: none;
+  font-size: 9.5px;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+.dl-side-src.info {
+  color: var(--accent-ink);
+}
+.dl-side-src.ok {
+  color: var(--ok-ink);
+}
+.dl-side-src.mute {
+  color: var(--muted);
+}
+/* 侧头里的动作都是"偶尔点一次"，压到 14px 高，别把字段撑起来 */
+.dl-side-head .dl-mini {
+  height: 14px;
+  padding: 0 2px;
+  font-size: 10px;
+  line-height: 1;
+}
+.dl-side-head :deep(.aiw.is-chip) {
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.dl-side-head :deep(.aiw.is-chip .aiw-lb) {
+  font-size: 9.5px;
+  line-height: 1;
 }
 .dl-mini {
   padding: 0 2px;
@@ -2926,11 +3345,13 @@ function moveSchema(idx: number, dir: -1 | 1) {
   width: 100%;
   border: 0;
   outline: none;
-  resize: vertical;
+  /* 高度由 autosize 按 scrollHeight 给，手动拖拽会被下一次量高覆盖，索性关掉 */
+  resize: none;
+  overflow: hidden;
   background: transparent;
   font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 1.65;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--text);
 }
 
@@ -2941,20 +3362,20 @@ function moveSchema(idx: number, dir: -1 | 1) {
  * 不是一套东西。这里给它们同样的卡壳，计数放在卡头 —— 不翻到底就知道有几条。
  * ------------------------------------------------------------------ */
 .dl-check {
-  margin-top: 12px;
+  margin-top: 8px;
   border: 1px solid var(--line);
-  border-radius: var(--r-lg);
+  border-radius: 8px;
   background: var(--panel);
-  box-shadow: var(--shadow-1);
+  box-shadow: none;
   overflow: hidden;
 }
 .dl-check-head {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
-  padding: 8px 12px 8px 14px;
+  padding: 4px 10px 4px 11px;
   background: var(--panel-2);
   border-bottom: 1px solid var(--line);
 }
@@ -2976,15 +3397,26 @@ function moveSchema(idx: number, dir: -1 | 1) {
   color: var(--text);
 }
 .dl-check-body {
-  padding: 8px 12px 10px;
+  padding: 6px 10px 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
-/* 段列表：列表自己滚，批量条钉在底部（宽度固定 220px，别被内容撑开） */
+
+/*
+ * 页内提示条收紧。
+ * 交付页的报错常带两条 ComfyUI 地址，naive-ui 默认 14px 一铺就是三行、
+ * 吃掉小半屏；11.5px 仍是可读的正文尺寸，但一条提示回到两行以内。
+ */
+#dl-fields :deep(.n-alert-body) {
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+/* 段列表：列表自己滚，批量条钉在底部（宽度固定，别被内容撑开）
+   206px：单行清单只要装得下「段号 + 一两个胶囊 + 帧数」，再宽就是空跑道 */
 .seg-rail {
-  width: 220px;
-  flex: 0 0 220px;
+  width: 206px;
+  flex: 0 0 206px;
   min-height: 0;
   border-right: 1px solid var(--line);
   background: var(--panel);
@@ -2995,22 +3427,79 @@ function moveSchema(idx: number, dir: -1 | 1) {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  padding: 10px;
+  padding: 6px;
 }
+/*
+ * 段条目退化成一行清单：不再是一张张带阴影的小卡片。
+ * 交付页一屏要纵览七八段，卡片化的每段都撑出两层高度，扫一遍要滚三屏。
+ */
 .seg-item {
-  padding: 8px 10px;
-  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 4px 7px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  box-shadow: none;
   cursor: pointer;
+  /* 一行就是一行：折行会让"紧凑"直接失效 */
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
-/* 当前编辑的段：左边一条实线；勾选的段：虚线圈 */
+.seg-item:hover {
+  border-color: var(--line-strong);
+}
+/* 正在编辑的段：用本页的身份色（琥珀）标一条左边线 */
 .seg-item.on {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  border-color: var(--stage, var(--accent));
+  background: var(--stage-soft, var(--accent-soft));
+  box-shadow: inset 2px 0 0 var(--stage, var(--accent));
 }
+/* 勾选是"这次要跑/要导出"的标记，和"正在编辑"要能一眼分开：给蓝条 */
 .seg-item.picked {
-  /* 勾选是"这次要跑/要导出"的标记，和"正在编辑"要能一眼分开：给左侧色条 */
   box-shadow: inset 3px 0 0 var(--accent);
   border-color: var(--accent);
+}
+.seg-item.on.picked {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.seg-cb {
+  flex: 0 0 auto;
+}
+.seg-no {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: var(--text);
+}
+.seg-frames {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--muted-2);
+}
+/* 状态胶囊一行排开，不折行；挤不下时先截断最右边的（段号/帧数永远看得见） */
+.seg-tags {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow: hidden;
+}
+/* 清单里的胶囊比正文小一档：一行要同时装下「超限 / 错 / 未渲染」 */
+.seg-item .tag-chip {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 15px;
+}
+.seg-errc {
+  background: var(--err-soft);
+  color: var(--err-ink);
 }
 .seg-prod.success {
   background: var(--ok-soft);
@@ -3024,15 +3513,15 @@ function moveSchema(idx: number, dir: -1 | 1) {
   background: var(--panel-3);
   color: var(--label);
 }
-/* 引用上段：段名旁边的箭头，说清"这一段要吃上一段的末帧" */
+/* 引用上段：段名旁边一个箭头，说清"这一段要吃上一段的末帧"（完整解释挂 title） */
 .seg-ref {
-  font-size: 10.5px;
-  color: var(--warn-ink);
-  background: var(--warn-soft);
-  border: 1px solid var(--warn-line);
+  flex: 0 0 auto;
+  padding: 1px 3px;
   border-radius: 999px;
-  padding: 0 6px;
-  line-height: 16px;
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 10.5px;
+  line-height: 1;
   white-space: nowrap;
 }
 /* 链：同一条引用链的段，勾选是联动的 */
@@ -3049,9 +3538,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .stale-box {
   border: 1px solid var(--warn-line);
   background: var(--warn-soft);
-  border-radius: 10px;
-  padding: 9px 12px;
-  margin-bottom: 12px;
+  border-radius: 8px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
 }
 .stale-line {
   display: flex;
@@ -3757,14 +4246,153 @@ function moveSchema(idx: number, dir: -1 | 1) {
   color: var(--accent);
   text-decoration: none;
 }
+/* 「留一份」：和「打开」同权重的小动作，不用主按钮抢戏 */
+.film-keep {
+  flex: none;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--muted-2, var(--muted));
+  border-radius: 4px;
+  padding: 1px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.film-keep:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* ---------------------------- 成片留档 ---------------------------- */
+
+.clips-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.clips-note {
+  flex: 1 1 320px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.clips-err {
+  font-size: 12px;
+  color: var(--err-ink, var(--warn));
+  border: 1px solid var(--err-line, var(--line-strong));
+  background: var(--err-soft, transparent);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+.clips-empty {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--muted-2, var(--muted));
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+.clips-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(258px, 1fr));
+  gap: 10px;
+}
+.clip-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+}
+/* 整片是这一屏的主角：左边一条实色，扫一眼就知道最后交付的是哪一份 */
+.clip-card.is-full {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.clip-card video {
+  display: block;
+  width: 100%;
+  max-height: 190px;
+  object-fit: contain;
+  background: #000;
+}
+.clip-info {
+  padding: 6px 8px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.clip-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+.clip-name b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.clip-kind {
+  flex: none;
+  font-size: 10px;
+  line-height: 1.6;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid var(--line-strong);
+  color: var(--muted-2, var(--muted));
+}
+.clip-card.is-full .clip-kind {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+  color: var(--accent);
+}
+.clip-meta {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+}
+.clip-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  margin-top: 1px;
+}
+.clip-actions a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.clip-del {
+  border: none;
+  background: transparent;
+  color: var(--muted-3, var(--muted));
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+.clip-del:hover {
+  color: var(--err-ink, var(--warn));
+}
+.clips-failed {
+  margin-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--warn);
+}
 
 /* 原来是一条两行的大 alert。规则要留，占位不该占 —— 收成一行，解释挂问号 */
 .dl-mini {
   display: flex;
   align-items: center;
   gap: 2px;
-  margin-bottom: 10px;
-  padding: 5px 10px;
+  margin-bottom: 6px;
+  padding: 4px 9px;
   border-radius: 6px;
   background: var(--panel-2);
   border: 1px solid var(--line);

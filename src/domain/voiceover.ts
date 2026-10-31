@@ -10,7 +10,8 @@
  * 谁能配（缺一不可）：台词镜头 · 有台词 · 有说话人 · 说话人已固定音色包。
  */
 
-import type { Asset, Beat, Entity, ID } from './types'
+import { actAsOf } from './references'
+import type { Asset, AssetActAs, Beat, Entity, ID } from './types'
 
 /** 合成出来的音频素材统一打这个标签，重配时靠它找到上一版 */
 export const VOICEOVER_LABEL = '台词配音'
@@ -56,6 +57,70 @@ export function needsVoiceSlot(beat: Beat, assets: Asset[]): boolean {
       a.actAs !== 'reference' &&
       (a.draft || a.kind === 'material')
   )
+}
+
+/**
+ * 这一段在某一侧（关键帧 / 参考）里已经有的那格**配音占位**。
+ *
+ * 为什么需要它：配置口是颗常驻按钮，点一次就多一格。一个段只有一张嘴 ——
+ * 关键帧素材里出现两格「待配音·陈默」不代表能同时说两句话，只代表按钮被
+ * 点了两次。所以配置口要先问这里"是不是已经有一格了"，有就打开它去改。
+ */
+export function voiceSlotOf(
+  assets: Asset[],
+  beatId: ID,
+  actAs: AssetActAs = 'keyframe'
+): Asset | undefined {
+  return assets
+    .filter(
+      (a) =>
+        a.refId === beatId &&
+        a.media === 'audio' &&
+        a.draft === true &&
+        actAsOf(a) === actAs
+    )
+    .sort((a, b) => a.createdAt - b.createdAt)[0]
+}
+
+/** 这一段的配音**已经落成真素材**了吗（走时间轴那条，不含只借音色的参考音） */
+export function timelineVoiceOf(assets: Asset[], beatId: ID): Asset | undefined {
+  return assets.find(
+    (a) =>
+      a.refId === beatId &&
+      a.media === 'audio' &&
+      !a.draft &&
+      a.kind === 'material' &&
+      actAsOf(a) === 'keyframe'
+  )
+}
+
+/**
+ * 配置完全一样却重复存在的配音占位（只剩最早那格该留）。
+ *
+ * 怎么会有重复：配置口每点一次建一格，早期版本不会先看有没有 —— 同一个段上
+ * 就长出好几格一模一样的「待配音·陈默」。它们表达的是同一件事，页面上一排
+ * 三格同样的虚线，看起来像坏了。既然逐字段相同，删掉多余的不丢任何信息。
+ */
+export function redundantVoiceSlots(assets: Asset[], beatId?: ID): Asset[] {
+  const sig = (a: Asset) =>
+    [
+      a.refId,
+      actAsOf(a),
+      (a.voiceText ?? '').trim(),
+      (a.voiceStyle ?? '').trim(),
+      a.voiceSpeakerId ?? '',
+      Math.round(Number(a.frameIdx) || 0)
+    ].join('|')
+  const seen = new Set<string>()
+  const drop: Asset[] = []
+  for (const a of [...assets].sort((x, y) => x.createdAt - y.createdAt)) {
+    if (a.media !== 'audio' || a.draft !== true) continue
+    if (beatId && a.refId !== beatId) continue
+    const k = sig(a)
+    if (seen.has(k)) drop.push(a)
+    else seen.add(k)
+  }
+  return drop
 }
 
 export interface VoiceoverTarget {

@@ -23,6 +23,7 @@ import { useWorkflowStore } from '@/stores/workflow'
 import { useRunStore } from '@/stores/run'
 import { useOutputsStore, type SegmentPlanLite } from '@/stores/outputs'
 import { useCacheBindStore } from '@/stores/cacheBind'
+import { FULL_CLIP_KEY, clipKeyOf, useClipsStore } from '@/stores/clips'
 import { useDirectorStore } from '@/stores/director'
 import { packSegmentOf } from '@/domain/packInput'
 import {
@@ -50,6 +51,7 @@ import {
   wiredSigmasText
 } from '@/domain/secondPass'
 import { comfyPromptTimeline, comfyViewUrl } from '@/core/comfy'
+import type { ClipSource } from '@/core/backend'
 import {
   chainLabel,
   chainOfIndex,
@@ -85,6 +87,7 @@ import {
 
 export function useSegmentProducts(active: Ref<boolean>) {
   const project = useProjectStore()
+  const clips = useClipsStore()
   const registry = useRegistryStore()
   const beats = useBeatStore()
   const assembly = useAssemblyStore()
@@ -1207,8 +1210,70 @@ export function useSegmentProducts(active: Ref<boolean>) {
       if (res.skipped.length) {
         message.warning(`${res.skipped.length} 段被跳过（见导出结果）`, { duration: 8000 })
       }
+      // 导出即留档：分段与整片都在剧本台留一份
+      if (res.files.length) await keepClips(res.files)
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err), { duration: 9000 })
+    }
+  }
+
+  /* ------------------------------ 成片留档 ------------------------------ */
+
+  /**
+   * 把刚导出的分段 + 这一集的整片，在剧本台各留一份。
+   *
+   * 为什么放在导出之后自动做、而不是再给一个按钮：导出的 mp4 落在 ComfyUI
+   * 那台机器的 output 里，那目录不归剧本台管 —— 清一次缓存、换一版工作流、
+   * 或者只是改了段重跑，这些片就没了。用户点"导出"的意思是"这些是成片了"，
+   * 那就顺手把成片收进项目里；再要一次点击才能保住，等于把风险留给忘性。
+   *
+   * 失败不打断导出（文件在对面还在，用户能手动重来），但必须说出来：
+   * 悄悄失败会让人以为剧本台里有这份片，其实是空的。
+   */
+  async function keepClips(files: Array<{ filename: string; subfolder: string }>) {
+    const pid = project.currentId
+    if (!pid) return
+    const base = baseUrl.value
+    if (!base) return
+    const sources: ClipSource[] = files.map((f) => ({
+      key: clipKeyOf(f.filename),
+      label: clipKeyOf(f.filename),
+      kind: 'segment' as const,
+      base,
+      filename: f.filename,
+      subfolder: f.subfolder || '',
+      type: 'output'
+    }))
+    // 整片：最近一次有产物任务的第一个视频。段片段不走这条路（它们是 segment_clip）。
+    const film = films.value[0]?.outputs[0]
+    if (film) {
+      sources.push({
+        key: FULL_CLIP_KEY,
+        label: '整片',
+        kind: 'full',
+        base,
+        filename: film.filename,
+        subfolder: film.subfolder,
+        type: film.type || 'output'
+      })
+    }
+    try {
+      const saved = await clips.archive(pid, sources)
+      const bad = clips.lastFailed.length
+      if (saved.length) {
+        message.success(
+          bad
+            ? `已留档 ${saved.length} 份，${bad} 份没拉下来（见留档面板）`
+            : `已留档 ${saved.length} 份到剧本台（分段${film ? ' + 整片' : ''}）`,
+          { duration: 5000 }
+        )
+      } else if (bad) {
+        message.warning(`留档没成功：${clips.lastFailed[0]?.reason ?? '未知原因'}`, { duration: 9000 })
+      }
+    } catch (err) {
+      message.warning(`留档没成功：${err instanceof Error ? err.message : String(err)}`, {
+        duration: 9000
+      })
     }
   }
 
@@ -1216,6 +1281,40 @@ export function useSegmentProducts(active: Ref<boolean>) {
   function exportUrl(file: { filename: string; subfolder: string }): string {
     if (!file.subfolder) return ''
     return comfyViewUrl(baseUrl.value, file.filename, file.subfolder, 'output')
+  }
+
+  /**
+   * 手动把某条整片留一份。
+   *
+   * 自动留档只收"最近一次有产物任务"的那一条；跑了几版、想把当前看着这版留住时
+   * 靠这个按钮。键固定 `full` ⇒ 再留一次就是替换，目录里永远只有一份整片。
+   */
+  async function keepFilm(output: { filename: string; subfolder: string; type: string }) {
+    const pid = project.currentId
+    if (!pid || !baseUrl.value) return
+    try {
+      const saved = await clips.archive(pid, [
+        {
+          key: FULL_CLIP_KEY,
+          label: '整片',
+          kind: 'full',
+          base: baseUrl.value,
+          filename: output.filename,
+          subfolder: output.subfolder || '',
+          type: output.type || 'output'
+        }
+      ])
+      if (saved.length) message.success('整片已留一份在剧本台')
+      else {
+        message.warning(`整片没留住：${clips.lastFailed[0]?.reason ?? '未知原因'}`, {
+          duration: 9000
+        })
+      }
+    } catch (err) {
+      message.warning(`整片没留住：${err instanceof Error ? err.message : String(err)}`, {
+        duration: 9000
+      })
+    }
   }
 
   /* ------------------------------ 整片成片 ------------------------------ */
@@ -1411,6 +1510,10 @@ export function useSegmentProducts(active: Ref<boolean>) {
     // 整片
     redoing,
     redoFilm,
+    keepFilm,
+    // 成片留档（剧本台本地那一份）
+    clips,
+    keepClips,
     // 展示
     passLabel,
     passTone,

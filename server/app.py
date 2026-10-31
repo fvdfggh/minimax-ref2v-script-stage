@@ -14,6 +14,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -267,6 +268,53 @@ def _comfy_json_result(status: int, ct: str, payload: bytes) -> dict:
     except (json.JSONDecodeError, ValueError):
         pass
     return out
+
+
+# ------------------------------ 成片留档 ------------------------------
+
+#: 留档视频的键 → 磁盘文件名。键只保留 ASCII，因为要拼进 SAFE_FILE_RE 校验的
+#: 文件名；中文段名（"结尾"之类）在键里统一折成 `-`。
+_CLIP_KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def clip_key(raw: str) -> str:
+    key = _CLIP_KEY_RE.sub("-", str(raw or "")).strip("-")[:48]
+    return key or "clip"
+
+
+def clip_filename(key: str) -> str:
+    return f"clip_{clip_key(key)}.mp4"
+
+
+def download_comfy_media(url: str, target: Path) -> int:
+    """把 ComfyUI 上的一个产物**流式**落到本地文件，返回字节数。
+
+    为什么不用 `comfy_call` 再 `write_bytes`：整片动辄几百兆，读进内存再落盘
+    在这台机器上会直接把后端顶到内存峰值；而且它一旦超时，写了一半的文件会
+    留在目录里被当成"已经留好了"。这里先写 `.part`，完整收完才 `os.replace`，
+    中途失败就把临时文件删掉 —— 留档这件事不能有"看起来有"的中间态。
+    """
+    tmp = target.with_suffix(target.suffix + ".part")
+    req = urllib.request.Request(url, method="GET")
+    total = 0
+    try:
+        with _COMFY_OPENER.open(req, timeout=180) as resp, open(tmp, "wb") as fh:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                total += len(chunk)
+        if total <= 0:
+            raise ValueError("对方返回了 0 字节")
+        os.replace(tmp, target)
+        return total
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 # ------------------------------ 运行前服务（ModelHub） ------------------------------
@@ -820,6 +868,26 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
             raise ApiError(404, "素材不存在")
         return 200, {"__file__": str(path)}
 
+    # ---- 成片留档 ----
+    #
+    # 视频本体放在 `assets/` 下（打包项目时会被一起带走），元数据单独一份
+    # `clips.json`。这里按**键**取，不按文件名：键是稳定的（seg01 / full），
+    # 而文件名带 clip_ 前缀与固定扩展名，属于实现细节，别让前端记住它。
+    if len(parts) == 3 and parts[0] == "projects" and parts[2] == "clips":
+        return 200, {"items": ws.get_clips(parts[1])}
+
+    if len(parts) == 4 and parts[0] == "projects" and parts[2] == "clips":
+        key = clip_key(unquote(parts[3]))
+        row = next((r for r in ws.get_clips(parts[1]) if r.get("key") == key), None)
+        if row is None:
+            raise ApiError(404, "没有这条留档")
+        path = ws.asset_path(parts[1], clip_filename(key))
+        if not path.is_file():
+            # 登记还在、文件被人手工删了：明说，别回一个空视频让人以为没声
+            raise ApiError(404, "留档文件已经不在了（可能被手工删掉），重新留一份即可")
+        # 走 __media__ 而不是 __file__：视频要 Range，__file__ 那条路是整份吐
+        return 200, {"__media__": str(path)}
+
     if len(parts) == 3 and parts[0] == "projects" and parts[2] == "export":
         project = ws.get_project(parts[1])
         if project is None:
@@ -976,6 +1044,75 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
             raise ApiError(400, "空文件")
         name = ws.write_asset(parts[1], filename, raw)
         return 200, {"fileName": name}
+
+    # ---- 成片留档：把 ComfyUI 上的产物拉一份到本机 ----
+    #
+    # 为什么要留：ComfyUI 的缓存与 output 目录都不归剧本台管 —— 换一版工作流、
+    # 清一次缓存、或者只是重跑改了段时间线，那些 mp4 就"被顶成 stale"甚至删掉。
+    # 而"这一集的成片"是这一集的交付物，不能在剧本台里只是一个指向别人磁盘的链接。
+    #
+    # 键是覆盖语义：同一个 key 再存一次就替换旧文件（"保留一份最新"），
+    # 不是每次导出都往目录里堆一份新的。
+    if len(parts) == 3 and parts[0] == "projects" and parts[2] == "clips":
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list) or not items:
+            raise ApiError(400, "缺少 items（要留档的视频列表）")
+
+        pid = parts[1]
+        if ws.get_project(pid) is None:
+            raise ApiError(404, "项目不存在")
+
+        # 以 key 为唯一身份 upsert：旧文件同名，直接覆盖
+        rows = {str(r.get("key")): r for r in ws.get_clips(pid) if r.get("key")}
+        saved: list[dict] = []
+        failed: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = clip_key(str(item.get("key") or item.get("label") or ""))
+            filename = str(item.get("filename") or "").strip()
+            subfolder = str(item.get("subfolder") or "").strip()
+            type_ = str(item.get("type") or "output").strip() or "output"
+            if not filename:
+                failed.append({"key": key, "reason": "没有文件名（ComfyUI 那边叫什么）"})
+                continue
+            base = comfy_base(str(item.get("base") or ""))
+            url = f"{base}/view?" + urlencode(
+                {"filename": filename, "subfolder": subfolder, "type": type_}
+            )
+            target = ws.assets_dir(pid) / clip_filename(key)
+            try:
+                size = download_comfy_media(url, target)
+            except urllib.error.HTTPError as exc:
+                failed.append({"key": key, "reason": f"ComfyUI 回 {exc.code}：{filename}"})
+                continue
+            except ApiError as exc:
+                failed.append({"key": key, "reason": exc.message})
+                continue
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"key": key, "reason": f"{type(exc).__name__}: {exc}"})
+                continue
+            row = {
+                "key": key,
+                "label": str(item.get("label") or key),
+                "kind": str(item.get("kind") or "segment"),
+                "filename": clip_filename(key),
+                "bytes": size,
+                "at": int(time.time() * 1000),
+                # 留个出处：以后要"去 ComfyUI 找原件"还知道原文件名
+                "source": {"base": base, "filename": filename, "subfolder": subfolder, "type": type_},
+                "note": str(item.get("note") or ""),
+            }
+            rows[key] = row
+            saved.append(row)
+
+        ordered = sorted(rows.values(), key=lambda r: str(r.get("key") or ""))
+        ws.put_clips(pid, ordered)
+        return 200, {"saved": saved, "failed": failed, "items": ordered}
 
     # 设定图拼接：组头 + 三视图 → 1376×768 的 16:9 参考图（直接回 PNG 字节）
     #
@@ -1371,6 +1508,13 @@ def route_delete(parts: list[str], body: dict) -> tuple[int, Any]:
         ws.delete_asset(parts[1], unquote(parts[3]))
         return 200, {"ok": True}
 
+    if len(parts) == 4 and parts[0] == "projects" and parts[2] == "clips":
+        key = clip_key(unquote(parts[3]))
+        ws.delete_asset(parts[1], clip_filename(key))
+        rows = [r for r in ws.get_clips(parts[1]) if r.get("key") != key]
+        ws.put_clips(parts[1], rows)
+        return 200, {"ok": True, "items": rows}
+
     if len(parts) == 3 and parts[0] == "projects" and parts[2] == "meta":
         keys = body.get("keys")
         if not isinstance(keys, list):
@@ -1620,6 +1764,69 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._stream_from_comfy(f"{base}/minimax/director_opt/segment_clip?{qs}")
 
+    def _stream_local(self, path: Path) -> None:
+        """把磁盘上的留档视频流给浏览器，支持 Range。
+
+        和 `_stream_from_comfy` 是同一件事的两端：那边转发远端、这边读本地。
+        为什么不能直接 `_send_file`：那条路一次 `read_bytes()` 把整片读进内存，
+        而且不带 Accept-Ranges —— 交付页里点开一个 200MB 的整片，浏览器既不能
+        拖进度，也要先把整份下完才出第一帧。
+        """
+        if not path.is_file():
+            self._send_json(404, {"error": "留档文件不存在"})
+            return
+        size = path.stat().st_size
+        ctype = MIME_BY_EXT.get(path.suffix.lower(), "application/octet-stream")
+
+        start, end = 0, size - 1
+        partial = False
+        raw_range = self.headers.get("Range") or ""
+        if raw_range.startswith("bytes="):
+            spec = raw_range[6:].split(",")[0].strip()
+            first, _, last = spec.partition("-")
+            try:
+                if not first:
+                    # `bytes=-N`：最后 N 字节
+                    start, end = max(0, size - int(last)), size - 1
+                else:
+                    start = int(first)
+                    end = int(last) if last else size - 1
+            except ValueError:
+                start, end = 0, size - 1
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self._cors()
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            partial = True
+
+        length = end - start + 1
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self._cors()
+        self.end_headers()
+
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            # 用户拖进度条 = 主动掐断上一个响应，不是错误
+            return
+
     def _stream_from_comfy(self, url: str) -> None:
         """把 ComfyUI 的媒体流式转给浏览器，并原样透传 Range。
 
@@ -1765,6 +1972,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if isinstance(result, dict) and "__file__" in result:
                 self._send_file(Path(result["__file__"]))
+                return
+            if isinstance(result, dict) and "__media__" in result:
+                self._stream_local(Path(result["__media__"]))
                 return
             if isinstance(result, dict) and "__download__" in result:
                 self._send_bytes(

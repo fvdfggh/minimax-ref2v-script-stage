@@ -276,6 +276,84 @@ export async function backendDeleteAsset(projectId: string, fileName: string): P
   })
 }
 
+/* --------------------------- 成片留档 --------------------------- */
+
+/**
+ * 一条留档：剧本台自己磁盘上的**一份**成片。
+ *
+ * 为什么要有它：ComfyUI 的 output 与缓存都不归剧本台管。换一版工作流、清一次
+ * 缓存、或者只是改了段时间线重跑，那些 mp4 就被顶成 stale 乃至删掉 —— 而
+ * "这一集的成片"是这一集的交付物，在剧本台里不能只是一个指向别人磁盘的链接。
+ *
+ * 键（key）是稳定身份：`seg01` 这种按段、`full` 是整片。同一个键再留一次就
+ * 覆盖旧文件，等于"保留一份最新的"，不会越导越多。
+ */
+export interface ArchivedClip {
+  key: string
+  /** 人看的名字（段名或"整片"） */
+  label: string
+  kind: 'segment' | 'full' | string
+  /** 落盘文件名（在项目的 assets/ 下） */
+  filename: string
+  bytes: number
+  at: number
+  note?: string
+  /** 当初从 ComfyUI 哪个文件来的，方便回头找原件 */
+  source?: { base: string; filename: string; subfolder: string; type: string }
+}
+
+/** 要留档的一个来源：就是 ComfyUI `/view` 的三个参数 + 它的地址 */
+export interface ClipSource {
+  key: string
+  label?: string
+  kind?: 'segment' | 'full'
+  base: string
+  filename: string
+  subfolder?: string
+  type?: string
+  note?: string
+}
+
+export async function backendListClips(projectId: string): Promise<ArchivedClip[]> {
+  const res = await api<{ items: ArchivedClip[] }>(`projects/${encodeURIComponent(projectId)}/clips`)
+  return res.items ?? []
+}
+
+/**
+ * 把 ComfyUI 上的若干产物拉一份到本机。
+ *
+ * 超时按**体积**给：整片几百兆在机械盘上要几十秒，8 秒的默认值必然超时，
+ * 而超时后前端会以为失败、用户会再点一次，白搬两遍。这里给 10 分钟，
+ * 并且后端是先写 `.part` 再改名 —— 中途断了不会留下半截文件冒充成片。
+ */
+export async function backendArchiveClips(
+  projectId: string,
+  items: ClipSource[]
+): Promise<{ saved: ArchivedClip[]; failed: Array<{ key: string; reason: string }>; items: ArchivedClip[] }> {
+  if (!items.length) return { saved: [], failed: [], items: [] }
+  return await api(
+    `projects/${encodeURIComponent(projectId)}/clips`,
+    jsonInit('POST', { items }),
+    600000
+  )
+}
+
+export function backendClipUrl(projectId: string, key: string): string {
+  return `${base}/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(key)}`
+}
+
+export async function backendDeleteClip(projectId: string, key: string): Promise<ArchivedClip[]> {
+  const res = await api<{ items: ArchivedClip[] }>(
+    `projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(key)}`,
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    }
+  )
+  return res.items ?? []
+}
+
 export async function backendExportProjectZip(projectId: string): Promise<Blob> {
   const res = await fetch(`${base}/api/projects/${encodeURIComponent(projectId)}/export`)
   if (!res.ok) throw new Error(`导出失败：${res.status}`)

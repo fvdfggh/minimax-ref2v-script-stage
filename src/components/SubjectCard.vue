@@ -11,6 +11,7 @@
  */
 import { computed } from 'vue'
 import { ENTITY_TYPE_LABEL } from '@/domain/registry'
+import { refKindOf } from '@/domain/refSheet'
 import type { Entity } from '@/domain/types'
 
 const props = withDefaults(
@@ -36,10 +37,20 @@ const desc = computed(() => {
   return t || ''
 })
 
-/** 角色缺音色 = 到 ② 配音时会卡住；场景缺图 = 出片没参考。两种都值得在卡上标出来 */
+/**
+ * 卡上要一眼看出"这个人还缺什么"：
+ *   缺参考图 / 参考图未拼接 —— 角色出片前必须是一张「组头 + 三视图」拼图（见 domain/gate ③），
+ *                              只有一张脸也算不合格，只是以前没在卡上说过；
+ *   缺声音描述               —— 到 ② 配音会卡住；
+ *   缺图（场景 / 道具）       —— 出片没有参考。
+ */
 const gaps = computed(() => {
   const out: string[] = []
-  if (!props.entity.pictureN) out.push('缺参考图')
+  if (!props.entity.pictureN) {
+    out.push('缺参考图')
+  } else if (props.entity.type === 'character' && refKindOf(props.entity) !== 'compose') {
+    out.push('参考图未拼接')
+  }
   if (props.entity.kind === 'speaking' && !(props.entity.voiceDesc ?? '').trim()) out.push('缺声音描述')
   return out
 })

@@ -182,11 +182,23 @@ body {
   --stage-soft: var(--m-slate-soft);
   --stage-ink: var(--m-slate-ink);
 }
-[data-stage='split'],
-[data-stage='deliver'] {
+[data-stage='split'] {
   --stage: var(--m-blue);
   --stage-soft: var(--m-blue-soft);
   --stage-ink: var(--m-blue-ink);
+}
+/*
+ * ⑤ 交付 = 落版色（琥珀）。
+ *
+ * 以前它和「① 拆解」共用同一个蓝色，两个阶段页长得完全一样 —— 从拆解切到交付，
+ * 只有内容变了，界面的"身份"没变。交付是流水线的终点、产出的是给别人用的成品，
+ * 给它一套自己的颜色（琥珀 = 盖章/成品），一排 tab 里第一个能认出来。
+ * 注意：这只是识别色，不表状态；通过/警告/错误仍然走 ok/warn/err。
+ */
+[data-stage='deliver'] {
+  --stage: var(--m-amber);
+  --stage-soft: var(--m-amber-soft);
+  --stage-ink: var(--m-amber-ink);
 }
 [data-stage='enrich'],
 [data-stage='localize'] {
@@ -606,6 +618,15 @@ body {
 .stage-tab.t-ok .stage-tab-mark {
   color: var(--ok);
   background: var(--ok-soft);
+}
+
+/*
+ * 已经过了的阶段，选中时也保持中性灰（一排全染色反而看不出在哪一页）。
+ * 例外是交付：它是流水线终点，用本页的落版色标出来，一眼知道"成品在这里"。
+ * 只染这一页，不动其它六个 tab 的中性约定。
+ */
+[data-stage='deliver'] .stage-tab.t-ok.active {
+  color: var(--stage-ink);
 }
 
 .stage-tab.t-warn {

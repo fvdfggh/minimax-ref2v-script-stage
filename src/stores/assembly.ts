@@ -30,7 +30,7 @@ import {
   staleDiffOf,
   type SourceDiff
 } from '@/domain/cascade'
-import { deliveryFields, langOf } from '@/domain/lang'
+import { deliveryFields, langOf, promptFields } from '@/domain/lang'
 import { baselineOf, migrateLegacyPairs, syncOf, withSide } from '@/domain/pairs'
 import {
   reconcileWithGaps,
@@ -1209,8 +1209,9 @@ export const useAssemblyStore = defineStore('assembly', () => {
     settings: ProjectSettings = DEFAULT_SETTINGS
   ): string {
     const segments = views.map((v, i) => {
-      // 导出跟交付页、门禁同一口径：en 模式导出英文终稿，zh 模式导出中文工作稿
-      const fields = { ...deliveryFields(v.fields, v.fieldsEn, langOf(settings)) }
+      // 导出跟跑片同一个口径（`domain/lang.promptFields`）：
+      // 逐字段英文优先、没翻的补中文 —— 导出的东西和实际提交的内容必须一字不差
+      const fields = { ...promptFields(v.fields, v.fieldsEn) }
       return {
         index: i + 1,
         refPrev: v.refPrev,

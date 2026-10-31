@@ -26,6 +26,7 @@ import {
   type GenerationAction,
   type StageGate
 } from '@/domain/gate'
+import { promptFields } from '@/domain/lang'
 
 export const useGateStore = defineStore('gate', () => {
   const project = useProjectStore()
@@ -57,13 +58,15 @@ export const useGateStore = defineStore('gate', () => {
     assembly: assembly.current,
     // beatIds 是"链"判定要用的：链是段级的，素材卡片是 beat 级的
     /*
-     * 门禁看的是**要交付的那份**：en 模式看英文终稿，zh 模式看中文工作稿。
-     * 跟 ⑤ 交付页显示、导演包提示词、导出用的是同一个函数 —— 三者必须一致，
-     * 否则就会出现「页面上明明写着，门禁却报字段为空」。
+     * 门禁看的是**实际要提交的那份**：逐字段英文优先、缺的补中文
+     * （`domain/lang.promptFields`，和 `domain/packInput` 组提示词用的是同一个）。
+     *
+     * 以前这里按工作语言二选一，双栏之后会打架：英文翻好了但中文没写，
+     * 页面右栏明明有字，门禁却按中文那份报"字段为空"。
      */
     segments: views.value.map((v) => ({
       ...v,
-      fields: v.delivery,
+      fields: promptFields(v.fields, v.fieldsEn),
       beatIds: v.group.beatIds,
       refPrev: v.refPrev
     })),

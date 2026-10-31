@@ -14,7 +14,7 @@
  */
 import { collectEntities } from './beats'
 import { composeSegmentText } from './derive'
-import { deliveryFields, langOf } from './lang'
+import { promptFields } from './lang'
 import { beatWindowsOf } from './frames'
 import {
   actAsOf,
@@ -243,8 +243,15 @@ export function packSegmentOf(
   return {
     id: v.group.id,
     frames: v.frames,
-    // 提示词要跟「交付页看到的」同一份：en 模式打包英文终稿，zh 模式打包中文工作稿
-    prompt: composeSegmentText(schema, deliveryFields(v.fields, v.fieldsEn, langOf(settings))),
+    /*
+     * 提交给模型的提示词固定走**英文口径**，跟界面语言开关无关。
+     *
+     * 参考图槽位（<Picture N>）、镜头语法（[Shot N] / says: / fully_preserved）
+     * 在 MiniMax 那边都是按英文设计的，中文自由描述在导入端会静默降级
+     * （参考图被清空、段退化成 t2v）—— 这也是本地化阶段存在的理由。
+     * 还没翻的字段自动回退中文，所以中文阶段照旧能跑。
+     */
+    prompt: composeSegmentText(schema, promptFields(v.fields, v.fieldsEn)),
     refPrev: v.refPrev,
     continuityFromPrev: v.continuityFromPrev ?? v.seam?.continuityFromPrev ?? false,
     continuityToNext: v.continuityToNext ?? v.nextSeam?.continuityToNext ?? false,

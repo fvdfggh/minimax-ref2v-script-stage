@@ -2,6 +2,7 @@ import specText from '../../../说明.txt?raw'
 import type { Asset, Beat, Entity, EntityKind, EntityType, FieldSchema, Lang, SeamAnalysis } from '@/domain/types'
 import { subjectTag, sxTag } from '@/domain/registry'
 import { BEAT_KIND_LABEL, resolveSubjectId } from '@/domain/beats'
+import { SPEECH_STYLE_TAGS } from '@/domain/voiceStyle'
 import type { ChatMessage } from './types'
 
 /* ------------------------------------------------------------------ *
@@ -1307,6 +1308,86 @@ ${input.note ? `\n【补充要求】${input.note}\n` : ''}
 【我的要求】${input.brief}
 
 请直接输出这一条英文提示词。`
+    }
+  ]
+}
+
+/* ------------------------------------------------------------------ *
+ * 说话提示词（s2-pro 的情绪控制）
+ * ------------------------------------------------------------------ */
+
+export interface SpeechStyleInput {
+  /** 要念的台词原文：只用来判断怎么念，**不许**改写 */
+  text: string
+  /** 这一段是什么类型（台词 / 旁白 / 动作） */
+  kind?: string
+  /** 运镜 / 画面：身体状态（喘、抖、跑）多半在这里 */
+  direction?: string
+  visualDesc?: string
+  /** 说话人：名字 + 人物描述，只用它的性格与年龄线索，音色已经固定 */
+  speaker?: string
+  /** 前后台词 —— 情绪常常是接着上一句来的 */
+  before?: string
+  after?: string
+  /** 台词语言 */
+  language?: Lang
+  /** 用户那句口语要求（"这句他在压着火"） */
+  brief?: string
+  /** 已有的提示词：重写时当起点，别把已经对的部分推翻 */
+  current?: string
+}
+
+/**
+ * 让模型写出「这句台词怎么念」—— 也就是 s2-pro 的内联标签串。
+ *
+ * 为什么不让它顺手把台词也标注一遍：
+ *   台词是用户要念的字，模型一改就与画面对不上字幕、也与用户改过的版本脱节。
+ *   s2 的标签本来就支持前置作用于整句，句子内部的停顿/重音用户自己写更准。
+ *
+ * 输出是**纯文本一行标签**而不是 JSON：只有一行标签，套 JSON 只会多一层解析失败。
+ */
+export function buildSpeechStyleMessages(input: SpeechStyleInput): ChatMessage[] {
+  const lang = input.language ?? 'zh'
+  const tags = Object.values(SPEECH_STYLE_TAGS).flat()
+
+  return [
+    {
+      role: 'system',
+      content: `你是影视配音的导演，负责给一句台词定「怎么念」。
+
+下游是 Fish Audio s2-pro：它的情绪控制不接受参数，而是读文本里的**方括号标签**，
+标签可以放在台词的任意位置，作用于它附近的词。你的输出会被原样拼在这句台词前面，
+一个字符都不改地送进语音模型。
+
+硬性要求：
+1. 只输出**一行标签**：2~4 个，每个都写成 [小写英文]，标签之间空一格。
+   例：[angry] [low voice] [slow]
+   不要输出台词、不要输出解释、不要加引号、不要 Markdown、不要 JSON、不要"标签："前缀。
+2. 优先用官方高频词：${tags.join(' ')}。
+   官方词表表达不了时才用简短英文自由描述，例如 [trembling with anger]、
+   [trying not to cry]、[reading a bedtime story]。
+3. 只写**怎么说**（情绪、音量、语速、气息、音色质感之外的发声状态）。
+   不写"谁在说"、不写年龄性别、不写音色（音色已经由音色包固定，写了会打架）、
+   不写画面、运镜、环境音、背景音乐。
+4. 语气必须来自台词本身和情境，**不要加人物没有的情绪**：一句平铺直叙的
+   交代信息，就该是 [calm] 或 [matter-of-fact]；不要为了"有感情"硬塞 [excited]。
+5. 中文台词也用英文标签（模型跨语言通用），标签里的词不要用中文。
+6. 若给了【已有提示词】，保留其中仍然成立的部分，只改不对的地方。`
+    },
+    {
+      role: 'user',
+      content: `【台词】${input.text.trim()}${input.kind ? `\n【类型】${input.kind}` : ''}${
+        input.speaker ? `\n【说话人】${input.speaker}` : ''
+      }${input.direction ? `\n【运镜】${input.direction}` : ''}${
+        input.visualDesc ? `\n【画面】${input.visualDesc}` : ''
+      }${input.before ? `\n【上一句】${input.before}` : ''}${
+        input.after ? `\n【下一句】${input.after}` : ''
+      }${input.current ? `\n【已有提示词】${input.current}` : ''}${
+        input.brief ? `\n【导演要求】${input.brief}` : ''
+      }
+【台词语言】${lang === 'en' ? '英文' : '中文'}
+
+只输出这一行标签。`
     }
   ]
 }

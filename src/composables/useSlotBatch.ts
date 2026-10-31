@@ -20,7 +20,8 @@ import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
 import { useImageStore } from '@/stores/images'
 import { voiceSpeak } from '@/core/voice'
-import { VOICEOVER_LABEL } from '@/domain/voiceover'
+import { useSpeechStyle } from '@/composables/useSpeechStyle'
+import { VOICEOVER_LABEL, VOICEOVER_PREFIX } from '@/domain/voiceover'
 import { secondsLabel, speechFitOf, speechFramePatch } from '@/domain/audioFrames'
 import { beatFrames } from '@/domain/timing'
 import { actAsOf, frameOf, materialFrameOf } from '@/domain/references'
@@ -49,12 +50,37 @@ export function useSlotBatch() {
   const message = useMessage()
 
   const settings = computed(() => project.settings)
+  const speechStyle = useSpeechStyle()
 
   /* ------------------------------ 语音 ------------------------------ */
 
   const synthing = ref(false)
   const synthDone = ref(0)
   const synthTotal = ref(0)
+  /** 这一轮里现场补写了几条说话提示词 —— 结束时说一声，否则像凭空多了次模型调用 */
+  const synthStyled = ref(0)
+
+  /**
+   * 这一格该怎么念：有存下来的就用存的；没有就现写一条并落库。
+   *
+   * 为什么要"现写"而不是不加：用户点的是「批量配音」，期待的是配出来的东西
+   * 有情绪。让他先把每一格都去弹窗里点一次 AI，等于把批量废掉了。
+   * 写不出来（没配模型 / 模型抽风）就退回不带提示词 —— 平一点比跑不动强，
+   * 而且提示词栏空着，用户一眼能看出这一格没定过念法。
+   */
+  async function styleOf(slot: Asset, beat: Beat, text: string): Promise<string> {
+    const saved = (slot.voiceStyle ?? '').trim()
+    if (saved) return saved
+    if (!speechStyle.ready.value) return ''
+    try {
+      const style = await speechStyle.suggest(beat, { text, brief: slot.voiceStyleBrief })
+      await registry.updateAsset(slot.id, { voiceStyle: style })
+      synthStyled.value += 1
+      return style
+    } catch {
+      return ''
+    }
+  }
 
   /**
    * 按一格的配置合成语音。成功返回新落库的音频素材，失败抛错（调用方决定怎么说）。
@@ -70,7 +96,9 @@ export function useSlotBatch() {
 
     const frames = beatFrames(beat, settings.value)
     const onTimeline = actAsOf(slot) === 'keyframe'
-    const blob = await voiceSpeak(speaker.voicePack.id, text)
+    // s2-pro 的情绪靠文本里的标签，所以先把"怎么念"写出来再送合成（见 domain/voiceStyle）
+    const style = await styleOf(slot, beat, text)
+    const blob = await voiceSpeak(speaker.voicePack.id, text, style)
     const file = new File([blob], `voice_${speaker.voicePack.id}.wav`, { type: 'audio/wav' })
     const asset = await registry.addBeatAsset(beat.projectId, beat.id, file, {
       kind: 'material',
@@ -80,6 +108,21 @@ export function useSlotBatch() {
     })
     // 占位让位：本体已经有了，留着它只会让人以为还要再合成一次
     await registry.removeAsset(slot.id)
+    if (onTimeline) {
+      /*
+       * 重配：这一段上一条**机器合成的**台词配音也一起让位。
+       *
+       * 只认文件名前缀 voice_（合成产物的固定前缀），不认 label —— 用户自己传
+       * 进来的音频万一同名，按 label 匹配就会把人家的东西删掉。
+       * 不删的话，同一段上会同时躺着两条「音·台词配音」，打包进时间轴后两句
+       * 话叠在一起念，谁也听不出哪条是新的。
+       */
+      for (const old of registry.assets) {
+        if (old.id === asset.id || old.refId !== beat.id || old.media !== 'audio') continue
+        if (old.draft || !(old.originalName ?? '').startsWith(VOICEOVER_PREFIX)) continue
+        await registry.removeAsset(old.id)
+      }
+    }
     if (onTimeline) {
       const fit = speechFitOf(beat, registry.assets, settings.value)
       const framePatch = speechFramePatch(beat, fit)
@@ -94,6 +137,7 @@ export function useSlotBatch() {
     synthing.value = true
     synthTotal.value = pairs.length
     synthDone.value = 0
+    synthStyled.value = 0
     let ok = 0
     let fail = 0
     let firstErr = ''
@@ -112,8 +156,9 @@ export function useSlotBatch() {
     } finally {
       synthing.value = false
     }
+    const styled = synthStyled.value ? `（其中 ${synthStyled.value} 格现场补写了说话提示词）` : ''
     if (fail) message.warning(`合成完成 ${ok} 格，${fail} 格失败：${firstErr}`)
-    else message.success(`已合成 ${ok} 格语音，占位换成了真素材`)
+    else message.success(`已合成 ${ok} 格语音，占位换成了真素材${styled}`)
     return { total: pairs.length, ok, fail, firstErr }
   }
 
@@ -215,6 +260,7 @@ export function useSlotBatch() {
     synthDone,
     synthTotal,
     synthLabel,
+    synthStyled,
     genning,
     genDone,
     genTotal,

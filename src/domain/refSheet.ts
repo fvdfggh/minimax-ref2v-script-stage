@@ -465,9 +465,10 @@ export function refKindOf(e: {
 /**
  * 这个角色的参考图够不够用。返回一句人话，null = 没问题。
  *
- * 口径（2026-10-29 定）：**参考图必须是头 + 身子的拼接图**。
+ * 口径（2026-10-29 定，10-31 收紧）：**参考图必须是头 + 身子的拼接图，而且不能没有**。
  * 只给一张头，模型拿不到身高、体型、衣服，每一段都会重新编一个穿法；
- * 只给三视图又认不准脸。所以只有 compose 算合格，其余一律提示。
+ * 只给三视图又认不准脸；干脆不给图，等于每段都在瞎猜一个人。
+ * 所以只有 compose 算合格，其余一律报问题（包括"没有"）。
  */
 export function refProblemOf(e: {
   pictureN?: number | null
@@ -476,8 +477,19 @@ export function refProblemOf(e: {
 }): string | null {
   if (e.type && e.type !== 'character') return null
   const kind = refKindOf(e)
-  if (kind === 'none' || kind === 'compose') return null
+  if (kind === 'compose') return null
+  if (kind === 'none') return '还没有参考图：必须是「组头 + 三视图」拼成的一张，缺就先补齐'
   if (kind === 'head') return '参考图只有一张头：拿不到身高、体型和穿着，出片会每段换一套衣服'
   if (kind === 'view') return '参考图只有三视图：全身有穿着，但脸太小且多朝侧面，认脸不稳'
   return '参考图是直接上传的单张图：头和身子是否都在里面无从判断，建议走设定图组拼一张'
+}
+
+/**
+ * 这一组能不能拼（有组头 + 至少一张三视图）。
+ *
+ * 用来给"默认值"找料：数据已经够拼，只是没人点过「拼参考图」时，系统自己拼一张，
+ * 别让参考图停在单张头上等用户发现。
+ */
+export function composableGroupOf(sheet: RefSheet): RefSheetGroup | null {
+  return sheet.groups.find((g) => !!g.headId && g.viewIds.length > 0) ?? null
 }

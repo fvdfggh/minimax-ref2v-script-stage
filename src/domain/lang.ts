@@ -199,3 +199,33 @@ export function cjkFields(
     .map((f) => f.key)
     .filter((k) => hasCjkOutsideD(fields[k]))
 }
+
+/**
+ * **跑片提交口径**：逐字段取英文，英文缺的那一项补中文。
+ *
+ * 为什么不直接 `deliveryFields(..., 'en')`：那个是**整份二选一**。本地化做到
+ * 一半时，整份取英文会把还没翻的字段变成空格子 —— 提示词里凭空少一整段描述，
+ * 比用中文更糟；整份取中文又等于白本地化。
+ *
+ * 逐字段补全之后：翻好的走英文，没翻的保留中文，提示词永远是"最全的那一份"。
+ * 交付页的右栏（EN）也按这个口径显示缺项提示。
+ */
+export function promptFields(
+  zh: Record<string, string>,
+  en: Record<string, string> | undefined
+): Record<string, string> {
+  const out: Record<string, string> = { ...zh }
+  for (const [k, v] of Object.entries(en ?? {})) {
+    if ((v ?? '').trim()) out[k] = v
+  }
+  return out
+}
+
+/** 英文侧有内容、但缺了哪些字段（交付页据此提示"这一段还没翻完"） */
+export function missingEnKeys(
+  keys: string[],
+  en: Record<string, string> | undefined
+): string[] {
+  const e = en ?? {}
+  return keys.filter((k) => !(e[k] ?? '').trim())
+}

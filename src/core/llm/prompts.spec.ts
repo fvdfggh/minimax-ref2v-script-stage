@@ -4,6 +4,7 @@ import {
   buildEntityExtractMessages,
   buildGlossaryMessages,
   buildKeyframePlanMessages,
+  buildSpeechStyleMessages,
   buildSegmentFillMessages,
   buildStage1Messages,
   buildStage2Messages,
@@ -586,5 +587,57 @@ describe('阶段一：外部项目主体', () => {
     expect(system.content).toContain('斑驳的木梁')
     // 场景的描述标签应是「环境」，不是「长相」
     expect(system.content).toContain('环境：斑驳的木梁')
+  })
+})
+
+describe('buildSpeechStyleMessages：先写"怎么念"，再交给 s2-pro', () => {
+  it('系统提示词讲清下游只认方括号标签，并要求只输出一行标签', () => {
+    const [sys] = buildSpeechStyleMessages({ text: '我不信。' })
+    expect(sys.content).toContain('只输出**一行标签**')
+    expect(sys.content).toContain('[angry] [low voice] [slow]')
+    // 官方高频词要进候选，否则模型自己发明标签
+    expect(sys.content).toContain('whisper')
+    expect(sys.content).toContain('emphasis')
+    // 音色已经由音色包固定，提示词里再写音色会打架
+    expect(sys.content).toContain('不写音色')
+  })
+
+  it('台词原样进 user，并强调不许改写：台词是要念的字', () => {
+    const [, user] = buildSpeechStyleMessages({ text: '我不信。你再说一遍。' })
+    expect(user.content).toContain('【台词】我不信。你再说一遍。')
+    expect(user.content).toContain('只输出这一行标签')
+  })
+
+  it('前后句 / 画面 / 说话人 / 导演要求都进上下文（情绪常常接着上一句来）', () => {
+    const [, user] = buildSpeechStyleMessages({
+      text: '好。',
+      kind: '台词',
+      speaker: '陈默 — 三十岁，刑警',
+      direction: '手持跟拍',
+      visualDesc: '他把烟按灭在桌上',
+      before: '你到底说不说？',
+      after: '那就别怪我了。',
+      brief: '他在压着火',
+      current: '[calm]'
+    })
+    expect(user.content).toContain('【说话人】陈默 — 三十岁，刑警')
+    expect(user.content).toContain('【上一句】你到底说不说？')
+    expect(user.content).toContain('【下一句】那就别怪我了。')
+    expect(user.content).toContain('【运镜】手持跟拍')
+    expect(user.content).toContain('【导演要求】他在压着火')
+    // 重写时以已有提示词为起点，别把对的部分推翻
+    expect(user.content).toContain('【已有提示词】[calm]')
+  })
+
+  it('没给的上下文不出现空行（不要把"（无）"喂给模型）', () => {
+    const [, user] = buildSpeechStyleMessages({ text: '嗯。' })
+    expect(user.content).not.toContain('【上一句】')
+    expect(user.content).not.toContain('【已有提示词】')
+    expect(user.content).toContain('【台词语言】中文')
+  })
+
+  it('英文台词标成英文，标签仍然是英文（模型跨语言通用）', () => {
+    const [, user] = buildSpeechStyleMessages({ text: 'I don’t buy it.', language: 'en' })
+    expect(user.content).toContain('【台词语言】英文')
   })
 })

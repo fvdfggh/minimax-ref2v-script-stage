@@ -34,6 +34,14 @@ SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 #: ``assets`` 存的是素材元数据（编号/标签/文件名），图片本体在同级 assets/ 目录里。
 COLLECTIONS = ("entities", "beats", "assemblies", "assets")
 
+#: 成片留档的索引（**不是**集合）。
+#:
+#: 为什么不放进 COLLECTIONS：集合会被前端当成一张表全量拉走、也会进导入导出，
+#: 而留档视频的元数据只服务「交付页的留档面板」，混进正式集合里等于往素材表
+#: 和字段表旁边塞一张"跟剧本无关"的表。文件本体放 `assets/`（打包时自动带上），
+#: 元数据单独一份 clips.json —— 文件与登记分开，删档时两边都要动。
+CLIPS_NAME = "clips.json"
+
 EXPORT_FORMAT = "scriptstage-project"
 #: 1 = 只打一个 project 目录（老格式，导入仍然认）
 #: 2 = 项目树（项目 + 各集）+ 素材 + 音色包，换设备能直接接着用
@@ -407,6 +415,17 @@ class Workspace:
         path = self.asset_path(project_id, filename)
         if path.is_file():
             path.unlink()
+
+    # --------------------------- 成片留档 ---------------------------
+
+    def clips_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / CLIPS_NAME
+
+    def get_clips(self, project_id: str) -> list[dict]:
+        return _rows_of(_read_json(self.clips_path(project_id), []))
+
+    def put_clips(self, project_id: str, rows: list[dict]) -> None:
+        _atomic_write_json(self.clips_path(project_id), rows)
 
     # ------------------------------ 导出 ------------------------------
 

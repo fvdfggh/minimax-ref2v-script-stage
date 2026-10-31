@@ -15,6 +15,7 @@ import {
   masterHeadPrompt,
   nextGroupLabel,
   patchGroup,
+  composableGroupOf,
   refKindOf,
   refProblemOf,
   removeGroup,
@@ -360,7 +361,7 @@ describe('参考图必须是「头 + 身子」拼接', () => {
     expect(refProblemOf(e)).toContain('只有三视图')
   })
 
-  it('拼接图才算合格；没有参考图也不算问题（纯文本实体合法）', () => {
+  it('只有拼接图算合格', () => {
     const ok = {
       type: 'character',
       pictureN: 3,
@@ -371,7 +372,12 @@ describe('参考图必须是「头 + 身子」拼接', () => {
     }
     expect(refKindOf(ok)).toBe('compose')
     expect(refProblemOf(ok)).toBeNull()
-    expect(refProblemOf({ type: 'character', pictureN: null })).toBeNull()
+  })
+
+  it('连参考图都没有也是问题：可以有默认，但不能没有', () => {
+    expect(refProblemOf({ type: 'character', pictureN: null })).toContain('还没有参考图')
+    // 有 <Picture N> 但没有设定图组（老数据）同样不合格
+    expect(refProblemOf({ type: 'character', pictureN: 4, refSheet: null })).not.toBeNull()
   })
 
   it('场景 / 道具不走设定图组，不该被这条规则误伤', () => {
@@ -383,5 +389,31 @@ describe('参考图必须是「头 + 身子」拼接', () => {
     const e = { type: 'character', pictureN: 2, refSheet: null }
     expect(refKindOf(e)).toBe('upload')
     expect(refProblemOf(e)).toContain('单张图')
+  })
+})
+
+describe('composableGroupOf：能拼的组（给"默认值"找料）', () => {
+  const g = (p: Record<string, unknown>) => ({ label: 'x', createdAt: 0, ...p }) as never
+
+  it('组头 + 至少一张三视图才算能拼', () => {
+    const sheet = { masterId: null, groups: [g({ id: 'g1', headId: 'h1', viewIds: [] })], active: null }
+    expect(composableGroupOf(sheet as never)).toBeNull()
+  })
+
+  it('有头有视图就返回那一组（跳过只有头的组）', () => {
+    const sheet = {
+      masterId: null,
+      groups: [
+        g({ id: 'g1', headId: 'h1', viewIds: [] }),
+        g({ id: 'g2', headId: 'h2', viewIds: ['v1'] })
+      ],
+      active: null
+    }
+    expect(composableGroupOf(sheet as never)?.id).toBe('g2')
+  })
+
+  it('没有组头的组不算（拼图左边必须是头）', () => {
+    const sheet = { masterId: null, groups: [g({ id: 'g1', headId: '', viewIds: ['v1'] })], active: null }
+    expect(composableGroupOf(sheet as never)).toBeNull()
   })
 })

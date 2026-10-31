@@ -35,7 +35,7 @@ import { frameLabel, keyframesOf, slotDraftsOf, startFrameLabel } from '@/domain
 import { keyframeDrift } from '@/domain/keyframeDrift'
 import { beatFrames } from '@/domain/timing'
 import { useSlotBatch, type SlotPair } from '@/composables/useSlotBatch'
-import { needsVoiceSlot } from '@/domain/voiceover'
+import { needsVoiceSlot, redundantVoiceSlots } from '@/domain/voiceover'
 import type { Asset, Beat, ID } from '@/domain/types'
 
 const emit = defineEmits<{ changed: [] }>()
@@ -146,13 +146,29 @@ async function ensureVoiceSlots() {
   ensuring.value = true
   let touched = false
   try {
+    /*
+     * 0. 先把配置完全一样的重复占位收掉。
+     *
+     * 上一版这里只会"建"不会"收"：配置口点一次就多一格，同一个段上能并排
+     * 躺着三格一模一样的「待配音·陈默」—— 页面看起来像出了 bug，批量合成时
+     * 还会拿同一句话合成三遍。逐字段相同的格子删掉不丢信息，所以直接收。
+     */
+    for (const dup of redundantVoiceSlots(registry.assets)) {
+      await registry.removeAsset(dup.id)
+      touched = true
+    }
     for (const b of list.value) {
       const text = (b.dialogue ?? '').trim()
       // ① 已有的自动格：台词改了就跟上（用户改过文本的 auto 已为 false）
       for (const a of registry.assets) {
         if (a.refId !== b.id || !a.draft || !a.auto || a.media !== 'audio') continue
         if (text && (a.voiceText ?? '').trim() !== text) {
-          await registry.updateAsset(a.id, { voiceText: text })
+          /*
+           * 台词换了，按**旧台词**定的念法就不再成立（"这句他在压着火"对新写的一句
+           * 大概率是错的）。这一格本来就 auto —— 文本自动、念法也跟着重来，
+           * 下次合成时再按新台词写一条。
+           */
+          await registry.updateAsset(a.id, { voiceText: text, voiceStyle: undefined })
           touched = true
         }
       }
@@ -565,7 +581,7 @@ async function confirmAllReady() {
           :disabled="slotBatch.synthing.value"
           :title="
             audPairs.length
-              ? `按配置把 ${audPairs.length} 格语音一次合成（每格用自己的文本与音色，从自己配的那一帧起）`
+              ? `按配置把 ${audPairs.length} 格语音一次合成（每格用自己的文本 / 说话提示词 / 音色，从自己配的那一帧起）`
               : '还没有待配音的格子：台词段会自动带一格，动作段点「＋音频配置」'
           "
           data-en-batch="synth"

@@ -373,6 +373,10 @@ export const useRegistryStore = defineStore('registry', () => {
   /**
    * 把某张设定图**定为参考图**（写进 <Picture N>）。
    *
+   * ⚠️ 界面上已经没有这个入口了（2026-10-31）：参考图必须是「组头 + 三视图」
+   * 拼成的一张，单张头 / 单张三视图都不合格。这个函数留着是给数据迁移与测试用，
+   * 不要再挂回按钮上 —— 挂回去就等于给"不合格参考图"开了后门。
+   *
    * 做法是把像素覆盖到主体现有的参考图槽位，而不是把这张图的编号改掉：
    * Picture N 是外部引用（导演包、关键帧、别的段都按它找人），
    * 换编号等于换了个人。文件名不动也顺手解决了缓存 —— 上层加 `?v=` 破缓存即可。
@@ -677,6 +681,10 @@ export const useRegistryStore = defineStore('registry', () => {
       promptBrief?: string
       /** 音频槽：要念的文本 */
       voiceText?: string
+      /** 音频槽：说话提示词（s2-pro 的内联情绪标签） */
+      voiceStyle?: string
+      /** 音频槽：写提示词时用户给的那句口语要求 */
+      voiceStyleBrief?: string
       /** 音频槽：用谁的音色（主体 id） */
       voiceSpeakerId?: ID
       /** 槽位落在第几帧（图片=落点，音频=起始帧；参考素材也有这一格） */
@@ -725,6 +733,8 @@ export const useRegistryStore = defineStore('registry', () => {
       prompt: audio ? undefined : opts.prompt ?? '',
       promptBrief: audio ? undefined : opts.promptBrief,
       voiceText: audio ? opts.voiceText ?? '' : undefined,
+      voiceStyle: audio ? opts.voiceStyle || undefined : undefined,
+      voiceStyleBrief: audio ? opts.voiceStyleBrief || undefined : undefined,
       voiceSpeakerId: audio ? opts.voiceSpeakerId : undefined,
       refAssetIds: audio ? undefined : [...(opts.refAssetIds ?? [])],
       draft: true,

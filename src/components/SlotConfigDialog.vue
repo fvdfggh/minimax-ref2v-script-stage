@@ -10,7 +10,12 @@
  *
  * 两种槽位共用这一个弹窗，只有表单不同：
  *   图片 —— 提示词 + 落点（关键帧要锁在某一帧上；参考素材不锁帧）；
- *   音频 —— 要念的文本 + 音色（取主体已固定的音色包）。
+ *   音频 —— 要念的文本 + 说话提示词 + 音色（取主体已固定的音色包）。
+ *
+ * 音频为什么比图片多一格「说话提示词」：
+ *   s2-pro 的情绪控制不是参数，是文本里的方括号标签（`[angry] [whispering]`）。
+ *   想让它"按情绪念"，就得先把念法写出来 —— 这一格就是那句念法，合成时
+ *   拼在台词前面（见 domain/voiceStyle）。文本是念什么，提示词是怎么念，分开存。
  *
  * 这里只负责**收配置**，不做出图 / 配音：保存后由卡片决定要不要顺手合成
  * （"保存并出图 / 保存并配音"），出图那条路仍然只有一条（ImageGenModal）。
@@ -19,6 +24,8 @@ import { computed, ref, watch } from 'vue'
 import { NButton, NInput, NModal, NSelect, useMessage } from 'naive-ui'
 import { useImageStore } from '@/stores/images'
 import { useRegistryStore } from '@/stores/registry'
+import { useSpeechStyle } from '@/composables/useSpeechStyle'
+import { normalizeSpeechStyle, speechStyleTags } from '@/domain/voiceStyle'
 import type { Asset, AssetActAs, Beat, Entity, ID, KeyframePlacement } from '@/domain/types'
 import InfoTip from '@/components/common/InfoTip.vue'
 
@@ -27,6 +34,10 @@ export interface SlotConfig {
   prompt?: string
   /** 音频槽：要念的文本 */
   voiceText?: string
+  /** 音频槽：说话提示词（s2-pro 的内联方括号标签） */
+  voiceStyle?: string
+  /** 音频槽：写提示词时用户给的那句口语要求 */
+  voiceStyleBrief?: string
   /** 音频槽：用谁的音色（主体 id） */
   voiceSpeakerId?: ID
   /** 关键帧图片槽：锁在段首 / 段尾 / 指定帧 */
@@ -75,7 +86,16 @@ const picked = ref<Set<ID>>(new Set())
 /** AI 正在写提示词 */
 const writing = ref(false)
 const voiceText = ref('')
+/** 这句怎么念（s2-pro 的方括号标签）；空 = 不带情绪，按默认语气念 */
+const voiceStyle = ref('')
+/** 生成提示词时用户给的那句要求 */
+const styleBrief = ref('')
+const styling = ref(false)
 const speakerId = ref<ID | null>(null)
+const speechStyle = useSpeechStyle()
+
+/** 已识别的标签：手输的圆括号 / 裸词也会被收束成方括号，这里让人看见到底认了哪几个 */
+const styleTags = computed(() => speechStyleTags(voiceStyle.value))
 /**
  * 落点（内部仍用 placement 表达，写库口径不变）：
  * 段首 = F0、段尾 = 最后一帧、中间 = 指定帧。
@@ -177,8 +197,40 @@ async function aiWrite(): Promise<void> {
   }
 }
 
-const title = computed(() => {
-  const where = isRef.value ? '参考素材' : '关键帧'
+/**
+ * 一键定念法：台词 + 前后句 + 画面 + 说话人一起交给文本模型。
+ *
+ * 为什么不用"把台词原样当提示词"：s2-pro 读的是标签，台词本身没有表演信息，
+ * 出来就是平的。这一步就是把"他在压着火"翻成 `[angry] [low voice] [slow]`。
+ * 生成了也允许手改 —— 模型不知道的，往往是导演心里那一层。
+ */
+async function aiStyle(): Promise<void> {
+  if (styling.value) return
+  const text = voiceText.value.trim()
+  if (!text) {
+    err.value = '先写下这一句要念什么，AI 才知道该怎么念'
+    return
+  }
+  styling.value = true
+  err.value = ''
+  try {
+    voiceStyle.value = await speechStyle.suggest(props.beat, {
+      text,
+      brief: styleBrief.value,
+      current: voiceStyle.value
+    })
+    message.success('说话提示词已生成，可以再手改')
+  } catch (e) {
+    const raw = e instanceof Error ? e.message : ''
+    err.value = /fetch|network|ECONNREFUSED|timeout/i.test(raw)
+      ? '连不上文本模型：先确认「模型设置」里的服务在跑，再点一次'
+      : raw || '生成说话提示词失败'
+  } finally {
+    styling.value = false
+  }
+}
+
+const title = computed(() => {  const where = isRef.value ? '参考素材' : '关键帧'
   return isAudio.value ? `${where} · 语音合成配置` : `${where} · 图片合成配置`
 })
 
@@ -194,6 +246,8 @@ function hydrate(): void {
   const slot = props.slot
   if (isAudio.value) {
     voiceText.value = slot?.voiceText ?? (props.beat.dialogue ?? '')
+    voiceStyle.value = slot?.voiceStyle ?? ''
+    styleBrief.value = slot?.voiceStyleBrief ?? ''
     speakerId.value = slot?.voiceSpeakerId ?? props.beat.speakerId ?? null
     frameIdx.value = Math.max(0, Math.min(lastFrame.value, Math.round(Number(slot?.frameIdx) || 0)))
     return
@@ -245,7 +299,14 @@ function submit(andRun: boolean): void {
     }
     emit(
       'submit',
-      { voiceText: text, voiceSpeakerId: sp.id, frameIdx: frameIdx.value },
+      {
+        voiceText: text,
+        // 手输的圆括号（S1 语法）/ 裸词在保存这刻收束成方括号，别让它带到合成里当标点
+        voiceStyle: normalizeSpeechStyle(voiceStyle.value),
+        voiceStyleBrief: styleBrief.value.trim(),
+        voiceSpeakerId: sp.id,
+        frameIdx: frameIdx.value
+      },
       andRun
     )
     return
@@ -400,6 +461,43 @@ function submit(andRun: boolean): void {
           :autosize="{ minRows: 3, maxRows: 8 }"
           placeholder="这句配音要念的内容…"
         />
+
+        <!--
+          说话提示词：这句「怎么念」。s2-pro 不吃 emotion 参数，只认文本里的
+          方括号标签，所以这一格不是装饰 —— 空着就等于让模型自己猜语气。
+        -->
+        <label class="scd-lb is-gap">说话提示词 · 这句怎么念</label>
+        <n-input
+          v-model:value="voiceStyle"
+          size="small"
+          placeholder="[angry] [low voice] [slow]　留空 = 默认语气"
+          @blur="voiceStyle = normalizeSpeechStyle(voiceStyle)"
+        />
+        <div class="scd-ai">
+          <n-input
+            v-model:value="styleBrief"
+            size="small"
+            placeholder="一句要求，例如：他在压着火，说得又慢又低"
+            @keydown.enter.prevent="aiStyle"
+          />
+          <n-button size="small" type="primary" ghost :loading="styling" @click="aiStyle">
+            AI 写念法
+          </n-button>
+        </div>
+        <div class="scd-sub">
+          <template v-if="styleTags.length">
+            已认 {{ styleTags.length }} 个标签：{{ styleTags.join(' · ') }}
+          </template>
+          <template v-else>
+            s2-pro 用方括号标签控制情绪，合成时拼在台词前面；留空就是默认语气
+          </template>
+          <InfoTip
+            size="sm"
+            :width="300"
+            text="官方标签：angry / sad / excited / whisper / emphasis / slow / laugh / sigh / pause …；也支持自由描述，如 [trembling with anger]。从别处抄来的 S1 圆括号写法会自动改成方括号。"
+          />
+        </div>
+
         <div class="scd-row is-gap">
           <label class="scd-lb is-inline">音色</label>
           <n-select
@@ -408,6 +506,7 @@ function submit(andRun: boolean): void {
             placeholder="选一个已固定音色的说话人"
             style="flex: 1"
             :consistent-menu-width="false"
+            data-scd-speaker
           />
         </div>
         <div v-if="!voices.length" class="scd-err">

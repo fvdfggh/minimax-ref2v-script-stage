@@ -252,18 +252,7 @@ function materialsGate(input: GateInput): { errors: string[]; warns: string[] } 
     warns.push(`${cov.voiceTodo} 条台词还没配音（出片会按字数估帧长）`)
   }
 
-  // 参考图必须是「头 + 身子」拼接的一张：只给一张脸，模型拿不到身高、体型
-  // 和这一身衣服，每段都会自己编一套 —— 这是"参考了等于没参考"的根子。
-  // 只提醒、不拦：素材阶段本来就允许边跑边补。
-  const weakRefs = input.entities.filter((e) => refProblemOf(e))
-  if (weakRefs.length) {
-    const names = weakRefs.slice(0, 3).map((e) => e.name).join('、')
-    warns.push(
-      `${weakRefs.length} 个角色的参考图不是「组头 + 三视图」拼接图（${names}${
-        weakRefs.length > 3 ? ' 等' : ''
-      }）：出片会每段换一套衣服`
-    )
-  }
+  // 参考图的硬条件在 ③ assemble 里判（出图和出片都要过它），这里不再重复提醒
 
   return { errors, warns }
 }
@@ -331,6 +320,23 @@ function assembleGate(input: GateInput): { errors: string[]; warns: string[] } {
 
   const unaligned = input.segments.filter((s) => !s.aligned).length
   if (unaligned) warns.push(`${unaligned} 段帧数没对齐（出片前会自动补正）`)
+
+  /*
+   * 参考图必须是「组头 + 三视图」拼成的一张 —— 这条是**硬条件**（2026-10-31 收紧）。
+   *
+   * 之前只提醒：结果就是主体那儿停着一张脸，每段都自己编一套衣服，参考了等于没参考。
+   * 「不能没有」也一起管住：一个角色连参考图都没定，出的图全在瞎猜。
+   * 放在 ③ 而不是 素材：出图和出片都以它为前置，③ 是这两件事共同的关口。
+   */
+  const badRefs = input.entities.filter((e) => refProblemOf(e))
+  if (badRefs.length) {
+    const names = badRefs.slice(0, 3).map((e) => e.name).join('、')
+    errors.push(
+      `${badRefs.length} 个角色的参考图还不是「组头 + 三视图」拼接图（${names}${
+        badRefs.length > 3 ? ' 等' : ''
+      }）：去主体登记里补齐并拼成一张`
+    )
+  }
 
   return { errors, warns }
 }

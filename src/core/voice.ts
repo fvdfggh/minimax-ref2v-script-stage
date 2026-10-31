@@ -7,6 +7,7 @@
  */
 
 import { getBackendBase } from './backend'
+import { composeSpeechText } from '@/domain/voiceStyle'
 
 export interface VoiceCandidate {
   name: string
@@ -105,15 +106,25 @@ export function voiceFix(
   return call<VoicePackMeta>('voice/fix', { sample, desc, seed, force }, T_FIX)
 }
 
-/** 用固定音色包合成一段文本，拿回 wav 本体 */
-export async function voiceSpeak(voiceId: string, text: string): Promise<Blob> {
+/**
+ * 用固定音色包合成一段文本，拿回 wav 本体。
+ *
+ * `style` 是这句台词怎么念（s2-pro 的内联方括号标签）。s2 的情绪控制不在参数里，
+ * 而在文本里 —— 所以这里统一拼一次，别让每个调用点各拼一套：少拼一处，那一处
+ * 就成了"同样的配置，配出来是平的"。
+ */
+export async function voiceSpeak(
+  voiceId: string,
+  text: string,
+  style?: string | null
+): Promise<Blob> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), T_SPEAK)
   try {
     const res = await fetch(`${getBackendBase()}/api/voice/speak`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ voiceId, text }),
+      body: JSON.stringify({ voiceId, text: composeSpeechText(text, style) }),
       signal: ctrl.signal
     })
     if (!res.ok) {

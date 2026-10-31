@@ -378,6 +378,19 @@ export interface Asset {
    */
   voiceText?: string
   /**
+   * 待合成音频槽的「说话提示词」：这句台词怎么念（s2-pro 的内联标签）。
+   *
+   * s2-pro 的情绪不是参数，是文本里的方括号标签（`[angry] [whispering]`，
+   * 也认自由描述）。所以合成前要先把念法写出来，合成时拼在 voiceText 前面
+   * —— 见 domain/voiceStyle.composeSpeechText。
+   *
+   * 单独存、不写进 voiceText 的原因：台词是要念的字，提示词是念法。
+   * 混成一个字段的话，改一个字就得从标签堆里把台词捞出来，也没法只换念法。
+   */
+  voiceStyle?: string
+  /** 生成 voiceStyle 时用户给的那句口语要求（"这句他在压着火"），重写时的起点 */
+  voiceStyleBrief?: string
+  /**
    * 待合成音频槽用谁的音色（主体 id）—— 合成时取该主体已固定的音色包。
    *
    * 不存 voiceId 本身：音色包是可以重新设计 / 固定的，存 id 会指向一个

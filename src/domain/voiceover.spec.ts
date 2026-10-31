@@ -4,6 +4,9 @@ import {
   hasVoiceover,
   isVoiceover,
   needsVoiceSlot,
+  redundantVoiceSlots,
+  timelineVoiceOf,
+  voiceSlotOf,
   voiceoverCheck,
   voiceoverQueue
 } from './voiceover'
@@ -170,5 +173,68 @@ describe('voiceoverQueue', () => {
     expect(q.ready.length).toBe(0)
     // b2 是台词段但有台词却没音色 → blocked；b3 台词为空也 blocked
     expect(q.blocked).toBe(2)
+  })
+})
+
+describe('voiceSlotOf：一格段只能有一张待配音（配置口要看它）', () => {
+  it('没有占位 → undefined；有就返回最早那格', () => {
+    expect(voiceSlotOf([], 'b1' as ID)).toBeUndefined()
+    const late = audio({ id: 'a2' as ID, draft: true, createdAt: 20 })
+    const early = audio({ id: 'a1' as ID, draft: true, createdAt: 10 })
+    expect(voiceSlotOf([late, early], 'b1' as ID)?.id).toBe('a1')
+  })
+
+  it('真素材不算占位（它是成品，不能再被"改配置"）', () => {
+    expect(voiceSlotOf([audio()], 'b1' as ID)).toBeUndefined()
+  })
+
+  it('只看自己这一侧：参考侧那格不挡关键帧那一格', () => {
+    const ref = audio({ id: 'a9' as ID, draft: true, actAs: 'reference' })
+    expect(voiceSlotOf([ref], 'b1' as ID)).toBeUndefined()
+    expect(voiceSlotOf([ref], 'b1' as ID, 'reference')?.id).toBe('a9')
+  })
+})
+
+describe('timelineVoiceOf：这一段的配音落成真素材了吗', () => {
+  it('走时间轴的真音频才算', () => {
+    expect(timelineVoiceOf([audio()], 'b1' as ID)?.id).toBe('a1')
+    expect(timelineVoiceOf([audio({ actAs: 'reference' })], 'b1' as ID)).toBeUndefined()
+    expect(timelineVoiceOf([audio({ draft: true })], 'b1' as ID)).toBeUndefined()
+    expect(timelineVoiceOf([audio({ refId: 'b2' as ID })], 'b1' as ID)).toBeUndefined()
+  })
+})
+
+describe('redundantVoiceSlots：一模一样的占位只留一格', () => {
+  const slot = (p: Partial<Asset> = {}) => audio({ draft: true, voiceText: '还是一杯热的', ...p })
+
+  it('逐字段相同的重复格全部挑出来，留最早的', () => {
+    const a = slot({ id: 'a1' as ID, createdAt: 1 })
+    const b = slot({ id: 'b1' as ID, createdAt: 2 })
+    const c = slot({ id: 'c1' as ID, createdAt: 3 })
+    expect(redundantVoiceSlots([c, a, b]).map((x) => x.id)).toEqual(['b1', 'c1'])
+  })
+
+  it('文本 / 念法 / 音色 / 落点任一不同就是另一件事，不许合并', () => {
+    const base = slot({ id: 'a1' as ID })
+    const rows = [
+      base,
+      slot({ id: 'a2' as ID, voiceText: '换一句' }),
+      slot({ id: 'a3' as ID, voiceStyle: '[angry]' }),
+      slot({ id: 'a4' as ID, voiceSpeakerId: 'e2' as ID }),
+      slot({ id: 'a5' as ID, frameIdx: 12 })
+    ]
+    expect(redundantVoiceSlots(rows)).toEqual([])
+  })
+
+  it('真素材不参与去重（同一段可以留一条成品 + 一格待配音）', () => {
+    const real = audio({ id: 'm1' as ID, createdAt: 1 })
+    const draft = slot({ id: 'd1' as ID, createdAt: 2 })
+    expect(redundantVoiceSlots([real, draft])).toEqual([])
+  })
+
+  it('给了 beatId 就只管那一段', () => {
+    const a = slot({ id: 'a1' as ID, createdAt: 1 })
+    const b = slot({ id: 'b1' as ID, createdAt: 2, refId: 'b2' as ID })
+    expect(redundantVoiceSlots([a, b], 'b1' as ID)).toEqual([])
   })
 })

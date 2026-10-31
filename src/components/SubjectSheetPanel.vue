@@ -20,7 +20,7 @@
  * 一组一个缩略图就够用；脸看不清点开大图看（原先按容器宽度铺满，
  * 一个组头能撑到 583px 高，一个人好几组造型时根本翻不过来）。
  */
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { NButton, NInput, NPopconfirm, NTag, useMessage } from 'naive-ui'
 import ImageGenModal from './ImageGenModal.vue'
 import AssetPreview from './AssetPreview.vue'
@@ -31,12 +31,14 @@ import { uid, now } from '@/core/id'
 import {
   addGroup,
   addView,
+  composableGroupOf,
   costumeLeakInFace,
   designIssues,
   findGroup,
   HEAD_GEN_SIZE,
   nextGroupLabel,
   patchGroup,
+  refKindOf,
   refProblemOf,
   removeGroup as removeGroupOf,
   SHEET_LABEL,
@@ -321,47 +323,53 @@ async function onDone(blob: Blob) {
   }
 }
 
-/* ------------------------------ 选 / 删 ------------------------------ */
+/* --------------------- 默认值：能拼就别停在单张上 --------------------- */
 
-function groupIdOf(assetId: ID): ID | null {
-  for (const g of sheet.value.groups) {
-    if (g.headId === assetId) return g.id
-    if (g.viewIds.includes(assetId)) return g.id
-  }
-  return null
-}
+/**
+ * 参考图的口径是「必须有，而且必须是组头 + 三视图拼的一张」，所以数据**已经够拼**
+ * 却没有拼过时，这里自动拼一张 —— 不是替用户做决定，而是不让他停在一个不合格状态里
+ * 还不知道（老项目里最常见：三视图早就有了，参考图仍是基模头那张脸）。
+ *
+ * 拼图是服务端的画布合成，不占显卡；失败就安静地留一句提示，
+ * 用户还能手点「拼参考图」—— 不能因为自动那一次失败把状态弄坏。
+ */
+const autoTried = ref<Set<string>>(new Set())
 
-async function useAsRef(asset: Asset) {
+async function ensureComposedDefault() {
+  const e = liveEntity.value
+  if (e.type !== 'character') return
+  if (refKindOf(e) === 'compose') return
+  const g = composableGroupOf(sheet.value)
+  const view = g ? (g.pickedViewId ?? g.viewIds[0] ?? null) : null
   const pid = project.currentId
-  if (!pid) return
+  if (!g || !view || !pid || busy.value) return
+  const key = `${e.id}|${g.id}|${view}`
+  if (autoTried.value.has(key)) return
+  autoTried.value.add(key)
   busy.value = true
   try {
-    await registry.useSheetImageAsReference(pid, props.entity.id, asset.id)
-    await registry.setRefSheet(props.entity.id, {
-      ...sheet.value,
-      active: { groupId: groupIdOf(asset.id), assetId: asset.id, mode: 'single' }
-    })
+    await registry.composeGroupAsReference(pid, e.id, g.id, view)
     bust.value++
-    // 单张是"临时凑合"，不是合格参考图：明确说清缺什么，别让人以为已经好了
-    message.warning(
-      `已设为参考图${liveEntity.value.pictureN ? `（Picture ${liveEntity.value.pictureN}）` : ''}：` +
-        `这只是单张，${assetsCaption(asset)}。正式用请走「拼成参考图」。`,
-      { duration: 6000 }
-    )
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e))
+    message.success(`已默认拼成参考图（${g.label}：组头 + 三视图，${SHEET_LABEL}）`)
+  } catch (err) {
+    message.warning(`自动拼接没成功：${err instanceof Error ? err.message : String(err)}，请手动点「拼参考图」`)
   } finally {
     busy.value = false
   }
 }
 
-/** 单张图缺哪一半 —— 提示语里要说清楚，不然用户不知道"不完整"在哪 */
-function assetsCaption(asset: Asset): string {
-  const g = sheet.value.groups.find((x) => x.headId === asset.id || x.viewIds.includes(asset.id))
-  if (sheet.value.masterId === asset.id) return '只有一张脸，没有身高体型和穿着'
-  if (g && g.headId === asset.id) return '只有一张脸，没有身高体型和穿着'
-  return '只有身形，脸太小、多半还是侧脸'
-}
+onMounted(() => {
+  void ensureComposedDefault()
+})
+// 三视图刚出来 / 换了一组：都可能让"够拼了但没拼"变成事实
+watch(
+  () => sheet.value.groups.map((g) => `${g.id}:${g.viewIds.length}:${g.headId}`).join('|'),
+  () => {
+    void ensureComposedDefault()
+  }
+)
+
+/* ------------------------------ 选 / 删 ------------------------------ */
 
 /**
  * 三视图落地后自动拼参考图。
@@ -553,13 +561,33 @@ async function onMasterPicked(ev: Event) {
       </div>
     </div>
 
-    <div v-if="refProblem" class="sheet-warn">
-      {{ refProblem }}
-      <InfoTip
-        size="sm"
-        :width="320"
-        :text="`正式参考图必须是组头 + 三视图拼成的 ${SHEET_LABEL} 一张图 —— 左边认脸，右边定身高、体型和这一身衣服。`"
-      />
+    <!--
+      参考图不合格不是"提醒"，是硬条件：出关键帧、出片都要先过它（见 domain/gate 的 ③）。
+      所以这块用错误色，并且把"怎么补"直接摆在同一个框里 —— 只说问题不给动作，
+      用户会当成一条可以忽略的黄条。
+    -->
+    <div v-if="refProblem" class="sheet-warn is-bad">
+      <div class="sheet-warn-t">
+        <b>参考图不合格</b>
+        <span>{{ refProblem }}</span>
+        <InfoTip
+          size="sm"
+          :width="330"
+          :text="`参考图必须是组头 + 三视图拼成的 ${SHEET_LABEL} 一张图 —— 左边认脸，右边定身高、体型和这一身衣服；一张都不能少，空着更不行。`"
+        />
+      </div>
+      <div class="sheet-fix">
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="!master || busy"
+          :loading="busy"
+          @click="quickBuild"
+        >
+          {{ groups.some((g) => g.views.length) ? '用现有造型拼成参考图' : '补齐参考图（出三视图后自动拼）' }}
+        </n-button>
+        <span class="muted">缺什么补什么：没有组头先用基模头顶上，三视图出来会自动拼</span>
+      </div>
     </div>
 
     <!-- 基模头 -->
@@ -577,9 +605,6 @@ async function onMasterPicked(ev: Event) {
           <img v-if="masterUrl" :src="masterUrl" alt="" />
           <div v-else class="ph">还没有<br />基模头</div>
           <div v-if="master" class="ops">
-            <button class="op" title="只有一张脸，定不住身高和穿着：正式参考图请在组里拼" @click="useAsRef(master)">
-              单张用
-            </button>
             <button class="op op-del" @click="dropImage(master)">删</button>
           </div>
         </div>
@@ -600,18 +625,6 @@ async function onMasterPicked(ev: Event) {
           />
         </div>
       </div>
-    </div>
-
-    <!-- 一键补齐：只出了基模头的老项目，一步到"能用的参考图" -->
-    <div v-if="refProblem" class="quick">
-      <n-button size="small" type="primary" :disabled="!master || busy" :loading="busy" @click="quickBuild">
-        {{ groups.some((g) => g.views.length) ? '用现有造型拼成参考图' : '补齐参考图（出三视图后自动拼）' }}
-      </n-button>
-      <InfoTip
-        size="sm"
-        :width="300"
-        :text="`缺什么补什么：没有组头就先用基模头顶上，三视图出来自动拼成 ${SHEET_LABEL}。`"
-      />
     </div>
 
     <!-- 新建组 -->
@@ -673,7 +686,6 @@ async function onMasterPicked(ev: Event) {
             />
             <div v-else class="ph">还没有组头<br />（由基模头编辑）</div>
             <div v-if="g.head" class="ops">
-              <button class="op" title="组头只有脸：拼参考图用它，别单独用" @click="useAsRef(g.head)">单张用</button>
               <button class="op op-del" @click="dropImage(g.head)">删</button>
             </div>
           </div>
@@ -693,7 +705,6 @@ async function onMasterPicked(ev: Event) {
             <div v-if="pickedOf(g)?.id === v.id" class="pick-badge">拼这张</div>
             <div class="ops">
               <button class="op op-see" title="看大图" @click.stop="openPreview(v)">看</button>
-              <button class="op" title="只有身形：脸太小，认脸不稳" @click.stop="useAsRef(v)">单张用</button>
               <button class="op op-del" @click.stop="dropImage(v)">删</button>
             </div>
           </div>
@@ -760,6 +771,33 @@ async function onMasterPicked(ev: Event) {
   padding: 4px 8px;
   font-size: 11.5px;
   line-height: 1.5;
+}
+/* 参考图不合格：错误色，不是可以划过去的黄条 */
+.sheet-warn.is-bad {
+  border-color: var(--err-line);
+  background: var(--err-soft);
+  color: var(--err-ink);
+  padding: 6px 9px;
+}
+.sheet-warn-t {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.sheet-warn-t b {
+  flex: none;
+}
+/* 补图动作跟问题同一个框：单摆一行按钮，人不会把它和上面那句话连起来 */
+.sheet-fix {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.sheet-fix .muted {
+  font-size: 11px;
 }
 
 /* 当前参考图 */
@@ -936,18 +974,6 @@ img.zoomable {
 
 /* 新建组 */
 /* 一键补齐：参考图不合格时才出现，所以给它一条左色条强调，不做成大卡片 */
-.quick {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  border: 1px dashed var(--line-strong);
-  border-left: 3px solid var(--warn);
-  border-radius: var(--r-sm, 6px);
-  background: var(--panel-2);
-}
-
 .newgrp {
   display: flex;
   gap: 8px;

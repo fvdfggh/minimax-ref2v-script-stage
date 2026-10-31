@@ -32,6 +32,9 @@ const firstLabel = computed(() =>
 const secondLabel = computed(() =>
   props.row ? passLabelText(props.row.second, 'second', props.row.canSecondSample) : '未探测'
 )
+
+/** 两个采样都还没有成片：这时候画两个 16:9 的空白框，只是在占屏 */
+const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || props.row.second.hasClip))
 </script>
 
 <template>
@@ -57,6 +60,9 @@ const secondLabel = computed(() =>
         >
           {{ result.state === 'voided' ? '成片已失效' : '待重跑' }}
         </n-tag>
+        <span v-if="row && !hasAnyClip" class="pb-none-inline">
+          缓存里还没有成片 · 先跑一采
+        </span>
         <span class="muted mono" style="font-size: 11px">
           {{ row.frames }}f · {{ row.seconds.toFixed(1) }}s
         </span>
@@ -90,7 +96,12 @@ const secondLabel = computed(() =>
       </div>
     </div>
 
-    <div v-if="row" class="pb-passes">
+    <!--
+      都还没出片时，这里不再单开一行虚线框。
+      头部的「一采 未渲染 / 二采 未渲染」已经把情况说完了，那句话唯一多出来的
+      信息是"先跑一采"这个下一步 —— 并进头部当小字即可，省下的是一整行高度。
+    -->
+    <div v-if="row && hasAnyClip" class="pb-passes">
       <div class="pb-pass">
         <div class="pb-pass-head">
           <span>一采</span>
@@ -129,19 +140,34 @@ const secondLabel = computed(() =>
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--panel-2, var(--panel-2));
-  padding: 8px 10px 10px;
-  margin-bottom: 14px;
+  padding: 4px 9px 5px;
+  margin-bottom: 8px;
 }
 .pb-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 .pb-title {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
+}
+/* 没成片时头部就是全部内容：底部不留空 */
+.pb-head:last-child {
+  margin-bottom: 0;
+}
+.pb-none-inline {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+/* 窄窗里头部已经排满（两个 tag + 帧数 + 两个按钮）：这句是锦上添花，先让它退场 */
+@media (max-width: 1300px) {
+  .pb-none-inline {
+    display: none;
+  }
 }
 .pb-passes {
   display: grid;

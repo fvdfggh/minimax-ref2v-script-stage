@@ -85,13 +85,42 @@ function assembly(groups = 1): Assembly {
   } as Assembly
 }
 
+/**
+ * 一个参考图合格的说话人：<Picture 2> 指向的是一张「组头 + 三视图」拼接图。
+ *
+ * 2026-10-31 起这是硬条件（见 domain/gate 的 ③），所以"健康"的夹具必须带上它，
+ * 否则测的就不是"全齐"而是"缺参考图"。
+ */
+function composedSpeaker(patch: Partial<Entity> = {}): Entity {
+  return ent({
+    id: 'e2',
+    kind: 'speaking',
+    nameEn: 'A',
+    textDesc: null,
+    voiceDesc: null,
+    pictureN: 2,
+    refSheet: {
+      masterId: 'ast_master',
+      groups: [
+        {
+          id: 'grp1',
+          label: '造型 1',
+          headId: 'ast_head',
+          viewIds: ['ast_view'],
+          createdAt: 1,
+          pickedViewId: 'ast_view'
+        }
+      ],
+      active: { groupId: 'grp1', assetId: 'ast_ref', mode: 'compose', viewId: 'ast_view' }
+    },
+    ...patch
+  } as Entity)
+}
+
 /** 一条健康到可以出片的输入：1 个片段、有场景、有图、1 段、字段已补 */
 function healthy(patch: Partial<GateInput> = {}): GateInput {
   const b = beat({ id: 'b0', dialogue: '你好', speakerId: 'e2', titleEn: 'hello' })
-  const entities = [
-    ent({ id: 'e1', type: 'scene', nameEn: 'Store' }),
-    ent({ id: 'e2', kind: 'speaking', nameEn: 'A', textDesc: null, voiceDesc: null })
-  ]
+  const entities = [ent({ id: 'e1', type: 'scene', nameEn: 'Store' }), composedSpeaker()]
   const assets = [kf('b0')]
   return {
     beats: [b],
@@ -214,6 +243,37 @@ describe('阶段门禁', () => {
     // 但 ④ 会因为字段空缺不通过，⑥ 会因为完整校验不通过
     expect(gates.complete.passed).toBe(false)
     expect(gates.deliver.passed).toBe(false)
+  })
+
+  it('角色参考图不是拼接图：③ 不通过，出图和出片都被拦', () => {
+    // 只有一张脸 —— 2026-10-31 起这是硬条件，不再只是提醒
+    const input = healthy({
+      entities: [
+        ent({ id: 'e1', type: 'scene', nameEn: 'Store' }),
+        composedSpeaker({
+          refSheet: {
+            masterId: 'ast_master',
+            groups: [],
+            active: { groupId: null, assetId: 'ast_master', mode: 'single' }
+          }
+        })
+      ]
+    })
+    input.entityById = new Map(input.entities.map((e) => [e.id, e]))
+    const gates = evaluateGates(input)
+    expect(gates.assemble.passed).toBe(false)
+    expect(gates.assemble.errors.join(' / ')).toContain('拼接图')
+    expect(blockersFor('complete', input).map((g) => g.key)).toContain('assemble')
+    expect(generationBlockers('video', input).some((m) => m.includes('拼接图'))).toBe(true)
+    expect(generationBlockers('keyframes', input).some((m) => m.includes('拼接图'))).toBe(true)
+  })
+
+  it('角色连参考图都没有：同样拦在 ③（可以有默认，但不能没有）', () => {
+    const input = healthy({
+      entities: [ent({ id: 'e1', type: 'scene', nameEn: 'Store' }), composedSpeaker({ pictureN: null, refSheet: null })]
+    })
+    input.entityById = new Map(input.entities.map((e) => [e.id, e]))
+    expect(evaluateGates(input).assemble.errors.join(' / ')).toContain('拼接图')
   })
 
   it('字段空缺：补全不通过，出片被拦', () => {

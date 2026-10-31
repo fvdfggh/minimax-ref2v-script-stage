@@ -3,7 +3,17 @@ import { DEFAULT_FIELD_SCHEMA, DEFAULT_SETTINGS } from './types'
 import type { Beat, Entity, ProjectSettings } from './types'
 import { newBeat } from './beats'
 import { validateSegment } from './rules'
-import { DEFAULT_LANG, deliveryFields, enOnlyKeys, hasCjkOutsideD, isZh, langOf, normalizeLang } from './lang'
+import {
+  DEFAULT_LANG,
+  deliveryFields,
+  enOnlyKeys,
+  hasCjkOutsideD,
+  isZh,
+  langOf,
+  missingEnKeys,
+  normalizeLang,
+  promptFields
+} from './lang'
 
 /* ------------------------------------------------------------------ *
  * 语言兜底 + 「本地化之前不校验英文」
@@ -234,5 +244,64 @@ describe('只有英文的模型字段', () => {
   it('空白不算有内容', () => {
     expect(enOnlyKeys(schema, { summary: '   ' }, { summary: 'Rain' })).toEqual(['summary'])
     expect(enOnlyKeys(schema, {}, { summary: '  ' })).toEqual([])
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * 跑片提交口径：逐字段英文优先
+ *
+ * 交付页改成中英双栏之后，「跑片到底提交哪一份」必须是一条确定的规则：
+ * 翻好的字段走英文，没翻的保留中文。整份二选一（deliveryFields）在这里不够用 ——
+ * 本地化做一半时，整份取英文会让提示词凭空少掉几段描述，比用中文更糟。
+ * ------------------------------------------------------------------ */
+describe('promptFields：跑片提交口径', () => {
+  it('英文有内容就用英文', () => {
+    const zh = { summary: '雨夜', detailed_description: '描述' }
+    const en = { summary: 'Rainy night', detailed_description: 'Description' }
+    expect(promptFields(zh, en)).toEqual({
+      summary: 'Rainy night',
+      detailed_description: 'Description'
+    })
+  })
+
+  it('没翻的字段回退中文，不会变成空格子', () => {
+    const zh = { summary: '雨夜', detailed_description: '描述' }
+    const en = { summary: 'Rainy night' }
+    expect(promptFields(zh, en)).toEqual({
+      summary: 'Rainy night',
+      detailed_description: '描述'
+    })
+  })
+
+  it('英文侧只有空白也算没翻', () => {
+    expect(promptFields({ summary: '雨夜' }, { summary: '   ' })).toEqual({ summary: '雨夜' })
+  })
+
+  it('英文整份缺失（还没本地化）→ 全中文，不会崩', () => {
+    const zh = { summary: '雨夜' }
+    expect(promptFields(zh, undefined)).toEqual({ summary: '雨夜' })
+    expect(promptFields(zh, {})).toEqual({ summary: '雨夜' })
+  })
+
+  it('不修改传入的中文对象', () => {
+    const zh = { summary: '雨夜' }
+    promptFields(zh, { summary: 'Rainy night' })
+    expect(zh.summary).toBe('雨夜')
+  })
+})
+
+describe('missingEnKeys：还有哪些字段没翻', () => {
+  it('挑出英文缺失的键', () => {
+    expect(missingEnKeys(['summary', 'detailed_description'], { summary: 'Rain' })).toEqual([
+      'detailed_description'
+    ])
+  })
+
+  it('英文全无 → 全都要报', () => {
+    expect(missingEnKeys(['summary'], undefined)).toEqual(['summary'])
+  })
+
+  it('空白不算翻过', () => {
+    expect(missingEnKeys(['summary'], { summary: '  ' })).toEqual(['summary'])
   })
 })

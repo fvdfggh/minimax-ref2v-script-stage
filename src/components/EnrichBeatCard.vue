@@ -72,7 +72,15 @@ import { useAudioPlayback } from '@/composables/useAudioPlayback'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
 import { voiceSpeak } from '@/core/voice'
-import { VOICEOVER_LABEL, hasVoiceover, isVoiceover, voiceoverCheck } from '@/domain/voiceover'
+import {
+  VOICEOVER_LABEL,
+  hasVoiceover,
+  isVoiceover,
+  timelineVoiceOf,
+  voiceSlotOf,
+  voiceoverCheck
+} from '@/domain/voiceover'
+import { speechStyleSummary } from '@/domain/voiceStyle'
 import { secondsLabel, speechFitOf, speechFramePatch } from '@/domain/audioFrames'
 import { keyframeDrift } from '@/domain/keyframeDrift'
 import { useImageStore } from '@/stores/images'
@@ -82,6 +90,7 @@ import ImageGenModal from '@/components/ImageGenModal.vue'
 import SlotConfigDialog, { type SlotConfig } from '@/components/SlotConfigDialog.vue'
 import { useBeatKeyframeGen } from '@/composables/useBeatKeyframeGen'
 import { useSlotBatch } from '@/composables/useSlotBatch'
+import { useSpeechStyle } from '@/composables/useSpeechStyle'
 
 const props = defineProps<{
   beat: Beat
@@ -118,6 +127,8 @@ const pipeline = usePipelineStore()
 const provider = useProviderStore()
 /** 合成动作与页面顶部「批量出图 / 批量合成」共用同一份（见 useSlotBatch） */
 const slotBatch = useSlotBatch()
+/** 兜底路（这一格配音被删掉）也要有念法：现写一条，不落库 */
+const speechStyle = useSpeechStyle()
 
 const b = computed(() => props.beat)
 const isAuto = computed(() => AUTO_KINDS.includes(b.value.kind))
@@ -601,7 +612,19 @@ async function makeVoiceover() {
   if (!t) return
   voicing.value = true
   try {
-    const blob = await voiceSpeak(t.voiceId, t.text)
+    /*
+     * 这一格配置已经被删掉，只剩台词能念 —— 念法还得有，否则同一句台词
+     * 会因为"从卡片配"还是"从兜底配"念出两种情绪。写不出来就退回无标签合成。
+     */
+    let style = ''
+    if (speechStyle.ready.value) {
+      try {
+        style = await speechStyle.suggest(b.value, { text: t.text })
+      } catch {
+        style = ''
+      }
+    }
+    const blob = await voiceSpeak(t.voiceId, t.text, style)
     for (const old of registry.materialsFor(b.value.id).filter(isVoiceover)) {
       await registry.removeAsset(old.id)
     }
@@ -645,6 +668,16 @@ async function makeVoiceover() {
  * 真素材。占位因此是**有内容的**，刷新、换设备都还在，批量合成也读得到。
  */
 const slotDrafts = computed(() => slotDraftsOf(registry.assets, b.value.id))
+
+/**
+ * 这一段在「关键帧素材」里的配音现状 —— 配置口必须看它，不然点几次就多几格：
+ *   kfVoiceSlot —— 那格待配音占位（一个段只该有一格，有就打开去改）
+ *   kfVoiceReal —— 已经合出来的真配音（占位让位之后只剩它，别在它头上再叠一格）
+ */
+const kfVoiceSlot = computed(() => voiceSlotOf(registry.assets, b.value.id))
+const kfVoiceReal = computed(() =>
+  kfVoiceSlot.value ? undefined : timelineVoiceOf(registry.assets, b.value.id)
+)
 
 /** 这一段的占位按作用方式分到两块（判据和真素材同一个 actAs） */
 function slotsOf(actAs: AssetActAs): Asset[] {
@@ -696,6 +729,10 @@ async function onSlotSubmit(cfg: SlotConfig, andRun: boolean): Promise<void> {
         }
       }
       if (cfg.voiceSpeakerId) patch.voiceSpeakerId = cfg.voiceSpeakerId
+      if (cfg.voiceStyle !== undefined) patch.voiceStyle = cfg.voiceStyle || undefined
+      if (cfg.voiceStyleBrief !== undefined) {
+        patch.voiceStyleBrief = cfg.voiceStyleBrief || undefined
+      }
       if (cfg.placement) {
         patch.placement = cfg.placement
         patch.role = roleOfPlacement(cfg.placement)
@@ -713,6 +750,8 @@ async function onSlotSubmit(cfg: SlotConfig, andRun: boolean): Promise<void> {
         promptBrief: cfg.promptBrief,
         refAssetIds: cfg.refAssetIds,
         voiceText: cfg.voiceText,
+        voiceStyle: cfg.voiceStyle,
+        voiceStyleBrief: cfg.voiceStyleBrief,
         voiceSpeakerId: cfg.voiceSpeakerId
       })
     }
@@ -797,7 +836,12 @@ function slotTitle(a: Asset): string {
 }
 
 function slotText(a: Asset): string {
-  if (a.media === 'audio') return (a.voiceText ?? '').trim()
+  if (a.media === 'audio') {
+    const text = (a.voiceText ?? '').trim()
+    // 带上念法：一格"定过情绪"的配音和"没定过"的，点开前就该分得出来
+    const style = speechStyleSummary(a.voiceStyle)
+    return style ? `${style} — ${text}` : text
+  }
   return (a.prompt ?? '').trim()
 }
 
@@ -827,7 +871,16 @@ interface MatModule {
   tip: string
   /** 上传口。参考素材没有：成品走下面的引用行（＋参考） */
   upload: { text: string; tip: string; run: () => void } | null
-  configs: { key: string; text: string; tip: string; run: () => void }[]
+  configs: {
+    key: string
+    text: string
+    tip: string
+    run: () => void
+    /** 按钮前缀：新建用＋，打开已有那格用✎ */
+    mark?: string
+    /** 点了没用（这一侧已经有成品），灰着但还能点——点一下会说清原因 */
+    off?: boolean
+  }[]
   items: Asset[]
   slots: Asset[]
 }
@@ -851,9 +904,31 @@ const matModules = computed<MatModule[]>(() => [
       },
       {
         key: 'kf-aud',
-        text: '音频配置',
-        tip: '先不传文件，写清要念什么、用谁的音色：保存后出一格待配音占位，点它可改，也可直接合成',
-        run: () => openSlotConfig('keyframe', 'audio')
+        /*
+         * 三态，不是一颗常驻的"新建"按钮：
+         *   已有占位 → 改它（再建只会多出一格一模一样的「待配音·某人」）
+         *   已有真配音 → 灰着，点了明说去哪重配
+         *   都没有 → 新建
+         */
+        text: kfVoiceSlot.value ? '改配音' : kfVoiceReal.value ? '已配音' : '音频配置',
+        mark: kfVoiceSlot.value ? '✎' : kfVoiceReal.value ? '✓' : '＋',
+        off: !!kfVoiceReal.value,
+        tip: kfVoiceSlot.value
+          ? '这一段已有一格待配音占位：点这里打开它改（一个镜头只有一段台词声音）'
+          : kfVoiceReal.value
+            ? '这一段已经有配音了（素材带里那条「音·台词配音」）。要重配：先删掉那条，再点这里'
+            : '先不传文件，写清要念什么、用谁的音色：保存后出一格待配音占位，点它可改，也可直接合成',
+        run: () => {
+          if (kfVoiceSlot.value) {
+            openSlotConfig('keyframe', 'audio', kfVoiceSlot.value)
+            return
+          }
+          if (kfVoiceReal.value) {
+            message.info('这一段已经有配音了：要重配，先删掉素材带里那条音条，再点这里新建一格')
+            return
+          }
+          openSlotConfig('keyframe', 'audio')
+        }
       }
     ],
     items: timelineAssets.value,
@@ -1733,11 +1808,12 @@ function setEnriched(v: boolean) {
               :key="c.key"
               type="button"
               class="ebc-mat-add is-txt is-config"
+              :class="{ 'is-off': c.off }"
               :title="c.tip"
               :data-ebc-config="c.key"
               @click="c.run"
             >
-              <span class="ebc-mat-plus">＋</span><span>{{ c.text }}</span>
+              <span class="ebc-mat-plus">{{ c.mark || '＋' }}</span><span>{{ c.text }}</span>
             </button>
           </div>
         </header>
@@ -3285,6 +3361,13 @@ function setEnriched(v: boolean) {
 .ebc-mat-add:disabled {
   opacity: 0.6;
   cursor: default;
+}
+/* 这一侧已经有成品：灰着但仍可点 —— 点一下会说清"要重配先去哪" */
+.ebc-mat-add.is-off,
+.ebc-mat-add.is-off:hover {
+  opacity: 0.5;
+  color: var(--muted-3, var(--muted-2));
+  border-color: var(--line-strong);
 }
 
 /* 紧凑形态：卡片只有一行高，素材带缩一号，主要用来"扫一眼有没有图"。
