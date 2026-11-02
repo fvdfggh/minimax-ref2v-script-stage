@@ -73,11 +73,11 @@ const provider = useProviderStore()
 const pipeline = usePipelineStore()
 const message = useMessage()
 
-/* 出图尺寸全部从项目级单一来源（registry.compose）推导，不写死常量：
-   用户调「主体登记」标题右边的像素密度 / 比例 / 头部占比后，这里出头图、三视图的尺寸
-   都得跟着变。默认配置下 = 736×1264 / 1056×880（和旧常量一致）。 */
-const headGenSize = computed(() => headGenSizeOf(registry.compose))
-const viewGenSize = computed(() => viewGenSizeOf(registry.compose))
+/* 出图尺寸从「该主体的拼接版式」推导（逐实体覆盖 → 项目默认），不写死常量：
+   用户给某个角色设了独立像素密度 / 比例后，这里出头图、三视图的尺寸得跟着它变；
+   没设就回退范围级单一来源（registry.compose）。默认配置下 = 736×1264 / 1056×880。 */
+const headGenSize = computed(() => headGenSizeOf(registry.resolveCompose(liveEntity.value)))
+const viewGenSize = computed(() => viewGenSizeOf(registry.resolveCompose(liveEntity.value)))
 
 /* ------------------------------ 基础状态 ------------------------------ */
 

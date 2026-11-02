@@ -121,6 +121,26 @@ export interface RefSheetActive {
 }
 
 /**
+ * 拼接参考图的版式配置（仅角色有意义）。
+ *
+ * 决定「组头 + 三视图」拼成的那张参考图长什么样：
+ *   · `megapixels` / `ratio` —— 和一采画布同一套口径（1.0 = 1024²），算出成品宽高；
+ *   · `headProportion`      —— 头部占「分割轴」的比例（0~1）。
+ *
+ * 方向由成品的宽高比自动定：**横向**（宽 ≥ 高）头在左、三视图在右；
+ * **竖向**（高 > 宽）头在上、三视图在下。缺省 = 老数据，走默认值
+ * （DEFAULT_SHEET_COMPOSE_CONFIG，即现在的 1376×768 / 头占约 1/3）。
+ */
+export interface SheetComposeConfig {
+  /** 百万像素（一采口径，1.0 = 1024²） */
+  megapixels: number
+  /** 宽高比（宽 / 高） */
+  ratio: number
+  /** 头部占「分割轴」的比例（0~1）：一边是头，一边是三视图 */
+  headProportion: number
+}
+
+/**
  * 主体的设定图组（见 domain/refSheet.ts 的说明与提示词）。
  *
  *   masterId —— 基模头：全片一张，所有组都由它编辑出来
@@ -186,6 +206,14 @@ export interface Entity {
    * 缺省 = 还在用"一张参考图"的老路子，界面上按老样子显示。
    */
   refSheet?: RefSheet | null
+  /**
+   * 逐实体「拼接版式」覆盖：像素密度 / 比例 / 头部占比。
+   *
+   * ★ 两层出图尺寸模型的第二层：缺省 = 跟随项目（集）默认 `settings.compose`，
+   *   所有主体共用同一套；这里设了就盖过它、只影响这一个主体（「独立版式」）。
+   *   registry.resolveCompose(e) 负责解析：有覆盖用覆盖、没有回退默认。
+   */
+  compose?: SheetComposeConfig | null
   note?: string
   /** 溯源：由哪个实体「注入/提升」复制而来（大主体→集 或 集→大主体）。null/缺省 = 原生 */
   sourceId?: ID
@@ -970,12 +998,24 @@ export interface ProjectSettings {
    */
   outputWidth: number
   outputHeight: number
-  /** 各 kind 的默认帧数 */
+  /**
+   * 各 kind 的默认帧数
+   */
   actionFrames: number
   reactionFrames: number
   insertFrames: number
   establishingFrames: number
   sceneSwitchFrames: number
+  /**
+   * 设定图拼接的版式配置（「组头 + 三视图」拼成一张参考图时的像素密度 /
+   * 比例 / 头部占比）。这是**项目级单一来源**：出头图、三视图、场景图的出图
+   * 尺寸都从它推导，而不是各自写死常量。
+   *
+   * ★ 存储按集：每集 `episode.settings.compose` 各一份（用户可以在某一集单独调版式）。
+   *   这里放的是「读哪一份」——由当前工作集的 settings 提供；缺省 = 老数据，
+   *   走 `DEFAULT_SHEET_COMPOSE_CONFIG`（1376×768 / 头占约 1/3）。
+   */
+  compose?: SheetComposeConfig
   /**
    * 段级关键帧的默认摆放策略（可以随时按片段覆盖，不影响已摆好的图）：
    *   head_tail —— 首尾优先：一张就放段首，两张首尾，多出来的等分中间
@@ -1007,7 +1047,9 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
   insertFrames: 12,
   establishingFrames: 24,
   sceneSwitchFrames: 7,
-  keyframeLayout: 'head_tail'
+  keyframeLayout: 'head_tail',
+  // 拼接默认 = 老数据的 1376×768 / 头占约 1/3（448/1376）
+  compose: { megapixels: 1.0, ratio: 16 / 9, headProportion: 448 / 1376 }
 }
 
 /** 默认字段 Schema —— 后续可在界面里直接改，不必动代码 */

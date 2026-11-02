@@ -151,8 +151,7 @@ watch(
   }
 )
 
-// 切到不同主体时，把标题右边的拼接设置同步成该主体的（缺省走默认值）
-watch(() => cur.value?.id, () => { syncHeadPctFromDefault() })
+// 切到不同主体时，把标题右边的拼接设置同步成该主体的（缺省跟默认）
 
 /* ------------------------- 拼接参考图的版式（头部占比） --------- */
 
@@ -163,20 +162,56 @@ watch(() => cur.value?.id, () => { syncHeadPctFromDefault() })
  *   · headProportion     —— 头部占「分割轴」的比例（0~1）。横向切 X / 竖向切 Y，
  *     由成品宽高比自动决定方向（见 refSheet.ts 的 sheetComposeLayout）。
  */
-const composeMegapixels = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.megapixels)
-const composeRatio = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.ratio)
-/** 头部占比滑杆：0~1，界面给 0~100% */
-const composeHeadPct = ref<number>(Math.round(DEFAULT_SHEET_COMPOSE_CONFIG.headProportion * 100))
+
+/**
+ * ★ 两层出图尺寸模型：
+ *   · 范围级（集内 = episode.settings.compose，项目层 = series.settings.compose）—— 默认值；
+ *   · 逐实体覆盖（entity.compose）—— 某个角色单独定一套、盖过默认。
+ *
+ * 「跟随项目默认」开关打开时走默认（registry.compose）；关闭后该角色的独立控件生效，
+ * 写回 entity.compose。两者都通过 registry.resolveCompose(cur) 解析。
+ */
 
 /** 当前主体是否「有组头 + 三视图」能拼：没有就不给版式设置（场景/道具没有拼接） */
 const canCompose = computed(() => cur.value?.type === 'character')
 
-/** 把滑杆的百分比读回 headProportion；只在切到默认档时同步，避免用户一拉就覆盖默认 */
-function syncHeadPctFromDefault() {
-  const cfg = registry.compose
+/** 当前角色是否已设了独立版式（关闭「跟随项目默认」后才有值） */
+const hasOwnCompose = computed(() => !!cur.value && !!cur.value.compose)
+
+/** 「跟随项目默认」开关：开 = 走范围默认，关 = 用 entity.compose 单独一套 */
+const followDefault = ref(true)
+
+/** 切到不同主体时，把状态同步成该主体的（缺省跟默认） */
+function syncComposeState() {
+  followDefault.value = !hasOwnCompose.value
+  const cfg = registry.resolveCompose(cur.value)
   composeMegapixels.value = cfg.megapixels
   composeRatio.value = cfg.ratio
   composeHeadPct.value = Math.round(cfg.headProportion * 100)
+}
+
+watch(() => cur.value?.id, () => { syncComposeState() })
+
+const composeMegapixels = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.megapixels)
+const composeRatio = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.ratio)
+/** 头部占比滑杆：0~1，界面给 0~100% */
+const composeHeadPct = ref<number>(Math.round(DEFAULT_SHEET_COMPOSE_CONFIG.headProportion * 100))
+/** 「跟随项目默认」开关改完 → 同步到范围默认，并清掉实体覆盖 */
+async function onFollowDefaultChange(v: boolean) {
+  if (!cur.value || !canCompose.value) return
+  followDefault.value = v
+  const cfg = {
+    megapixels: composeMegapixels.value,
+    ratio: composeRatio.value,
+    headProportion: composeHeadPct.value / 100
+  }
+  if (v) {
+    // 清除逐实体覆盖 → 回退范围默认；并把当前值写进范围默认（否则切走再回来会变回老默认）
+    await registry.setEntityComposeToRangeDefault(cur.value.id, cfg)
+  } else {
+    // 关闭跟随 → 启用独立版式，落进 entity.compose
+    await registry.setEntityComposeConfig(cur.value.id, cfg)
+  }
 }
 
 /** 改完一项就落库并重拼（有素材才拼）：版式变了，参考图得跟着重出 */
@@ -190,9 +225,12 @@ async function flushCompose() {
   }
   composing = true
   try {
-    // 落库到项目级单一来源（registry 内部用 loadedProjectId 定位当前集/项目）；
-    // 写完后 registry 已刷新 compose 缓存，下面顺手重拼。
-    await registry.setSheetComposeConfig(cfg)
+    // 「跟随项目默认」关着 → 写逐实体覆盖（entity.compose）；开著 → 写范围默认。
+    if (followDefault.value) {
+      await registry.setSheetComposeConfig(cfg)
+    } else {
+      await registry.setEntityComposeConfig(cur.value.id, cfg)
+    }
     // 版式变了就按当前那组/那张用新 layout 重拼；没有活跃拼接时只落配置不报错
     const pid = props.projectId
     if (pid) await registry.reComposeWithConfig(pid, cur.value.id)
@@ -221,6 +259,33 @@ const composeLabel = computed(() => sheetComposeLabel({
   ratio: composeRatio.value,
   headProportion: composeHeadPct.value / 100
 }))
+
+/* ------------------- 项目层：拼接版式「默认值」编辑器 ------------------- */
+/** 默认值三件套——读写范围级单一来源（registry.compose）；scope=project 时作为整个项目的基线 */
+const defaultMegapixels = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.megapixels)
+const defaultRatio = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.ratio)
+const defaultHeadPct = ref<number>(Math.round(DEFAULT_SHEET_COMPOSE_CONFIG.headProportion * 100))
+
+/** 把默认值编辑器同步成范围默认（registry.compose）—— scope=project 进来时调一次 */
+function syncDefaultCompose() {
+  const cfg = registry.compose
+  defaultMegapixels.value = cfg.megapixels
+  defaultRatio.value = cfg.ratio
+  defaultHeadPct.value = Math.round(cfg.headProportion * 100)
+}
+
+/** 「默认值」改完一项 → 写进范围默认（setSheetComposeConfig），并刷新缓存 */
+async function flushDefaultCompose() {
+  const cfg = {
+    megapixels: defaultMegapixels.value,
+    ratio: defaultRatio.value,
+    headProportion: defaultHeadPct.value / 100
+  }
+  await registry.setSheetComposeConfig(cfg)
+}
+
+/** scope=project 进来时同步一次默认值编辑器 */
+watch(() => [props.scope, () => registry.compose], () => { if (!isEpisode.value) syncDefaultCompose() })
 
 /** 比例下拉：和第一采画布同一套选项 */
 const ratioOptions = computed(() => CANVAS_RATIOS.map((r) => ({ label: r.label, value: r.value })))
@@ -445,6 +510,7 @@ async function loadUsage() {
 
 async function reload() {
   await registry.load(props.projectId)
+  if (!isEpisode.value) syncDefaultCompose()
   await Promise.all([loadRemote(), loadUsage()])
   const saved = localStorage.getItem(selKey())
   if (saved && registry.entities.some((e) => e.id === saved)) {
@@ -1217,6 +1283,25 @@ const usageOfCur = computed(() => {
         </div>
       </header>
 
+      <!-- 项目层：拼接版式「默认值」设置区 —— 一次设置、作用于整个项目的每个角色（作为基线） -->
+      <section v-if="!isEpisode" class="sm-default-panel">
+        <div class="sm-default-h">
+          <div>
+            <div class="sm-default-t">拼接版式默认值</div>
+            <div class="muted sm-default-s">项目下所有角色出图/拼接的基线。单个角色可在详情页「关闭跟随」后单独定一套。</div>
+          </div>
+        </div>
+        <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center">
+          <span class="muted sm-default-label">头部占比</span>
+          <n-slider class="sm-compose-slider" style="width: 160px" :min="25" :max="75" :step="1" :value="defaultHeadPct" @update:value="(v: number) => { defaultHeadPct = v; void flushDefaultCompose() }" />
+          <span class="muted">{{ Math.round(defaultHeadPct) }}%</span>
+          <span class="muted" style="margin-left: 8px">比例</span>
+          <n-select size="small" style="width: 96px; flex: none" :value="defaultRatio" :options="ratioOptions" @update:value="(v: number) => { defaultRatio = v; void flushDefaultCompose() }" />
+          <span class="muted" style="margin-left: 8px">像素密度</span>
+          <n-select size="small" style="width: 108px; flex: none" :value="defaultMegapixels" :options="mpOptions" @update:value="(v: number) => { defaultMegapixels = v; void flushDefaultCompose() }" />
+        </div>
+      </section>
+
       <!-- 项目层的新建行：横排就够宽 -->
       <div v-if="newOpen && !isEpisode" class="sm-newrow">
         <span class="sm-newrow-t">新建主体</span>
@@ -1437,10 +1522,16 @@ const usageOfCur = computed(() => {
 
           <!-- 拼接参考图的版式设置（仅角色：组头 + 三视图拼成一张）—— 放标题右边 -->
           <template v-if="canCompose">
-            <span class="muted sm-compose-label" :title="`头部占 {{ Math.round(composeHeadPct) }}% · 成品 ${composeLabel}`">{{ composeLabel }}</span>
-            <n-slider class="sm-compose-slider" style="width: 120px" :min="25" :max="75" :step="1" :value="composeHeadPct" @update:value="onHeadPctChange" />
-            <n-select size="small" style="width: 84px; flex: none" :value="composeRatio" :options="ratioOptions" @update:value="onRatioChange" />
-            <n-select size="small" style="width: 96px; flex: none" :value="composeMegapixels" :options="mpOptions" @update:value="onMegapixelsChange" />
+            <!-- 「跟随项目默认」开关：关 → 该角色可单独定一套像素密度/比例/头部占比 -->
+            <n-switch :value="followDefault" size="small" @update:value="onFollowDefaultChange" />
+            <span class="muted" style="font-size: 12px; white-space: nowrap">{{ followDefault ? '跟随项目默认' : '独立版式' }}</span>
+            <!-- 独立版式才显示控件（跟随时用的是范围默认，不必再调） -->
+            <template v-if="!followDefault">
+              <span class="muted sm-compose-label" :title="`头部占 {{ Math.round(composeHeadPct) }}% · 成品 ${composeLabel}`">{{ composeLabel }}</span>
+              <n-slider class="sm-compose-slider" style="width: 120px" :min="25" :max="75" :step="1" :value="composeHeadPct" @update:value="onHeadPctChange" />
+              <n-select size="small" style="width: 84px; flex: none" :value="composeRatio" :options="ratioOptions" @update:value="onRatioChange" />
+              <n-select size="small" style="width: 96px; flex: none" :value="composeMegapixels" :options="mpOptions" @update:value="onMegapixelsChange" />
+            </template>
           </template>
         </div>
 
@@ -2185,6 +2276,33 @@ const usageOfCur = computed(() => {
 }
 .sm-compose-slider {
   flex: none;
+}
+/* 项目层：拼接版式「默认值」设置区 —— 和卡片流同一宽度，顶部一块独立面板 */
+.sm-default-panel {
+  margin: 0 16px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.sm-default-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.sm-default-t {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+.sm-default-s {
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 2px;
+}
+.sm-default-label {
+  min-width: 44px;
 }
 .sm-tags {
   display: flex;

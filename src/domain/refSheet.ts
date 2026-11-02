@@ -121,6 +121,29 @@ function clampProportion(v: number): number {
   return Math.min(hi, Math.max(lo, v))
 }
 
+/**
+ * ★ 两层出图尺寸模型的解析入口：逐实体覆盖 → 范围默认。
+ *
+ * `registry.compose`（运行时缓存）是范围级「单一来源」，所有主体默认共用它；
+ * 某个角色设了 `entity.compose` 就是第二层——盖过默认、只影响这一个主体。
+ *   · 有覆盖且三字段齐全 → 用覆盖（原样返回，调用方负责取整兜底）；
+ *   · 缺省 / 被清空 / 非法值       → 回退 `fallback`（范围默认）。
+ *
+ * 拼接主路径（`composeGroupAsReference`）、SubjectSheetPanel 的头/三视图出图尺寸、
+ * SubjectManager 的「跟随项目默认」开关——都该走它而不是直接读缓存，这样
+ * 「独立版式」才真的生效。纯函数，方便单测。
+ */
+export function resolveCompose(
+  e: { compose?: SheetComposeConfig | null } | null | undefined,
+  fallback: SheetComposeConfig
+): SheetComposeConfig {
+  const c = e?.compose
+  if (c && Number(c.megapixels) > 0 && Number(c.ratio) > 0 && Number.isFinite(c.headProportion)) {
+    return c
+  }
+  return fallback
+}
+
 /** 槽位取整到 32 的倍数（和 CANVAS_STEP / 后端强校验一致） */
 function snap(n: number): number {
   return Math.max(32, Math.round(n / 32) * 32)

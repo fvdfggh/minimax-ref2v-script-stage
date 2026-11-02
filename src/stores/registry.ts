@@ -24,7 +24,7 @@ import type {
   RefSheet
 } from '@/domain/types'
 import { normalizeEntityType } from '@/domain/types'
-import { dropAsset, findGroup, DEFAULT_SHEET_COMPOSE_CONFIG, sheetComposeLayout, sheetAssetIds, sheetOf } from '@/domain/refSheet'
+import { dropAsset, findGroup, DEFAULT_SHEET_COMPOSE_CONFIG, sheetComposeLayout, sheetAssetIds, sheetOf, resolveCompose as resolveComposePure } from '@/domain/refSheet'
 import type { SheetComposeConfig } from '@/domain/types'
 import {
   ACT_AS_LABEL,
@@ -80,6 +80,17 @@ export const useRegistryStore = defineStore('registry', () => {
   function applyEpisodeCompose(projectId: ID) {
     const p = series.seriesList.find((x) => x.id === projectId)
     compose.value = { ...DEFAULT_SHEET_COMPOSE_CONFIG, ...(p?.settings?.compose ?? {}) }
+  }
+
+  /**
+   * ★ 两层出图尺寸模型的解析入口：逐实体覆盖 → 项目（集）默认。
+   *
+   * `compose`（运行时缓存）是范围级「单一来源」，所有主体默认共用它；
+   * 某个角色设了 `entity.compose` 就是第二层——盖过默认、只影响这一个主体。
+   * 委托 refSheet.resolveComposePure：有覆盖且三字段齐全用覆盖、缺省/非法回退缓存。
+   */
+  function resolveCompose(e: { compose?: SheetComposeConfig | null } | null | undefined): SheetComposeConfig {
+    return resolveComposePure(e, compose.value)
   }
 
   const entityById = computed(() => new Map(entities.value.map((e) => [e.id, e])))
@@ -463,8 +474,9 @@ export const useRegistryStore = defineStore('registry', () => {
     const view = sheetAssetById(pickId)
     if (!view) throw new Error('这一组还没有三视图：先用组头生成三视图')
 
-    // 版式：从项目级单一来源（缓存的 settings.compose）算成品宽高，头部占比决定头/三视图怎么分（横向切 X / 竖向切 Y）
-    const { width, height, headBox, viewBox } = sheetComposeLayout(compose.value)
+    // 版式：从「该主体的拼接版式」算成品宽高（逐实体覆盖 → 项目默认）。头部占比决定头/三视图怎么分（横向切 X / 竖向切 Y）
+    const cfg = resolveCompose(e)
+    const { width, height, headBox, viewBox } = sheetComposeLayout(cfg)
     const layout: SheetComposeLayout = { width, height, head: headBox, view: viewBox }
     const png = await backendComposeSheet(projectId, head.fileName, [view.fileName], layout)
     const asset = await attachEntityImage(projectId, entityId, png, `sheet_ref_${g.id}.png`)
@@ -478,6 +490,28 @@ export const useRegistryStore = defineStore('registry', () => {
       active: { groupId, assetId: asset.id, mode: 'compose', viewId: view.id }
     })
     return asset
+  }
+
+  /**
+   * ★ 写某一实体的「逐实体覆盖版式」（第二层出图尺寸模型）。
+   *
+   * 角色可以「跟随项目（集）默认」之外，单独定一套像素密度 / 比例 / 头部占比：
+   *   · cfg 有值 —— 盖过 `settings.compose`、只影响这一个主体；
+   *   · cfg 为 null —— 清除覆盖、回退范围默认。
+   *
+   * 写进 `entity.compose`（不落 refSheet，也不动组 / 主图）。读的时候由
+   * `registry.resolveCompose` 解析：有覆盖用覆盖、没有回退默认。
+   */
+  async function setEntityComposeConfig(entityId: ID, cfg: SheetComposeConfig | null) {
+    const e = entities.value.find((x) => x.id === entityId)
+    if (!e) return
+    await updateEntity(entityId, { compose: cfg ?? undefined })
+  }
+
+  /** 把某一实体的逐实体覆盖版式落进范围默认（一级来源），并清掉 entity.compose */
+  async function setEntityComposeToRangeDefault(entityId: ID, cfg: SheetComposeConfig) {
+    await setEntityComposeConfig(entityId, null)
+    await setSheetComposeConfig(cfg)
   }
 
   /**
@@ -1313,9 +1347,13 @@ export const useRegistryStore = defineStore('registry', () => {
     useSheetImageAsReference,
     composeGroupAsReference,
     setSheetComposeConfig,
+    setEntityComposeConfig,
+    setEntityComposeToRangeDefault,
     reComposeWithConfig,
     /** 当前作用域（集内 = episode / 项目层 = series）的拼接版式单一来源缓存。出图尺寸从它推导。 */
     compose,
+    /** 逐实体版式解析：entity.compose 覆盖 → 范围级默认 `compose`。出图/拼接主路径都走它。 */
+    resolveCompose,
     addBeatAsset,
     createDraftAsset,
     addGeneratedKeyframe,
