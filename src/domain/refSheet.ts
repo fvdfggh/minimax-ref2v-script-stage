@@ -1,4 +1,6 @@
-import type { ID, RefSheet, RefSheetGroup, SheetSlot } from './types'
+import type { ID, RefSheet, RefSheetGroup, SheetComposeConfig, SheetSlot } from './types'
+import { canvasFromMegapixels } from './pipelineParams'
+import { sizeForRatio } from './imageSize'
 
 export type { RefSheet, RefSheetGroup, RefSheetActive, SheetSlot } from './types'
 
@@ -62,6 +64,78 @@ export const SHEET_LAYOUT = {
 /** 给人看的尺寸标签，界面上到处要写，别各写一份 */
 export const SHEET_LABEL = `${SHEET_LAYOUT.width}×${SHEET_LAYOUT.height}（16:9）`
 
+/** 拼接版式默认值：老数据没有这个配置时走这里 —— 和现在的 1376×768 / 头占约 1/3 一致 */
+export const DEFAULT_SHEET_COMPOSE_CONFIG: SheetComposeConfig = {
+  megapixels: 1.0,
+  ratio: 16 / 9,
+  headProportion: 448 / 1376
+}
+
+/**
+ * 拼接成品的版式（槽位）：由「像素密度 + 比例 → 成品宽高」再按头部占比切开。
+ *
+ * 口径和一采画布同一套：`canvasFromMegapixels()` 用 `CANVAS_MEGAPIXEL_PIXELS = 1024²`
+ * 反解出成品的宽 / 高（都是 32 的倍数），这样后端真拼时用的槽位和前端算出来的对齐。
+ *
+ * 方向由成品宽高比自动定：
+ *   · **横向**（宽 ≥ 高）—— 头在左、三视图在右，按 headProportion 切 X 轴；
+ *   · **竖向**（高 > 宽）—— 头在上、三视图在下，按 headProportion 切 Y 轴。
+ *
+ * 返回 `{ width, height, headBox, viewBox }`：每个 box 是 `[x, y, w, h]`，
+ * 直接喂给后端 `sheet.compose(...)` 的 layout 参数（逐字一致，别各写一份）。
+ */
+export function sheetComposeLayout(cfg: SheetComposeConfig): {
+  width: number
+  height: number
+  headBox: [number, number, number, number]
+  viewBox: [number, number, number, number]
+} {
+  const mp = Math.max(0.0001, Number(cfg.megapixels) || 0)
+  const ratio = Number(cfg.ratio) > 0 ? Number(cfg.ratio) : DEFAULT_SHEET_COMPOSE_CONFIG.ratio
+  const share = clampProportion(Number(cfg.headProportion))
+  const { width: W, height: H } = canvasFromMegapixels(mp, ratio)
+  // 头部占多少、三视图占多少：横向切 X、竖向切 Y。两边加起来正好等于画布，不留缝。
+  if (W >= H) {
+    const headW = snap(Math.round(W * share))
+    return {
+      width: W,
+      height: H,
+      headBox: [0, 0, headW, H],
+      viewBox: [headW, 0, W - headW, H]
+    }
+  }
+  const headH = snap(Math.round(H * share))
+  return {
+    width: W,
+    height: H,
+    headBox: [0, 0, W, headH],
+    viewBox: [0, headH, W, H - headH]
+  }
+}
+
+/** 头部占比钳到 (0, 1)，越界回默认，避免切出空的槽位 */
+function clampProportion(v: number): number {
+  if (!Number.isFinite(v)) return DEFAULT_SHEET_COMPOSE_CONFIG.headProportion
+  const lo = 0.25
+  const hi = 0.75
+  return Math.min(hi, Math.max(lo, v))
+}
+
+/** 槽位取整到 32 的倍数（和 CANVAS_STEP / 后端强校验一致） */
+function snap(n: number): number {
+  return Math.max(32, Math.round(n / 32) * 32)
+}
+
+/**
+ * 给人看的拼接尺寸标签（界面上到处要写，别各写一份）。
+ * 标出方向：横向 →「16:9」，竖向 →「竖屏」。
+ */
+export function sheetComposeLabel(cfg: SheetComposeConfig): string {
+  const { width, height } = sheetComposeLayout(cfg)
+  const orient = width >= height ? '横屏' : '竖屏'
+  return `${width}×${height} · ${orient}`
+}
+
 /**
  * 组头出图尺寸：736×1264 ≈ 7:12，和 448:768 同比例（误差 0.2%）。
  *
@@ -77,6 +151,43 @@ export const HEAD_GEN_SIZE = '736x1264'
  * 的空白，三个小人挤在中间一条 —— 白白浪费 1/3 的高度。
  */
 export const VIEW_GEN_SIZE = '1056x880'
+
+/**
+ * ★ 出图尺寸全部从「当前拼接版式」推导，而不是各自写死常量。
+ *
+ * `HEAD_GEN_SIZE` / `VIEW_GEN_SIZE` 这两个常量保留——它们是该配置的默认产出，
+ * 也是 `refSheet.spec.ts` 的断言对象（守的是"头/三视图比例贴着槽位"这条硬线）。
+ * 但实际出图尺寸要随用户调的版式走：改了像素密度 / 比例 / 头部占比，
+ * 出头图和三视图的尺寸都得跟着变。派生逻辑是「从槽位反推比例 → 锁 720p 量级」：
+ *
+ *   · 头图 = headBox 的比例（横向版式下就是 448:768），`sizeForRatio` 收口到 720p；
+ *   · 三视图 = viewBox 的比例（928:768）；
+ *   · 场景/总图 = 成品的比例与像素密度（= `canvasFromMegapixels`，和后端拼接同一套口径）。
+ *
+ * 默认配置（1.0 MP / 16:9 / 448:1376）下三者恰好等于旧常量：
+ *   head → 736×1264、view → 1056×880、scene → 1376×768。
+ */
+
+/** 组头出图尺寸：按当前版式下 headBox 的宽高比例，锁 720p 量级（默认 = 736×1264） */
+export function headGenSizeOf(cfg: SheetComposeConfig): string {
+  const { headBox } = sheetComposeLayout(cfg)
+  return sizeForRatio(headBox[2], headBox[3])
+}
+
+/** 三视图出图尺寸：按当前版式下 viewBox 的宽高比例，锁 720p 量级（默认 = 1056×880） */
+export function viewGenSizeOf(cfg: SheetComposeConfig): string {
+  const { viewBox } = sheetComposeLayout(cfg)
+  return sizeForRatio(viewBox[2], viewBox[3])
+}
+
+/**
+ * 场景 / 总图出图尺寸：直接用当前版式的成品宽高（= `canvasFromMegapixels` 口径，
+ * 和后端拼接用的画布完全一致）。默认配置下 = 1376×768。
+ */
+export function sceneGenSizeOf(cfg: SheetComposeConfig): string {
+  const { width, height } = sheetComposeLayout(cfg)
+  return `${width}x${height}`
+}
 
 /** 老数据没有这个字段；顺手把缺字段补齐，读的地方就不用到处 `??` */
 export function sheetOf(e: { refSheet?: RefSheet | null }): RefSheet {

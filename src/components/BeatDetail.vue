@@ -5,6 +5,7 @@ import { BEAT_KIND_COLOR, BEAT_KIND_LABEL, beatIssueLabel, resolveSubjectId } fr
 import { beatFrames, dialogueFrames, secondsFromFrames } from '@/domain/timing'
 import type { Beat, BeatKind, Entity, ID, ProjectSettings } from '@/domain/types'
 import { AUTO_KINDS } from '@/domain/types'
+import { sceneGenSizeOf } from '@/domain/refSheet'
 import { useRegistryStore } from '@/stores/registry'
 import { useImageStore } from '@/stores/images'
 import ImageGenModal from './ImageGenModal.vue'
@@ -45,6 +46,9 @@ function sceneImageUrl(): string | null {
   const a = registry.sceneImageFor(beat.value.id)
   return a ? registry.assetUrl(a) : null
 }
+
+/* 场景图出图尺寸：从项目级单一来源（registry.compose）推导，随版式设置变化。 */
+const sceneGenSize = computed(() => sceneGenSizeOf(registry.compose))
 
 const frames = computed(() => beatFrames(beat.value, props.settings))
 const autoFrames = computed(() => dialogueFrames(beat.value.dialogue, props.settings.fps))
@@ -353,7 +357,8 @@ function resetFrames() {
       title="场景图"
       :default-prompt="images.scenePrompt(beat.id)"
       :base-image-url="sceneImageUrl()"
-      default-size="1280x720"
+      :default-size="sceneGenSize"
+      :hide-size-selector="true"
       @done="(blob: Blob) => images.attachSceneImage(beat.id, blob)"
       @update:show="(v: boolean) => { if (!v) sceneModal = false }"
     />

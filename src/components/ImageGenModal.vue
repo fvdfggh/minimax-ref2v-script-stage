@@ -1,29 +1,62 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { NAlert, NButton, NInput, NInputNumber, NModal, NSelect, useMessage } from 'naive-ui'
+import { NAlert, NButton, NInput, NInputNumber, NModal, NPopover, NSelect, useMessage } from 'naive-ui'
+import AiWrite from './common/AiWrite.vue'
 import { useImageStore, type RefCandidate } from '@/stores/images'
+import { useProviderStore } from '@/stores/provider'
 import { DEFAULT_SIZE, normalizeSize, sizeOptions } from '@/domain/imageSize'
 import { refClause } from '@/domain/references'
 import type { ComfyRef } from '@/core/comfyImage'
 import type { ID } from '@/domain/types'
 import InfoTip from '@/components/common/InfoTip.vue'
 
-const props = defineProps<{
-  show: boolean
-  title: string
-  /** 初始提示词（每次打开会重置为它） */
-  defaultPrompt: string
-  /** 图生图时传入现有图 url：用于预览，也会作为 edits 的原图 */
-  baseImageUrl?: string | null
-  defaultSize?: string
-  /** 这一段能用哪些图当参考（出场主体的参考图 / 场景图）。空 = 不显示这一栏 */
-  refs?: RefCandidate[]
-  /**
-   * 默认勾哪些（素材 id）。不传就按老规矩：主体图全勾、场景图不勾。
-   * 「按场景总图编辑」要传总图自己 —— 它不是 subject，按老规矩会被漏掉。
-   */
-  defaultPicked?: ID[]
-}>()
+/** 多张底图候选：重绘起点可以在它们之间切换（基模头 / 某组头） */
+interface BaseOption {
+  url: string
+  label: string
+}
+
+const props = withDefaults(
+  defineProps<{
+    show: boolean
+    title: string
+    /** 初始提示词（每次打开会重置为它） */
+    defaultPrompt: string
+    /** 图生图时传入现有图 url：用于预览，也会作为 edits 的原图 */
+    baseImageUrl?: string | null
+    defaultSize?: string
+    /**
+     * 隐藏「尺寸」下拉：出图尺寸完全由 `defaultSize`（项目级单一来源推导）决定，
+     * 用户不再手动改。出头图 / 三视图 / 场景图走这条——它们必须贴着拼接版式。
+     */
+    hideSizeSelector?: boolean
+    /** 这一段能用哪些图当参考（出场主体的参考图 / 场景图）。空 = 不显示这一栏 */
+    refs?: RefCandidate[]
+    /**
+     * 默认勾哪些（素材 id）。不传就按老规矩：主体图全勾、场景图不勾。
+     * 「按场景总图编辑」要传总图自己 —— 它不是 subject，按老规矩会被漏掉。
+     */
+    defaultPicked?: ID[]
+    /**
+     * 可选：让 AI 现写一句提示词。传入后，提示词区会出现「AI 写」按钮。
+     * 入参是用户补的一句要求（可空），返回写好的提示词正文，落进提示词框。
+     */
+    aiWrite?: (brief: string) => Promise<string>
+    /**
+     * 可选：多张底图候选（重绘起点）。传入后弹窗会列出这些图供切换，
+     * 用于「用这张脸 / 那张脸当重绘起点」。不传 = 单底图（老规矩）。
+     */
+    baseOptions?: BaseOption[]
+    /**
+     * 可选：当前选中的底图可以直接当作结果（不重新生成）时的回调。
+     * 例：编辑组头时把底图切到基模头 —— 点「直接用」就把该组 headId 指向基模头，不重出。
+     */
+    directUse?: () => Promise<void>
+    /** 「可以直接用」的那张底图的 url：只有切到它时才显示「直接用」按钮 */
+    directUseBaseUrl?: string | null
+  }>(),
+  {}
+)
 
 const emit = defineEmits<{
   'update:show': [boolean]
@@ -32,6 +65,7 @@ const emit = defineEmits<{
 }>()
 
 const images = useImageStore()
+const provider = useProviderStore()
 const message = useMessage()
 
 const prompt = ref('')
@@ -42,6 +76,31 @@ const blob = ref<Blob | null>(null)
 const sentPrompt = ref('')
 /** 勾上的参考图（素材 id）：顺序沿用候选顺序，image_1 就是第一个进提示词的 */
 const pickedRefs = ref<Set<ID>>(new Set())
+/** 多张底图时，当前选中的那张当重绘起点（默认走传入的 baseImageUrl） */
+const selectedBaseUrl = ref<string | null>(props.baseImageUrl ?? null)
+/** 当前生效的底图 url：多候选时切到选中项，否则直接用传入值 */
+const activeBaseUrl = computed(() => props.baseOptions?.length ? (selectedBaseUrl.value ?? props.baseImageUrl ?? '') : props.baseImageUrl ?? null)
+
+/* ------------------------------ AI 写提示词 ------------------------------ */
+
+/**
+ * 「AI 写」统一走 common/AiWrite：它收那一句要求、管输入气泡和转圈，
+ * 这里只把 `run` 接上。原来手写时的重试（retryOnce）和「空结果不动原框」
+ * 都留在这里，别丢。
+ */
+async function runAi(brief: string) {
+  if (!props.aiWrite) return
+  try {
+    const text = await props.aiWrite(brief.trim())
+    if (text?.trim()) prompt.value = text.trim()
+  } catch (e) {
+    message.error((e as Error).message || '生成失败', { duration: 8000 })
+  }
+}
+
+/** 「AI 写」能不能用：没配文本模型就用不了，按钮要置灰 */
+const aiWriteDisabled = computed(() => !provider.ready)
+const aiWriteDisabledReason = computed(() => (provider.ready ? '另一段正在生成' : '还没配置文本模型'))
 
 /**
  * 比例档位：像素量级统一锁在 720p（1280×720 = 92 万），换比例不换量级。
@@ -112,6 +171,12 @@ function toggleRef(key: ID) {
   pickedRefs.value = set
 }
 
+/** 多张底图时，切这张当重绘起点 */
+function switchBase(opt: BaseOption) {
+  selectedBaseUrl.value = opt.url
+  releasePreview()
+}
+
 function releasePreview() {
   if (preview.value) {
     URL.revokeObjectURL(preview.value)
@@ -138,6 +203,7 @@ watch(
         props.defaultPicked ??
           (props.refs ?? []).filter((c) => c.kind === 'subject').map((c) => c.key)
       )
+      selectedBaseUrl.value = props.baseImageUrl ?? null
       sentPrompt.value = ''
       releasePreview()
       // 先读回上次选的通道，不然 ComfyUI 用户每次进来都看到"云端 API"
@@ -173,7 +239,7 @@ async function gen() {
     const result = await images.generate({
       prompt: sent,
       size: size.value,
-      baseImage: props.baseImageUrl || undefined,
+      baseImage: activeBaseUrl.value || undefined,
       refs: useRefs.length ? useRefs.map((c) => c.ref) : undefined
     })
     sentPrompt.value = sent
@@ -190,6 +256,17 @@ async function gen() {
 }
 
 function close() {
+  emit('update:show', false)
+}
+
+/** 「直接用当前底图当结果」：不生成，直接调用外部回调（如把本组头指向基模头） */
+async function onDirectUse() {
+  if (!props.directUse || !props.directUseBaseUrl) return
+  if (activeBaseUrl.value !== props.directUseBaseUrl) {
+    message.warning('先把底图切到「直接用」的那张（当前是「直接用基模头」）')
+    return
+  }
+  await props.directUse()
   emit('update:show', false)
 }
 
@@ -284,7 +361,7 @@ function confirm() {
       <div>
         <div class="muted" style="font-size: 12px; margin-bottom: 4px">原图</div>
         <div class="igm-ph">
-          <img v-if="baseImageUrl" :src="baseImageUrl" />
+          <img v-if="activeBaseUrl" :src="activeBaseUrl" />
           <span v-else class="muted" style="font-size: 12px">无（全新生成）</span>
         </div>
       </div>
@@ -297,12 +374,46 @@ function confirm() {
       </div>
     </div>
 
+    <!-- 多张底图时：切这张当重绘起点（基模头 / 某组头） -->
+    <div v-if="props.baseOptions?.length" class="igm-base">
+      <div class="igm-base-head"><span class="muted" style="font-size: 12px">用哪张脸当底图</span></div>
+      <div class="igm-base-row">
+        <button
+          v-for="opt in props.baseOptions"
+          :key="opt.url"
+          type="button"
+          class="igm-ref"
+          :class="{ 'is-on': activeBaseUrl === opt.url }"
+          :title="opt.label"
+          @click="switchBase(opt)"
+        >
+          <img :src="opt.url" alt="" />
+          <span class="igm-ref-lb">{{ opt.label }}</span>
+        </button>
+      </div>
+    </div>
+
     <div>
-      <div class="muted" style="margin-bottom: 4px">提示词</div>
+      <div class="igm-prompt-head">
+        <span class="muted">提示词</span>
+        <AiWrite
+          v-if="props.aiWrite"
+          title="生成三视图提示词"
+          hint="描述要重绘 / 重出的画面，或给一句要求让 AI 现写。"
+          :presets="['更暗一点', '加个标志性细节', '统一服装风格']"
+          :busy="false"
+          :disabled="aiWriteDisabled"
+          :disabled-reason="aiWriteDisabledReason"
+          variant="chip"
+          label="AI 写"
+          placement="bottom-end"
+          @run="(brief: string) => runAi(brief)"
+        />
+      </div>
       <n-input v-model:value="prompt" type="textarea" :rows="4" placeholder="描述要生成 / 重绘的画面" />
     </div>
 
-    <div style="margin-top: 10px">
+    <div v-if="!props.hideSizeSelector" style="margin-top: 10px">
       <div class="muted" style="margin-bottom: 4px">尺寸</div>
       <n-select
         :value="size"
@@ -363,9 +474,19 @@ function confirm() {
 
     <template #footer>
       <div class="row" style="justify-content: space-between">
-        <n-button :loading="images.busy" @click="gen">
-          {{ genLabel }}
-        </n-button>
+        <div class="row" style="gap: 8px">
+          <n-button
+            v-if="props.directUse && props.directUseBaseUrl === activeBaseUrl"
+            type="primary"
+            quaternary
+            @click="onDirectUse"
+          >
+            直接用（不生成）
+          </n-button>
+          <n-button :loading="images.busy" @click="gen">
+            {{ genLabel }}
+          </n-button>
+        </div>
         <div class="row" style="gap: 8px">
           <n-button @click="close">取消</n-button>
           <n-button type="primary" :disabled="!blob" @click="confirm">确认使用</n-button>
@@ -503,5 +624,13 @@ function confirm() {
 .igm-refs-note {
   font-size: 11.5px;
   margin-top: 5px;
+}
+
+/* AI 写提示词（标题行的「AI 写」按钮由统一组件 common/AiWrite 渲染） */
+.igm-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
 }
 </style>

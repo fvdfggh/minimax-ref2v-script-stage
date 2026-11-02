@@ -11,7 +11,7 @@
  * 图片走的是 PictureN（主体参考图），不是段级的关键帧/素材 ——
  * 后者属于某个片段，在「细节填充」里管理。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   NButton,
   NCheckbox,
@@ -20,6 +20,7 @@ import {
   NModal,
   NPopconfirm,
   NSelect,
+  NSlider,
   NSwitch,
   NTag,
   useMessage
@@ -32,21 +33,11 @@ import SubjectCard from './SubjectCard.vue'
 import InfoTip from './common/InfoTip.vue'
 import AiWrite from './common/AiWrite.vue'
 import type { EntityWriteField } from '@/core/llm/assist'
-import {
-  VOICE_SEEDS,
-  freshSeeds,
-  voiceDesign,
-  voiceFix,
-  voiceSpeak,
-  voiceStatus,
-  voiceWavUrl
-} from '@/core/voice'
-import type { VoiceCandidate, VoiceStatus } from '@/core/voice'
-import { useAudioPlayback } from '@/composables/useAudioPlayback'
-import { ENTITY_TYPE_HINT, ENTITY_TYPE_LABEL, normalizeVoiceDesc, stripSxSuffix } from '@/domain/registry'
-import { costumeLeakInFace } from '@/domain/refSheet'
+import { ENTITY_TYPE_HINT, ENTITY_TYPE_LABEL } from '@/domain/registry'
 import { ENTITY_TYPES } from '@/domain/types'
 import type { Asset, Entity, EntityKind, EntityType, ID } from '@/domain/types'
+import { DEFAULT_SHEET_COMPOSE_CONFIG, sheetComposeLabel } from '@/domain/refSheet'
+import { CANVAS_MP_PRESETS, CANVAS_RATIOS } from '@/domain/pipelineParams'
 import { useBeatStore } from '@/stores/beats'
 import { useProjectStore } from '@/stores/project'
 import { useImageStore } from '@/stores/images'
@@ -160,6 +151,82 @@ watch(
   }
 )
 
+// 切到不同主体时，把标题右边的拼接设置同步成该主体的（缺省走默认值）
+watch(() => cur.value?.id, () => { syncHeadPctFromDefault() })
+
+/* ------------------------- 拼接参考图的版式（头部占比） --------- */
+
+/**
+ * 「主体登记」标题右边的拼接设置：控制把「组头 + 三视图」拼成一张参考图时，
+ * 头部占多少、成品用多大分辨率。落地进 `entity.refSheet.compose`，换集后界面靠它算。
+ *   · megapixels / ratio —— 和一采画布同一套口径（1.0 = 1024²），定成品宽高；
+ *   · headProportion     —— 头部占「分割轴」的比例（0~1）。横向切 X / 竖向切 Y，
+ *     由成品宽高比自动决定方向（见 refSheet.ts 的 sheetComposeLayout）。
+ */
+const composeMegapixels = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.megapixels)
+const composeRatio = ref<number>(DEFAULT_SHEET_COMPOSE_CONFIG.ratio)
+/** 头部占比滑杆：0~1，界面给 0~100% */
+const composeHeadPct = ref<number>(Math.round(DEFAULT_SHEET_COMPOSE_CONFIG.headProportion * 100))
+
+/** 当前主体是否「有组头 + 三视图」能拼：没有就不给版式设置（场景/道具没有拼接） */
+const canCompose = computed(() => cur.value?.type === 'character')
+
+/** 把滑杆的百分比读回 headProportion；只在切到默认档时同步，避免用户一拉就覆盖默认 */
+function syncHeadPctFromDefault() {
+  const cfg = registry.compose
+  composeMegapixels.value = cfg.megapixels
+  composeRatio.value = cfg.ratio
+  composeHeadPct.value = Math.round(cfg.headProportion * 100)
+}
+
+/** 改完一项就落库并重拼（有素材才拼）：版式变了，参考图得跟着重出 */
+let composing = false
+async function flushCompose() {
+  if (!cur.value || composing) return
+  const cfg = {
+    megapixels: composeMegapixels.value,
+    ratio: composeRatio.value,
+    headProportion: composeHeadPct.value / 100
+  }
+  composing = true
+  try {
+    // 落库到项目级单一来源（registry 内部用 loadedProjectId 定位当前集/项目）；
+    // 写完后 registry 已刷新 compose 缓存，下面顺手重拼。
+    await registry.setSheetComposeConfig(cfg)
+    // 版式变了就按当前那组/那张用新 layout 重拼；没有活跃拼接时只落配置不报错
+    const pid = props.projectId
+    if (pid) await registry.reComposeWithConfig(pid, cur.value.id)
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    composing = false
+  }
+}
+
+/** megapixels / ratio 下拉改完 → 落库。比例/分辨率变了，头部保持当前占比不变 */
+function onMegapixelsChange(v: number) {
+  void flushCompose()
+}
+function onRatioChange(v: number) {
+  void flushCompose()
+}
+/** 头部占比滑杆改完 → 落库 */
+function onHeadPctChange(v: number) {
+  composeHeadPct.value = v
+  void flushCompose()
+}
+
+const composeLabel = computed(() => sheetComposeLabel({
+  megapixels: composeMegapixels.value,
+  ratio: composeRatio.value,
+  headProportion: composeHeadPct.value / 100
+}))
+
+/** 比例下拉：和第一采画布同一套选项 */
+const ratioOptions = computed(() => CANVAS_RATIOS.map((r) => ({ label: r.label, value: r.value })))
+/** 像素密度下拉（一档一档选，避免滑杆太细） */
+const mpOptions = computed(() => CANVAS_MP_PRESETS.map((m) => ({ label: `${m} MP`, value: m })))
+
 /* ------------------------------- 图片 ------------------------------- */
 
 const imgInput = ref<HTMLInputElement | null>(null)
@@ -180,17 +247,6 @@ function imageUrlOf(e: Entity | null): string | null {
 
 const curAsset = computed(() => assetOf(cur.value))
 const curImageUrl = computed(() => imageUrlOf(cur.value))
-
-/**
- * 头部描述里混进了穿着。只对角色有意义 —— 场景 / 道具没有"头"这一步，
- * 它们只有一张参考图，写什么都在同一张里。
- */
-const costumeLeak = computed(() => {
-  const e = cur.value
-  if (!e || e.type !== 'character') return []
-  // 检查的必须是**真正进提示词的那一段**（英文优先），不然英文里写了穿着会漏报
-  return costumeLeakInFace(((e.textDescEn ?? '') || (e.textDesc ?? '')).trim())
-})
 
 function pickImage() {
   if (!cur.value) return
@@ -229,35 +285,6 @@ async function clearImage() {
   await registry.removeEntityImage(e.id, a.id)
   cacheBust.value += 1
   message.success('参考图已移除')
-}
-
-/* --------------------------- 描述 / 声音描述 --------------------------- */
-
-const voiceDraft = ref('')
-let voiceTimer: ReturnType<typeof setTimeout> | null = null
-
-watch(
-  () => cur.value?.id,
-  () => {
-    voiceDraft.value = stripSxSuffix(cur.value?.voiceDesc ?? '')
-  },
-  { immediate: true }
-)
-
-function flushVoice() {
-  if (voiceTimer) {
-    clearTimeout(voiceTimer)
-    voiceTimer = null
-  }
-  const e = cur.value
-  if (!e) return
-  const next = normalizeVoiceDesc(voiceDraft.value)
-  if ((e.voiceDesc ?? '') !== next) void registry.updateEntity(e.id, { voiceDesc: next || null })
-}
-
-function onVoiceInput() {
-  if (voiceTimer) clearTimeout(voiceTimer)
-  voiceTimer = setTimeout(flushVoice, 500)
 }
 
 /* --------------------------- 单点 AI：写一段描述 --------------------------- */
@@ -311,15 +338,11 @@ async function aiEntityDesc(field: EntityWriteField, brief: string) {
         .slice(0, 8)
         .map((x) => x.name),
       requirement: brief.trim() || undefined,
-      language: project.settings.workLanguage
+      // 主体描述是「建中文底稿」环节：固定中文，不跟随 workLanguage
+      language: 'zh'
     })
-    if (field === 'voiceDesc') {
-      voiceDraft.value = stripSxSuffix(text)
-      flushVoice()
-    } else {
-      await registry.updateEntity(e.id, field === 'textDesc' ? { textDesc: text } : { costumeDesc: text })
-    }
-    const label = field === 'textDesc' ? '长相' : field === 'costumeDesc' ? '服装与身形' : '声音描述'
+    await registry.updateEntity(e.id, field === 'textDesc' ? { textDesc: text } : { costumeDesc: text })
+    const label = field === 'textDesc' ? '长相' : '服装与身形'
     message.success(`${label}已写入`)
   } catch (err) {
     message.error((err as Error).message || '生成失败', { duration: 8000 })
@@ -327,178 +350,6 @@ async function aiEntityDesc(field: EntityWriteField, brief: string) {
     aiDescBusy.value = ''
   }
 }
-
-/** 常用音色短语：导演台读英文，点一下插到末尾，再按需微调 */
-const VOICE_SAMPLES = [
-  'a young male voice, clear and steady',
-  'a young female voice, soft but firm',
-  'a middle-aged male voice, low and gravelly',
-  'an elderly female voice, slow and warm'
-]
-
-function addVoiceSample(s: string) {
-  voiceDraft.value = voiceDraft.value ? `${stripSxSuffix(voiceDraft.value)}, ${s}` : s
-  flushVoice()
-}
-
-onBeforeUnmount(flushVoice)
-
-/* ------------------------------ 音色包 ------------------------------ */
-
-/*
- * 三段式，别跳步：
- *   ① 设计 —— qwen3 按描述造 3 条候选（只是候选，谁也没绑上）
- *   ② 试听 —— 就地放，听到哪条合适
- *   ③ 固定 —— s2 把那条编码成 .s2voice，之后段内配音都用它
- *
- * 为什么不在"设计"这一步就自动固定：音色设计出来的东西没法预判，
- * 十个描述九条不对味，自动固定等于每次都要删一遍。固定必须是人按下的。
- */
-
-const voiceCands = ref<VoiceCandidate[]>([])
-const voiceBusy = ref(false)
-const voiceFixId = ref('')
-const voiceSeeds = ref<number[]>([...VOICE_SEEDS])
-const voiceErr = ref('')
-const voiceSvc = ref<VoiceStatus | null>(null)
-const packBusy = ref(false)
-
-/** 试听固定音色时念的那句话：挑一句有停顿、有起伏的，才听得出口型和语气 */
-const VOICE_PREVIEW_TEXT = '风从北边来了，今晚怕是要下雨。你先坐，我去把灯点上。'
-
-const { isPlaying, togglePlay, stopPlay } = useAudioPlayback()
-
-/** 设计用的描述：去掉 (Sx) 后缀 —— 那是给导演模型的编号，念出来只会干扰；
- *  顺手把"中文句号 + 英文句号"叠在一起的尾巴收掉（老数据里很常见，写进提示词很丑） */
-const voiceDescPlain = computed(() =>
-  stripSxSuffix(voiceDraft.value)
-    .replace(/。\s*\.+\s*$/, '。')
-    .trim()
-)
-
-const packPlayId = computed(() => (cur.value?.voicePack ? `pack:${cur.value.voicePack.id}` : ''))
-
-/** 会话内的固定音色试听缓存：合成一次（3 秒）就够了，反复点播放不该反复合成 */
-const packUrl = ref('')
-const packUrlId = ref('')
-
-async function loadVoiceStatus() {
-  try {
-    voiceSvc.value = await voiceStatus()
-  } catch {
-    voiceSvc.value = null
-  }
-}
-
-onMounted(loadVoiceStatus)
-
-watch(
-  () => cur.value?.id,
-  () => {
-    voiceCands.value = []
-    voiceErr.value = ''
-    voiceFixId.value = ''
-    voiceSeeds.value = [...VOICE_SEEDS]
-    if (packPlayId.value) stopPlay(packPlayId.value)
-  }
-)
-
-async function designVoice(fresh = false) {
-  const desc = voiceDescPlain.value
-  if (!cur.value || !desc) {
-    message.warning('先在「声音描述」里写清这是什么声音，再设计')
-    return
-  }
-  if (fresh) voiceSeeds.value = freshSeeds()
-  voiceBusy.value = true
-  voiceErr.value = ''
-  voiceCands.value = []
-  stopPlay()
-  try {
-    // 一条条来：服务是单请求的，并发只会一起排队还看不到进度
-    for (const seed of voiceSeeds.value) {
-      const c = await voiceDesign(desc, seed)
-      voiceCands.value = [...voiceCands.value, c]
-    }
-    if (!voiceCands.value.length) voiceErr.value = '没有生成出候选，检查 qwen3 设计服务'
-  } catch (e) {
-    voiceErr.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    voiceBusy.value = false
-    void loadVoiceStatus()
-  }
-}
-
-async function fixCandidate(c: VoiceCandidate) {
-  if (!cur.value) return
-  voiceFixId.value = c.name
-  voiceErr.value = ''
-  try {
-    const pack = await voiceFix(c.name, c.desc, c.seed)
-    await registry.updateEntity(cur.value.id, {
-      // 描述也一起落一份：之后改 voiceDesc 不该让已固定的音色"变得来路不明"
-      voicePack: {
-        id: pack.id,
-        desc: pack.desc || c.desc,
-        sample: pack.sample || c.name,
-        seed: pack.seed ?? c.seed,
-        text: pack.text,
-        fixedAt: pack.fixedAt || Date.now()
-      }
-    })
-    voiceCands.value = []
-    packUrl.value = ''
-    packUrlId.value = ''
-    message.success(`已固定音色 ${pack.id}${pack.cached ? '（复用已有音色包）' : ''}`)
-  } catch (e) {
-    voiceErr.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    voiceFixId.value = ''
-  }
-}
-
-async function clearVoicePack() {
-  if (!cur.value) return
-  if (packPlayId.value) stopPlay(packPlayId.value)
-  packUrl.value = ''
-  packUrlId.value = ''
-  await registry.updateEntity(cur.value.id, { voicePack: null })
-  message.success('已取消固定（音色包文件还留在磁盘上）')
-}
-
-/** 固定音色的试听：第一次合成后缓存 blob URL，再点就只是重放 */
-async function playPack() {
-  const pack = cur.value?.voicePack
-  if (!pack) return
-  if (!packUrl.value || packUrlId.value !== pack.id) {
-    packBusy.value = true
-    try {
-      const blob = await voiceSpeak(pack.id, VOICE_PREVIEW_TEXT)
-      if (packUrl.value) URL.revokeObjectURL(packUrl.value)
-      packUrl.value = URL.createObjectURL(blob)
-      packUrlId.value = pack.id
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : String(e))
-      return
-    } finally {
-      packBusy.value = false
-    }
-  }
-  await togglePlay(packPlayId.value, packUrl.value)
-}
-
-async function playCandidate(c: VoiceCandidate) {
-  try {
-    await togglePlay(c.name, voiceWavUrl(c.name))
-  } catch {
-    message.error('浏览器放不了这条候选音频')
-  }
-}
-
-onBeforeUnmount(() => {
-  if (packUrl.value) URL.revokeObjectURL(packUrl.value)
-  stopPlay()
-})
 
 /**
  * 集层的编号（<Subject N> / (Sx)）是按"会说话 → 不说话 → 场景"排的，
@@ -1583,6 +1434,14 @@ const usageOfCur = computed(() => {
           <span v-else class="sm-kind sm-kind-off" :title="`${ENTITY_TYPE_LABEL[cur.type]}不发声，不占 (Sx)`">
             不发声
           </span>
+
+          <!-- 拼接参考图的版式设置（仅角色：组头 + 三视图拼成一张）—— 放标题右边 -->
+          <template v-if="canCompose">
+            <span class="muted sm-compose-label" :title="`头部占 {{ Math.round(composeHeadPct) }}% · 成品 ${composeLabel}`">{{ composeLabel }}</span>
+            <n-slider class="sm-compose-slider" style="width: 120px" :min="25" :max="75" :step="1" :value="composeHeadPct" @update:value="onHeadPctChange" />
+            <n-select size="small" style="width: 84px; flex: none" :value="composeRatio" :options="ratioOptions" @update:value="onRatioChange" />
+            <n-select size="small" style="width: 96px; flex: none" :value="composeMegapixels" :options="mpOptions" @update:value="onMegapixelsChange" />
+          </template>
         </div>
 
         <div class="sm-tags">
@@ -1602,286 +1461,81 @@ const usageOfCur = computed(() => {
           </span>
         </div>
 
-        <div class="sm-grid" :class="{ 'sm-grid-char': cur.type === 'character' }">
-          <!-- 参考图：角色走「设定图组」（基模头 → 组头 → 三视图），场景 / 道具一张就够 -->
-          <div class="sm-card">
-            <div v-if="cur.type !== 'character'" class="sm-card-h">参考图</div>
-            <SubjectSheetPanel v-if="cur.type === 'character'" :entity="cur" />
-            <template v-else>
-              <div class="sm-img-wrap" @click="pickImage">
-                <img v-if="curImageUrl" :src="curImageUrl" alt="" />
-                <div v-else class="sm-img-empty">
-                  <div>点这里上传参考图</div>
-                  <div class="sm-img-empty-sub">有图会占一个 &lt;Picture N&gt; 槽位</div>
-                </div>
-              </div>
-              <div class="row" style="gap: 6px; flex-wrap: wrap">
-                <n-button size="small" @click="pickImage">{{ curImageUrl ? '换一张' : '上传' }}</n-button>
-                <n-button size="small" @click="genTarget = cur">AI 生成 / 图生图</n-button>
-                <n-button v-if="curAsset" size="small" quaternary type="error" @click="clearImage">
-                  移除
-                </n-button>
-              </div>
-              <input
-                ref="imgInput"
-                type="file"
-                accept="image/*"
-                style="display: none"
-                @change="onPickImage"
-              />
-              <template v-if="curAsset">
-                <n-input
-                  class="sm-imgdesc"
-                  type="textarea"
-                  size="small"
-                  :rows="2"
-                  :value="curAsset.desc ?? ''"
-                  placeholder="图片说明：图里到底画了什么（供大模型理解参考图，不进最终提示词）"
-                  style="margin-top: 8px"
-                  @update:value="(v: string) => curAsset && registry.updateAsset(curAsset.id, { desc: v })"
-                />
-              </template>
-            </template>
+        <!-- 角色：设定图组面板（基模头 + 音色 + 组 + 拼接参考图，全部集成） -->
+        <SubjectSheetPanel v-if="cur.type === 'character'" :entity="cur" />
+
+        <!-- 场景 / 道具：单张参考图 + 描述 + 备注 -->
+        <div v-else class="sm-card">
+          <div class="sm-card-h">参考图与描述</div>
+          <div class="sm-img-wrap" @click="pickImage">
+            <img v-if="curImageUrl" :src="curImageUrl" alt="" />
+            <div v-else class="sm-img-empty">
+              <div>点这里上传参考图</div>
+              <div class="sm-img-empty-sub">有图会占一个 &lt;Picture N&gt; 槽位</div>
+            </div>
           </div>
-
-          <!-- 描述 / 声音 -->
-          <div class="sm-card">
-            <div class="sm-card-h row" style="gap: 0; align-items: center">
-              长相
-              <InfoTip
-                v-if="cur.type === 'character'"
-                :width="340"
-                text="只写长相：脸型、五官、发型、肤色、年龄、骨架、标志性细节。&#10;基模头与组头都只用这段，写进来的衣服会挤进头肩构图 —— 穿着写到下面的「服装与身形」。"
-              />
-              <InfoTip
-                v-else
-                :width="340"
-                :text="`${typeHint.desc}。这一段直接拼进出图提示词，穿着 / 人物关系都别写在这里。`"
-              />
-              <span style="flex: 1" />
-              <AiWrite
-                title="写长相"
-                hint="只写脸与身形，不许写穿着 —— 穿着在下面单独一段。"
-                :presets="AI_DESC_PRESETS.textDesc"
-                :busy="aiDescBusy === 'textDesc'"
-                :disabled="!provider.ready || (!!aiDescBusy && aiDescBusy !== 'textDesc')"
-                :disabled-reason="provider.ready ? '另一段描述正在生成' : '还没配置文本模型'"
-                variant="chip"
-                label="AI 写"
-                @run="(brief: string) => aiEntityDesc('textDesc', brief)"
-              />
-            </div>
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <n-button size="small" @click="pickImage">{{ curImageUrl ? '换一张' : '上传' }}</n-button>
+            <n-button size="small" @click="genTarget = cur">AI 生成 / 图生图</n-button>
+            <n-button v-if="curAsset" size="small" quaternary type="error" @click="clearImage">
+              移除
+            </n-button>
+          </div>
+          <input
+            ref="imgInput"
+            type="file"
+            accept="image/*"
+            style="display: none"
+            @change="onPickImage"
+          />
+          <template v-if="curAsset">
             <n-input
-              class="sm-desc"
+              class="sm-imgdesc"
               type="textarea"
-              :rows="5"
               size="small"
-              :value="cur.textDesc ?? ''"
-              :placeholder="typeHint.placeholder"
-              @update:value="(v: string) => registry.updateEntity(cur!.id, { textDesc: v || null })"
-            />
-            <!-- 串味提示：头部描述里写了穿着，两边出图一定会打架。动态内容，必须留在页面上 -->
-            <div v-if="costumeLeak.length" class="sm-warn">
-              这里写了穿着（{{ costumeLeak.join('、') }}）
-              <InfoTip
-                size="sm"
-                :width="330"
-                text="头部两步（基模头 / 组头）生成时会自动略过这几句，三视图仍照它画全身 —— 不改也能出对图。&#10;想让不同组换不同造型时，再把穿什么拆到下面的「服装与身形」。"
-              />
-            </div>
-
-            <template v-if="cur.type === 'character'">
-              <div class="sm-grp-h row" style="gap: 0; align-items: center">
-                服装与身形
-                <InfoTip size="sm" :width="280" text="只进三视图：全身才装得下一套衣服。" />
-                <span style="flex: 1" />
-                <AiWrite
-                  title="写服装与身形"
-                  hint="款式、颜色、材质、鞋、配饰 + 高矮胖瘦；不写长相与剧情状态。"
-                  :presets="AI_DESC_PRESETS.costumeDesc"
-                  :busy="aiDescBusy === 'costumeDesc'"
-                  :disabled="!provider.ready || (!!aiDescBusy && aiDescBusy !== 'costumeDesc')"
-                  :disabled-reason="provider.ready ? '另一段描述正在生成' : '还没配置文本模型'"
-                  variant="chip"
-                  label="AI 写"
-                  @run="(brief: string) => aiEntityDesc('costumeDesc', brief)"
-                />
-              </div>
-              <n-input
-                class="sm-desc"
-                type="textarea"
-                :rows="3"
-                size="small"
-                :value="cur.costumeDesc ?? ''"
-                placeholder="这一套造型穿什么：深灰工装夹克、磨白牛仔裤、旧帆布鞋；身高 178，偏瘦，肩窄"
-                @update:value="(v: string) => registry.updateEntity(cur!.id, { costumeDesc: v || null })"
-              />
-            </template>
-
-            <template v-if="cur.kind === 'speaking'">
-              <div class="sm-grp-h row" style="gap: 0; align-items: center">
-                声音描述
-                <InfoTip
-                  size="sm"
-                  :width="300"
-                  :text="`跨段逐字复用，末尾 (S${cur.subjectN ?? '?'}) 自动追加。`"
-                />
-                <span style="flex: 1" />
-                <AiWrite
-                  title="写音色"
-                  hint="给音色设计模型看的一句话：年龄性别、音高、音质、说话方式、气质。"
-                  :presets="AI_DESC_PRESETS.voiceDesc"
-                  :busy="aiDescBusy === 'voiceDesc'"
-                  :disabled="!provider.ready || (!!aiDescBusy && aiDescBusy !== 'voiceDesc')"
-                  :disabled-reason="provider.ready ? '另一段描述正在生成' : '还没配置文本模型'"
-                  variant="chip"
-                  label="AI 写"
-                  @run="(brief: string) => aiEntityDesc('voiceDesc', brief)"
-                />
-              </div>
-              <n-input
-                v-model:value="voiceDraft"
-                class="sm-voice"
-                type="textarea"
-                :rows="3"
-                size="small"
-                placeholder="speaking with a young male voice, slightly hoarse, tired but determined"
-                @update:value="onVoiceInput"
-                @blur="flushVoice"
-              />
-              <div class="sm-samples">
-                <button
-                  v-for="s in VOICE_SAMPLES"
-                  :key="s"
-                  class="sm-sample"
-                  :title="`插入：${s}`"
-                  @click="addVoiceSample(s)"
-                >
-                  {{ s }}
-                </button>
-              </div>
-
-              <!-- 音色包：描述 → 候选 → 试听 → 固定 -->
-              <div class="sm-grp-h row" style="gap: 0; align-items: center">
-                音色包
-                <span v-if="cur.voicePack" class="sm-card-h-sub">已固定 · {{ cur.voicePack.id }}</span>
-                <InfoTip
-                  size="sm"
-                  :width="320"
-                  text="设计只出候选，听过再固定。&#10;固定后段内「合成台词」用的就是它：同一角色每段都念同一个声音；取消固定要重新设计一次才能用。"
-                />
-              </div>
-
-              <div v-if="cur.voicePack" class="sm-vp is-fixed">
-                <div class="sm-vp-row">
-                  <button
-                    type="button"
-                    class="sm-vp-play"
-                    :class="{ on: isPlaying(packPlayId), busy: packBusy }"
-                    :title="packBusy ? '正在用这个音色合成试听…' : '用固定音色念一句试听'"
-                    :disabled="packBusy"
-                    @click="playPack"
-                  >
-                    <span v-if="packBusy" class="sm-vp-dot" />
-                    <span v-else>{{ isPlaying(packPlayId) ? '❚❚' : '▶' }}</span>
-                  </button>
-                  <div class="sm-vp-main">
-                    <div class="sm-vp-t">固定音色 · {{ cur.voicePack.id }}</div>
-                    <div class="sm-vp-s">{{ cur.voicePack.desc || '（没有记录描述）' }}</div>
-                  </div>
-                  <n-button size="tiny" quaternary :disabled="voiceBusy" @click="designVoice()">
-                    重新设计
-                  </n-button>
-                  <n-popconfirm @positive-click="clearVoicePack">
-                    <template #trigger>
-                      <n-button size="tiny" quaternary type="error">取消固定</n-button>
-                    </template>
-                    取消固定后，段内配音要重新设计一次音色才能用。
-                  </n-popconfirm>
-                </div>
-              </div>
-
-              <div v-else class="sm-vp">
-                <div class="sm-vp-row">
-                  <n-button
-                    size="tiny"
-                    type="primary"
-                    ghost
-                    :loading="voiceBusy"
-                    :disabled="!voiceDescPlain"
-                    @click="designVoice()"
-                  >
-                    {{ voiceBusy ? '正在设计…' : voiceCands.length ? '按当前描述重做' : '① 按描述设计音色' }}
-                  </n-button>
-                  <n-button
-                    v-if="voiceCands.length"
-                    size="tiny"
-                    quaternary
-                    :disabled="voiceBusy"
-                    @click="designVoice(true)"
-                  >
-                    换一批
-                  </n-button>
-                  <span class="sm-vp-s">
-                    {{ voiceDescPlain ? '一次出 3 条候选，听完点「固定这个」' : '先写声音描述' }}
-                  </span>
-                </div>
-
-                <div
-                  v-if="voiceSvc && !voiceSvc.hub?.on && (!voiceSvc.qwen3.ok || !voiceSvc.s2.ok)"
-                  class="sm-vp-warn"
-                >
-                  音色服务没起全：
-                  <b :class="{ bad: !voiceSvc.qwen3.ok }">qwen3 设计{{ voiceSvc.qwen3.ok ? '在线' : '离线' }}</b>
-                  ·
-                  <b :class="{ bad: !voiceSvc.s2.ok }">s2 合成{{ voiceSvc.s2.ok ? '在线' : '离线' }}</b>
-                  （跑 start_both_services.bat，或起运行前服务让它在单卡上按需加载）
-                </div>
-
-                <div v-if="voiceErr" class="sm-vp-err">{{ voiceErr }}</div>
-
-                <div v-for="c in voiceCands" :key="c.name" class="sm-vp-cand">
-                  <button
-                    type="button"
-                    class="sm-vp-play"
-                    :class="{ on: isPlaying(c.name) }"
-                    title="试听这条候选"
-                    @click="playCandidate(c)"
-                  >
-                    {{ isPlaying(c.name) ? '❚❚' : '▶' }}
-                  </button>
-                  <div class="sm-vp-main">
-                    <div class="sm-vp-t">候选 · 种子 {{ c.seed }}</div>
-                    <div class="sm-vp-s">{{ c.seconds }}s · {{ c.cached ? '之前生成过' : '刚生成' }}</div>
-                  </div>
-                  <n-button
-                    size="tiny"
-                    type="primary"
-                    :loading="voiceFixId === c.name"
-                    :disabled="!!voiceFixId"
-                    @click="fixCandidate(c)"
-                  >
-                    ② 固定这个
-                  </n-button>
-                </div>
-              </div>
-            </template>
-            <div v-else class="sm-hint" style="margin-top: 12px">
-              <template v-if="typeHint.canSpeak">打开「会说话」后出现声音描述与 (Sx) 编号。</template>
-              <template v-else>{{ ENTITY_TYPE_LABEL[cur.type] }}不发声，也不占 (Sx)。</template>
-            </div>
-
-            <div class="sm-grp-h">备注</div>
-            <n-input
-              class="sm-note"
-              type="textarea"
               :rows="2"
-              size="small"
-              :value="cur.note ?? ''"
-              placeholder="给自己看的备注（不进提示词）"
-              @update:value="(v: string) => registry.updateEntity(cur!.id, { note: v || undefined })"
+              :value="curAsset.desc ?? ''"
+              placeholder="图片说明：图里到底画了什么（供大模型理解参考图，不进最终提示词）"
+              style="margin-top: 8px"
+              @update:value="(v: string) => curAsset && registry.updateAsset(curAsset.id, { desc: v })"
+            />
+          </template>
+
+          <div class="sm-grp-h">
+            {{ typeHint.desc }}
+            <span style="flex: 1" />
+            <AiWrite
+              :title="`写${typeHint.desc}`"
+              hint="直接拼进出图提示词，穿着 / 人物关系都别写在这里。"
+              :presets="AI_DESC_PRESETS.textDesc"
+              :busy="aiDescBusy === 'textDesc'"
+              :disabled="!provider.ready || (!!aiDescBusy && aiDescBusy !== 'textDesc')"
+              :disabled-reason="provider.ready ? '另一段描述正在生成' : '还没配置文本模型'"
+              variant="chip"
+              label="AI 写"
+              @run="(brief: string) => aiEntityDesc('textDesc', brief)"
             />
           </div>
+          <n-input
+            class="sm-desc"
+            type="textarea"
+            :rows="4"
+            size="small"
+            :value="cur.textDesc ?? ''"
+            :placeholder="typeHint.placeholder"
+            @update:value="(v: string) => registry.updateEntity(cur!.id, { textDesc: v || null })"
+          />
+
+          <div class="sm-grp-h">备注</div>
+          <n-input
+            class="sm-note"
+            type="textarea"
+            :rows="2"
+            size="small"
+            :value="cur.note ?? ''"
+            placeholder="给自己看的备注（不进提示词）"
+            @update:value="(v: string) => registry.updateEntity(cur!.id, { note: v || undefined })"
+          />
         </div>
 
         <div class="sm-foot">
@@ -2522,6 +2176,16 @@ const usageOfCur = computed(() => {
   border: 1px solid var(--line);
   border-radius: 999px;
 }
+.sm-compose-label {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.sm-compose-slider {
+  flex: none;
+}
 .sm-tags {
   display: flex;
   align-items: center;
@@ -2529,27 +2193,6 @@ const usageOfCur = computed(() => {
   flex-wrap: wrap;
   margin: 4px 0 10px;
   padding-left: 2px;
-}
-.sm-grid {
-  display: grid;
-  grid-template-columns: minmax(220px, 300px) minmax(280px, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-/* 角色的参考图是一整块"设定图组"（左 1/3 组头 + 右 2/3 三视图），整行铺开会把
-   下面「长相 / 声音」全推出一屏 —— 抽屉够宽时改成左右两列：左边看图，右边写字。 */
-.sm-grid-char {
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 372px);
-}
-@media (max-width: 1100px) {
-  .sm-grid-char {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-@media (max-width: 900px) {
-  .sm-grid {
-    grid-template-columns: 1fr;
-  }
 }
 /* 卡片：和全项目 .card 同一套壳（白底 + 1px 边 + 浅阴影 + 统一圆角），
    卡头用负 margin 顶到边缘，卡片内部保持 12px 内距。 */
@@ -2596,11 +2239,6 @@ const usageOfCur = computed(() => {
   opacity: 0.85;
   transform: translateY(-3px);
 }
-.sm-card-h-sub {
-  font-weight: 400;
-  font-size: 11px;
-  color: var(--muted);
-}
 .sm-img-wrap {
   position: relative;
   width: 100%;
@@ -2634,169 +2272,6 @@ const usageOfCur = computed(() => {
 .sm-img-empty-sub {
   font-size: 11px;
   color: var(--muted-3);
-}
-.sm-hint {
-  margin-top: 5px;
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--muted);
-}
-/**
- * 串味警告：长短与 sm-hint 对齐，颜色走 warn 三件套。
- * 不用 n-alert —— 它是卡片级组件，塞进表单里会把整列撑高。
- */
-.sm-warn {
-  margin-top: 6px;
-  padding: 6px 8px;
-  border-radius: var(--r-sm, 4px);
-  border: 1px solid var(--warn-line);
-  background: var(--warn-soft);
-  color: var(--warn-ink);
-  font-size: 11.5px;
-  line-height: 1.6;
-}
-/* 示例短语是一串长句子：换行会把 4 条摞成 4 行（84px），一行横滚只要 24px */
-.sm-samples {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 4px;
-  margin-top: 4px;
-  overflow-x: auto;
-  padding-bottom: 2px;
-}
-.sm-samples::-webkit-scrollbar {
-  height: 4px;
-}
-.sm-sample {
-  flex: none;
-  white-space: nowrap;
-  font-size: 10.5px;
-  padding: 2px 7px;
-  color: var(--muted);
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  cursor: pointer;
-  max-width: 100%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sm-sample:hover {
-  color: var(--accent);
-  border-color: var(--accent-line);
-}
-
-/* 音色包：候选 / 已固定共用一个方框，靠 is-fixed 换边框色 */
-.sm-vp {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  padding: 8px;
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.sm-vp.is-fixed {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-.sm-vp-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.sm-vp-play {
-  flex: none;
-  width: 26px;
-  height: 26px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  line-height: 1;
-  color: var(--accent);
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  cursor: pointer;
-}
-.sm-vp-play:hover {
-  border-color: var(--accent-line);
-}
-.sm-vp-play.on {
-  color: #fff;
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.sm-vp-play:disabled {
-  cursor: progress;
-  opacity: 0.7;
-}
-/* 正在合成试听：转圈，别让按钮看着像卡死 */
-.sm-vp-dot {
-  width: 10px;
-  height: 10px;
-  border: 2px solid var(--accent);
-  border-top-color: transparent;
-  border-radius: 999px;
-  animation: sm-vp-spin 0.7s linear infinite;
-}
-@keyframes sm-vp-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-.sm-vp-main {
-  flex: 1;
-  min-width: 0;
-}
-.sm-vp-t {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sm-vp-s {
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sm-vp-cand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.sm-vp-cand:hover {
-  border-color: var(--accent-line);
-}
-.sm-vp-err {
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--err-ink);
-  word-break: break-word;
-}
-.sm-vp-warn {
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--muted);
-}
-.sm-vp-warn b {
-  color: var(--ok-ink);
-  font-weight: 600;
-}
-.sm-vp-warn b.bad {
-  color: var(--err-ink);
 }
 .sm-foot {
   display: flex;

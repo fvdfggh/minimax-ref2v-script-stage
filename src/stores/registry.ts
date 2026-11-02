@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { db, saveMany, saveOne } from '@/db'
 import { backendAssetUrl, backendComposeSheet, getBackendProject, setBackendProject } from '@/core/backend'
+import type { SheetComposeLayout } from '@/core/backend'
 import { uid, now } from '@/core/id'
 import {
   applyNumbering,
@@ -23,7 +24,8 @@ import type {
   RefSheet
 } from '@/domain/types'
 import { normalizeEntityType } from '@/domain/types'
-import { dropAsset, findGroup, sheetAssetIds, sheetOf } from '@/domain/refSheet'
+import { dropAsset, findGroup, DEFAULT_SHEET_COMPOSE_CONFIG, sheetComposeLayout, sheetAssetIds, sheetOf } from '@/domain/refSheet'
+import type { SheetComposeConfig } from '@/domain/types'
 import {
   ACT_AS_LABEL,
   PLACEMENT_LABEL,
@@ -44,6 +46,7 @@ import {
   strengthOf
 } from '@/domain/references'
 import { audioDurationSec } from '@/domain/audioFrames'
+import { useSeriesStore } from './series'
 
 export const useRegistryStore = defineStore('registry', () => {
   const entities = ref<Entity[]>([])
@@ -57,6 +60,27 @@ export const useRegistryStore = defineStore('registry', () => {
    * "没有素材"，会给已经有配音的段凭空多建一格占位。
    */
   const loadedProjectId = ref<ID | null>(null)
+
+  /**
+   * ★ 拼接版式配置的运行时缓存（单一来源的运行时落点）。
+   *
+   * `compose` 现在存于项目级 `settings.compose`——集内 = episode.settings，
+   * 项目层 = series.settings。registry 在 `load(pid)` 时把那份读进来缓存在这里：
+   *   · `composeGroupAsReference`（拼接主路径）和 `reComposeWithConfig` 都从它算版式；
+   *   · SubjectManager / SubjectSheetPanel 的出图尺寸也从它推导。
+   *
+   * 不直接读 series store 的内存态，是因为跨项目加载时「当前集」在变——缓存随
+   * `load` 刷新，保证任何 projectId（episode / series）下拿到的是对应当前工作集的那份。
+   */
+  const compose = ref<SheetComposeConfig>({ ...DEFAULT_SHEET_COMPOSE_CONFIG })
+
+  const series = useSeriesStore()
+
+  /** 把某 projectId 对应记录的 settings.compose 读进缓存；缺省走默认值 */
+  function applyEpisodeCompose(projectId: ID) {
+    const p = series.seriesList.find((x) => x.id === projectId)
+    compose.value = { ...DEFAULT_SHEET_COMPOSE_CONFIG, ...(p?.settings?.compose ?? {}) }
+  }
 
   const entityById = computed(() => new Map(entities.value.map((e) => [e.id, e])))
   const entityByName = computed(() => new Map(entities.value.map((e) => [e.name, e])))
@@ -83,6 +107,8 @@ export const useRegistryStore = defineStore('registry', () => {
       entities.value = rows
       assets.value = await db.assets.where('projectId').equals(projectId).sortBy('pictureN')
       loadedProjectId.value = projectId
+      // ★ 读本集（或项目层）的拼接版式配置进缓存——出图尺寸 / 拼接版式都从它推导
+      applyEpisodeCompose(projectId)
     } finally {
       loading.value = false
     }
@@ -188,10 +214,15 @@ export const useRegistryStore = defineStore('registry', () => {
       next.sx = null
       next.voiceDesc = next.voiceDesc ?? null
     }
-    await saveOne(db.entities, next)
+    // ★ 乐观更新：先改响应式状态（输入框立刻有反馈），再后台保存。
     const copy = [...entities.value]
     copy[idx] = next
     entities.value = copy
+    try {
+      await saveOne(db.entities, next)
+    } catch (e) {
+      console.error('[registry] updateEntity 保存失败（状态已乐观更新）', e)
+    }
   }
 
   /** 每个实体写各自的 patch（阶段四词条回写用） */
@@ -207,8 +238,13 @@ export const useRegistryStore = defineStore('registry', () => {
       return merged
     })
     if (changed.length) {
-      await saveMany(db.entities, changed)
+      // ★ 乐观更新：先改状态再保存
       entities.value = next
+      try {
+        await saveMany(db.entities, changed)
+      } catch (e) {
+        console.error('[registry] patchEntities 保存失败（状态已乐观更新）', e)
+      }
     }
     return changed.length
   }
@@ -399,11 +435,13 @@ export const useRegistryStore = defineStore('registry', () => {
   }
 
   /**
-   * 把某一组拼成参考图：组头（左 1/3）+ 选定的一张三视图（右 2/3）→ 1376×768。
+   * 把某一组拼成参考图：组头 + 选定的一张三视图。
    *
-   * 这是主体参考图的**主路径**：一张全身定不住脸、一张脸定不住身形，而模型
-   * 一次只吃一张参考图 —— 那就拼成一张。拼接在服务端做，这里只管挑图、
-   * 覆盖槽位、记住用的是哪组哪张（`Sheet.active`），换集时界面才能标出来。
+   * 版式（成品宽高 / 头部占比 / 横或竖）由项目级单一来源 `settings.compose`（缓存里的 `compose.value`）决定——前端
+   * 「主体登记」tab 里用户调「像素密度 + 比例 + 头部占比」后落进它，缺省走默认值
+   * （1376×768 / 头左三视图右）。这是主体参考图的**主路径**：一张全身定不住脸、
+   * 一张脸定不住身形，而模型一次只吃一张参考图 —— 那就拼成一张。拼接在服务端做，
+   * 这里只管挑图、覆盖槽位、记住用的是哪组哪张（`Sheet.active`），换集时界面才能标出来。
    *
    * 覆盖的是本集已有的 <Picture N> 槽位（编号不变），所以这一集里所有引用
    * 这个主体的地方会跟着换成新造型，不需要重新编号。
@@ -425,16 +463,60 @@ export const useRegistryStore = defineStore('registry', () => {
     const view = sheetAssetById(pickId)
     if (!view) throw new Error('这一组还没有三视图：先用组头生成三视图')
 
-    const png = await backendComposeSheet(projectId, head.fileName, [view.fileName])
+    // 版式：从项目级单一来源（缓存的 settings.compose）算成品宽高，头部占比决定头/三视图怎么分（横向切 X / 竖向切 Y）
+    const { width, height, headBox, viewBox } = sheetComposeLayout(compose.value)
+    const layout: SheetComposeLayout = { width, height, head: headBox, view: viewBox }
+    const png = await backendComposeSheet(projectId, head.fileName, [view.fileName], layout)
     const asset = await attachEntityImage(projectId, entityId, png, `sheet_ref_${g.id}.png`)
     if (!asset) throw new Error('写入参考图失败')
+
+    // 记住用的是哪组哪张（版式配置存项目级 settings.compose，不落 refSheet）：
+    // 顺手把"拼这张"钉到实际用的那张上，下次进来看角标和实际参考图才对得上
     await setRefSheet(entityId, {
-      // 顺手把"拼这张"钉到实际用的那张上：下次进来看角标和实际参考图才对得上
       groups: s.groups.map((x) => (x.id === groupId ? { ...x, pickedViewId: view.id } : x)),
       masterId: s.masterId ?? null,
       active: { groupId, assetId: asset.id, mode: 'compose', viewId: view.id }
     })
     return asset
+  }
+
+  /**
+   * ★ 写「拼接参考图的版式配置」：像素密度 + 比例 + 头部占比。
+   *
+   * 用户调「主体登记」标题右边的滑块/下拉后落这里——存进**项目级单一来源**
+   * （集内 = episode.settings.compose，项目层 = series.settings.compose），
+   * 换集后界面靠它算出成品宽高（`sheetComposeLayout`）和头/三视图怎么分。
+   * 只改 compose，不动组 / 主图 —— 版式是全局的，跟哪组无关。写完后顺手刷新缓存：
+   * 这一集里正在用的出图尺寸 / 拼接版式立刻跟着变。
+   */
+  async function setSheetComposeConfig(cfg: SheetComposeConfig) {
+    const pid = loadedProjectId.value
+    if (!pid) return
+    // 落库到 episode（按集各自一份）；写不回来就只刷新缓存，界面仍能立刻反映
+    await series.updateEpisodeSettings(pid, { compose: cfg })
+    applyEpisodeCompose(pid)
+  }
+
+  /**
+   * 改完版式配置后，用**当前那组 + 当前那张三视图**重拼一张参考图。
+   *
+   * 「主体登记」标题右边的滑块/下拉调的是全局版式（头占多少、成品多大），
+   * 版式变了就得重新拼，否则参考图还停在旧的切法上。这里读 `sheet.active`：
+   *   · compose 模式且 groupId / viewId 都有效 → 用新 layout 重拼；
+   *   · 还没有活跃拼接（组/图都没选）→ 返回 false，只落配置不报错。
+   */
+  async function reComposeWithConfig(projectId: ID, entityId: ID): Promise<boolean> {
+    const e = entities.value.find((x) => x.id === entityId)
+    if (!e) throw new Error('主体不存在')
+    const s = sheetOf(e)
+    const active = s.active
+    if (!active || active.mode !== 'compose' || !active.groupId || !active.viewId) return false
+    try {
+      await composeGroupAsReference(projectId, entityId, active.groupId, active.viewId)
+      return true
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -1230,6 +1312,10 @@ export const useRegistryStore = defineStore('registry', () => {
     removeSheetImage,
     useSheetImageAsReference,
     composeGroupAsReference,
+    setSheetComposeConfig,
+    reComposeWithConfig,
+    /** 当前作用域（集内 = episode / 项目层 = series）的拼接版式单一来源缓存。出图尺寸从它推导。 */
+    compose,
     addBeatAsset,
     createDraftAsset,
     addGeneratedKeyframe,

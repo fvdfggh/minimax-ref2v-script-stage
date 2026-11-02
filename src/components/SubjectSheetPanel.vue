@@ -1,41 +1,43 @@
 <script setup lang="ts">
 /**
- * 主体的「设定图组」面板。
+ * 主体的「设定图组」面板（重构版）。
  *
- * 一块画布里同时塞头像和三视图是画不好的：脸只占 1/3，模型会把预算摊给
- * 三个全身，脸必然糊。所以这里把它拆成三步，每一步都整张画布只画一样东西：
+ * 布局：
+ *   ┌─────────────────────────────────────────────────────────┐
+ *   │ 基模头（左）              │ 音色绑定（右）                │
+ *   │ [图片] [描述] [重新生成]   │ [声音描述] [AI写]             │
+ *   │                           │ [音色包：设计/试听/固定]       │
+ *   ├─────────────────────────────────────────────────────────┤
+ *   │ 组列表                                                         │
+ *   │ [组头] | [三视图] 或 [提示词 + 生成按钮]                       │
+ *   ├─────────────────────────────────────────────────────────┤
+ *   │ 拼接参考图 + 自动备注                                         │
+ *   └─────────────────────────────────────────────────────────┘
  *
- *   基模头（master）  正面头肩特写，头颈完整可见 —— 定"这张脸"
- *     └─ 编辑 ─▶ 组头（head）  同一张脸 + 一套造型 —— 定"这一次长什么样"
- *                   └─ 编辑 ─▶ 三视图（view）  正 / 侧 / 背 全身并排
- *
- * 组 = 1 张组头 + N 张三视图，可以有多组（不同造型 / 年龄段 / 季节）；
- * 基模头全片只有一张，是所有组的源头。
- * 用的时候不是"整组都上"，而是从任一组里挑**一张**写进 <Picture N>
- * ——挑组头是认脸，挑三视图是连身形和服装一起认。
- *
- * 版式按用户的要求排：左边组头（竖版），右边三视图（横向并排）。
- * 这和拼接槽位是同一套关系 —— 左边的图只画头，右边的图只画全身。
- * 但显示尺寸不跟着画布比例走：组头定宽 140、三视图限宽，一组约 240px 高，
- * 一组一个缩略图就够用；脸看不清点开大图看（原先按容器宽度铺满，
- * 一个组头能撑到 583px 高，一个人好几组造型时根本翻不过来）。
+ * 基模头 → 组头 → 三视图的三步关系不变，但 UI 精简：
+ *   · 基模头只留"图 + 描述 + 重新生成"，不再单独上传/改图
+ *   · 音色绑定从右栏搬过来，和基模头并排
+ *   · 三视图空位显示提示词，让用户知道会画什么
+ *   · 拼接参考图在底部，备注根据已有内容自动组合
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { NButton, NInput, NPopconfirm, NTag, useMessage } from 'naive-ui'
 import ImageGenModal from './ImageGenModal.vue'
 import AssetPreview from './AssetPreview.vue'
+import AiWrite from './common/AiWrite.vue'
 import { useImageStore, type RefCandidate } from '@/stores/images'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
+import { useProviderStore } from '@/stores/provider'
+import { usePipelineStore } from '@/stores/pipeline'
 import { uid, now } from '@/core/id'
 import {
   addGroup,
   addView,
   composableGroupOf,
-  costumeLeakInFace,
   designIssues,
   findGroup,
-  HEAD_GEN_SIZE,
+  headGenSizeOf,
   nextGroupLabel,
   patchGroup,
   refKindOf,
@@ -44,44 +46,47 @@ import {
   SHEET_LABEL,
   SHEET_LAYOUT,
   sheetOf,
-  VIEW_GEN_SIZE
+  viewGenSizeOf
 } from '@/domain/refSheet'
-import type { Asset, Entity, ID, SheetSlot } from '@/domain/types'
+import type { Asset, Entity, ID, RefSheetGroup, SheetSlot } from '@/domain/types'
 import InfoTip from './common/InfoTip.vue'
+import {
+  VOICE_SEEDS,
+  freshSeeds,
+  voiceDesign,
+  voiceFix,
+  voiceSpeak,
+  voiceStatus,
+  voiceWavUrl
+} from '@/core/voice'
+import type { VoiceCandidate, VoiceStatus } from '@/core/voice'
+import { useAudioPlayback } from '@/composables/useAudioPlayback'
+import { normalizeVoiceDesc, stripSxSuffix } from '@/domain/registry'
+import type { EntityWriteField } from '@/core/llm/assist'
 
 const props = defineProps<{ entity: Entity }>()
 
 const registry = useRegistryStore()
 const images = useImageStore()
 const project = useProjectStore()
+const provider = useProviderStore()
+const pipeline = usePipelineStore()
 const message = useMessage()
 
-/**
- * 头图尺寸 = 拼接槽位比例：448:768 就是 7:12，出图 736×1264。
- *
- * 不是随便挑的竖版 —— 拼的时候**一个像素都不许拉伸**，源图比例必须贴着
- * 槽位走。用 3:4 出图再 contain 进 448×768，上下会各留 96px 的空白带。
- */
-const HEAD_SIZE = HEAD_GEN_SIZE
-/** 三视图尺寸 = 928:768 = 29:24，出图 1056×880（16:9 会上下留 123px 空白） */
-const VIEW_SIZE = VIEW_GEN_SIZE
+/* 出图尺寸全部从项目级单一来源（registry.compose）推导，不写死常量：
+   用户调「主体登记」标题右边的像素密度 / 比例 / 头部占比后，这里出头图、三视图的尺寸
+   都得跟着变。默认配置下 = 736×1264 / 1056×880（和旧常量一致）。 */
+const headGenSize = computed(() => headGenSizeOf(registry.compose))
+const viewGenSize = computed(() => viewGenSizeOf(registry.compose))
 
-/**
- * 永远从 store 里读最新的实体，而不是读 props。
- *
- * 连续两次写（比如"生成基模头 → 顺手设为参考图"）时，第二次拿到的 props
- * 还是上一帧的对象；用它去 spread 会把第一次写的 masterId 覆盖回去。
- * 读 store 则每次都是刚落库的那一份。
- */
+/* ------------------------------ 基础状态 ------------------------------ */
+
 const sheet = computed(() => {
   const live = registry.entityById.get(props.entity.id)
   return sheetOf(live ?? props.entity)
 })
 
-/** 覆盖同名参考图后浏览器会拿缓存：每次改完 bump 一下 */
 const bust = ref(0)
-
-/** 同样读 store：连续写之间 props 是旧的 */
 const liveEntity = computed(() => registry.entityById.get(props.entity.id) ?? props.entity)
 
 function urlOf(a: Asset | null | undefined, bustIt = false): string | null {
@@ -94,99 +99,65 @@ function urlOf(a: Asset | null | undefined, bustIt = false): string | null {
 const master = computed(() => registry.sheetAssetById(sheet.value.masterId))
 const masterUrl = computed(() => urlOf(master.value, true))
 
-const currentRef = computed(() => registry.subjectImageFor(props.entity.id))
-const currentRefUrl = computed(() => urlOf(currentRef.value, true))
-
-/**
- * 当前参考图够不够用。null = 是拼接图（头 + 身子都有）。
- *
- * 单独拎出来是因为这件事最容易漏：图"有"不等于"能用"，一张脸也能占住
- * <Picture N>，而下游每一段都拿它当唯一依据。
- */
 const refProblem = computed(() => refProblemOf(liveEntity.value))
-
 const activeId = computed(() => sheet.value.active?.assetId ?? null)
-
-/**
- * 现在这张参考图是从哪来的 —— 换组后要能一眼看出来。
- *
- * compose 模式下 assetId 指向的是**拼接产物**，不是设定图里任何一张，
- * 所以必须靠 active.groupId + viewId 反过来说明"用的是造型几、哪张三视图"。
- */
-const activeLabel = computed(() => {
-  const a = sheet.value.active
-  if (!a) return ''
-  const g = findGroup(sheet.value, a.groupId)
-  if (!g) return a.mode === 'compose' ? `拼接图` : '基模头'
-  if (a.mode === 'compose') return `${g.label} · 拼接（组头 + 三视图）`
-  return g.headId === a.assetId ? `${g.label} · 组头` : `${g.label} · 三视图`
-})
-
 const issues = computed(() => designIssues(liveEntity.value.textDesc))
 
-/**
- * 长相里混了"穿什么"。
- *
- * 提示词那一步已经自动略过（`domain/refSheet.faceOnly`）—— 头部两步不会再
- * 照着画外套。但三视图 / 关键帧仍然吃这段文字，衣服的"真相"散在两个地方
- * 迟早会打架，所以这里还是要说一句，让人把穿着搬到「服装与身形」。
- *
- * 检查的是**真正进提示词的那一段**（英文优先），不是编辑器里显示的中文。
- */
-const costumeInFace = computed(() => {
+/* ------------------------------ 基模头描述 ------------------------------ */
+
+/** 基模头描述 = textDesc（长相），直接编辑落库 */
+function onMasterDescInput(v: string) {
+  void registry.updateEntity(props.entity.id, { textDesc: v || null })
+}
+
+/** AI 写长相 */
+const aiDescBusy = ref<'' | EntityWriteField>('')
+const AI_DESC_PRESETS: Partial<Record<EntityWriteField, string[]>> = {
+  textDesc: ['描述得更具体一点', '加一个标志性细节', '别写年纪，写骨相'],
+  voiceDesc: ['声音再低一点', '加一点沙哑', '语速慢，尾音压着']
+}
+
+function storyExcerptOf(name: string): string | undefined {
+  const story = project.current?.story ?? ''
+  const at = story.indexOf(name)
+  if (at < 0) return undefined
+  return story.slice(Math.max(0, at - 90), at + name.length + 140).trim()
+}
+
+async function aiMasterDesc(brief: string) {
   const e = liveEntity.value
-  if (e.type !== 'character') return []
-  return costumeLeakInFace(((e.textDescEn ?? '') || (e.textDesc ?? '')).trim())
-})
-
-interface GroupView {
-  id: ID
-  label: string
-  variant?: string
-  head: Asset | null
-  views: Asset[]
-  /** 拼参考图时用哪张（null = 还没选，取第一张） */
-  pickedViewId: ID | null
-}
-
-const groups = computed<GroupView[]>(() =>
-  sheet.value.groups.map((g) => ({
-    id: g.id,
-    label: g.label,
-    variant: g.variant,
-    head: registry.sheetAssetById(g.headId),
-    views: g.viewIds
-      .map((id) => registry.sheetAssetById(id))
-      .filter((a): a is Asset => !!a),
-    pickedViewId: g.pickedViewId ?? null
-  }))
-)
-
-/** 这一组拼图时实际会用哪张：点选的那张 → 第一张 → null */
-function pickedOf(g: GroupView): Asset | null {
-  if (g.pickedViewId) {
-    const hit = g.views.find((v) => v.id === g.pickedViewId)
-    if (hit) return hit
+  if (!e) return
+  if (!provider.ready) {
+    message.warning('请先在「模型设置」里配置文本模型')
+    return
   }
-  return g.views[0] ?? null
-}
-
-/** 点一下缩略图 = 指定"这一组拼图时用这张" */
-function pickView(groupId: ID, assetId: ID) {
-  void registry.setRefSheet(props.entity.id, patchGroup(sheet.value, groupId, { pickedViewId: assetId }))
-}
-
-/** 新建组时填的变体要求（只对"下一组"生效，建完就清掉） */
-const variantDraft = ref('')
-const masterInput = ref<HTMLInputElement | null>(null)
-
-function refOf(a: Asset, label: string): RefCandidate {
-  return {
-    key: a.id,
-    label,
-    kind: 'subject',
-    ref: { projectId: a.projectId, fileName: a.fileName },
-    url: registry.assetUrl(a)
+  aiDescBusy.value = 'textDesc'
+  try {
+    const text = await pipeline.writeEntityDesc({
+      field: 'textDesc',
+      entity: {
+        name: e.name,
+        type: e.type,
+        kind: e.kind,
+        textDesc: e.textDesc,
+        costumeDesc: e.costumeDesc,
+        voiceDesc: e.voiceDesc
+      },
+      storyExcerpt: storyExcerptOf(e.name),
+      peers: registry.entities
+        .filter((x) => x.id !== e.id)
+        .slice(0, 8)
+        .map((x) => x.name),
+      requirement: brief.trim() || undefined,
+      // 主体描述是「建中文底稿」环节：固定中文，不跟随 workLanguage
+      language: 'zh'
+    })
+    await registry.updateEntity(e.id, { textDesc: text })
+    message.success('长相已写入')
+  } catch (err) {
+    message.error((err as Error).message || '生成失败', { duration: 8000 })
+  } finally {
+    aiDescBusy.value = ''
   }
 }
 
@@ -198,76 +169,277 @@ interface GenState {
   prompt: string
   base: string | null
   refs: RefCandidate[]
+  /** 默认勾哪些头图当参考：让三视图编辑能「照着多张脸」，而不止当前组头 */
+  defaultPicked?: ID[]
+  /** 多张底图候选（重绘起点）：改组头时让用户选「用基模头 / 当前组头当底图」 */
+  baseOptions?: { url: string; label: string }[]
+  /** 「直接用」按钮出现时对应的底图 url：只有切到它时才显示「直接用（不生成）」 */
+  directUseBaseUrl?: string | null
+  /** 「直接用当前底图当结果」（不重新生成）的回调 */
+  directUse?: () => Promise<void>
   size: string
   groupId: ID | null
-  /** 出图前记下的旧图 id：替换型操作用来收尸 */
   replacing: ID | null
 }
 
 const gen = ref<GenState | null>(null)
 const busy = ref(false)
-
-/**
- * 缩略图只有 140px 宽，脸看不清 —— 点一下弹大图，看完 Esc 回到原位置。
- *
- * 不为看清脸就把缩略图做大：一个人往往有好几组造型，图一大就一屏一组，
- * "比较多组"这件事反而做不成。看细节走弹窗，看全局走缩略图。
- */
 const preview = ref<Asset | null>(null)
 
 function openPreview(a: Asset | null | undefined) {
   if (a) preview.value = a
 }
 
-function genMaster(replace = false) {
+/** 重新生成基模头：有图走图生图，没图走文生图 */
+function regenMaster() {
   gen.value = {
     slot: 'master',
-    title: replace ? '改基模头（图生图）' : '基模头',
+    title: master.value ? '重新生成基模头（图生图）' : '生成基模头',
     prompt: images.sheetPrompt(props.entity.id, 'master'),
-    base: replace ? masterUrl.value : null,
+    base: master.value ? masterUrl.value : null,
     refs: [],
-    size: HEAD_SIZE,
+    size: headGenSize.value,
     groupId: null,
-    replacing: replace ? (master.value?.id ?? null) : null
+    replacing: master.value?.id ?? null
   }
 }
 
 function startHead(groupId: ID | null) {
-  if (!master.value) {
-    message.warning('先出基模头：所有组头都要由它编辑出来，否则每组会各长一张脸')
-    return
-  }
   const variant = groupId
     ? (findGroup(sheet.value, groupId)?.variant ?? '')
     : variantDraft.value.trim()
+
+  // 新建组：用用户选中的底图（默认基模头），不强制基模头必须存在
+  if (groupId === null) {
+    const base = selectedNewBase()
+    if (!base) {
+      message.warning('还没有任何一张图可以当底图：先生成基模头，或从已有组里挑一张')
+      return
+    }
+    const isMaster = base.id === master.value?.id
+    gen.value = {
+      slot: 'head',
+      title: '新建一组：组头',
+      prompt: images.sheetPrompt(props.entity.id, 'head', variant),
+      base: urlOf(base),
+      refs: [refOf(base, isMaster ? '基模头' : `参考 · ${liveEntity.value.name}`)],
+      size: headGenSize.value,
+      groupId: null,
+      replacing: null
+    }
+    return
+  }
+
+  // 重出组头：固定拿基模头当底图（保持同一张脸，只改造型）
+  if (!master.value) {
+    message.warning('先生成基模头：重出组头要由它编辑出来')
+    return
+  }
   gen.value = {
     slot: 'head',
-    title: groupId ? '重出组头（保持同一张脸，只改造型）' : '新建一组：组头',
+    title: '重出组头（保持同一张脸，只改造型）',
     prompt: images.sheetPrompt(props.entity.id, 'head', variant),
     base: masterUrl.value,
     refs: [refOf(master.value, '基模头')],
-    size: HEAD_SIZE,
+    size: headGenSize.value,
     groupId,
-    replacing: groupId ? (findGroup(sheet.value, groupId)?.headId ?? null) : null
+    replacing: findGroup(sheet.value, groupId)?.headId ?? null
   }
 }
 
-function startViews(groupId: ID) {
+/**
+ * 三视图出图时能当「参考」的头图清单：基模头 + 每一个组的组头。
+ * 这样编辑一张三视图可以对照多张脸（换人 / 统一风格），而不是只能照着当前这一组头。
+ */
+const headRefCandidates = computed<RefCandidate[]>(() => {
+  const heads: Asset[] = []
+  if (master.value) heads.push(master.value)
+  for (const g of groups.value) if (g.head) heads.push(g.head)
+  return heads.map((a, i) => refOf(a, `头 · ${i === 0 ? '基模头' : groups.value.find((x) => x.head?.id === a.id)?.label ?? '组头'}`))
+})
+
+/**
+ * 三视图出图：把「多张头图」都作为参考候选，默认勾当前组头（保证照着脸画）。
+ * refs 走 headRefCandidates；defaultPicked 只勾当前组头。
+ */
+function openViewGen(groupId: ID, replacing?: Asset) {
   const g = groups.value.find((x) => x.id === groupId)
   if (!g?.head) {
-    message.warning('这一组还没有组头：三视图要由组头编辑出来，否则脸和衣服会重画')
+    message.warning('这一组还没有组头')
     return
   }
   gen.value = {
     slot: 'view',
-    title: '三视图（正 / 侧 / 背）',
+    title: replacing ? `改提示词重出（第 ${g.views.indexOf(replacing) + 1} 张三视图）` : '三视图（正 / 侧 / 背）',
     prompt: images.sheetPrompt(props.entity.id, 'view'),
     base: urlOf(g.head),
-    refs: [refOf(g.head, '组头')],
-    size: VIEW_SIZE,
+    refs: headRefCandidates.value,
+    defaultPicked: [g.head.id],
+    size: viewGenSize.value,
     groupId,
-    replacing: null
+    replacing: replacing?.id ?? null
   }
+}
+
+function startViews(groupId: ID) {
+  openViewGen(groupId)
+}
+
+/** 三视图空位显示的提示词 */
+function viewPromptOf(groupId: ID): string {
+  return images.sheetPrompt(props.entity.id, 'view')
+}
+
+/**
+ * 让 AI 现写一句三视图出图提示词（英文）。
+ * 基于这个主体的长相 / 服装 + 当前组的造型变体生成，落进弹窗的提示词框。
+ */
+async function aiWriteViewPrompt(brief: string): Promise<string> {
+  const e = liveEntity.value
+  if (!e) throw new Error('主体不存在')
+  const g = gen.value?.groupId ? findGroup(sheet.value, gen.value.groupId) : null
+  return pipeline.writeSheetPrompt({
+    name: (e.nameEn ?? '').trim() || e.name,
+    look: e.textDesc,
+    costume: e.costumeDesc,
+    variant: g?.variant,
+    requirement: brief.trim() || undefined
+  })
+}
+
+/** 当前弹窗是否要挂「AI 写」按钮：三视图 / 组头编辑场景 */
+const modalAiWrite = computed(
+  () => (gen.value?.slot === 'view' || gen.value?.slot === 'head' ? aiWriteViewPrompt : undefined)
+)
+
+/**
+ * 对已有三视图"改提示词重出"：打开弹窗预填当前提示词，
+ * 用户可修改后重新生成，结果**替换**原图（不是追加）。
+ */
+function startViewEdit(groupId: ID, viewAsset: Asset) {
+  openViewGen(groupId, viewAsset)
+}
+
+/**
+ * 对已有组头"改提示词重出"：打开弹窗预填当前提示词 + AI 写，
+ * 可对照多张脸（基模头 / 各组头）编辑；结果**替换**原组头。
+ */
+function startHeadEdit(groupId: ID) {
+  const g = groups.value.find((x) => x.id === groupId)
+  if (!g?.head) {
+    message.warning('这一组还没有组头')
+    return
+  }
+  // 允许在弹窗里切换底图：基模头 / 当前组头都能当重绘起点，默认勾当前组头。
+  const baseOptions: { url: string; label: string }[] = []
+  if (master.value) baseOptions.push({ url: masterUrl.value!, label: '基模头' })
+  baseOptions.push({ url: urlOf(g.head)!, label: `${g.label} · 组头` })
+  // 切到「基模头」时可以直接当结果（不重出）：替换本组 headId + 删掉旧组头。
+  // 若这组的头本来就是基模头，就不给「直接用」（无意义）。
+  const directUseBaseUrl = master.value && g.head?.id !== master.value.id ? masterUrl.value! : null
+  gen.value = {
+    slot: 'head',
+    title: `改提示词重出（${g.label} · 组头）`,
+    prompt: images.sheetPrompt(props.entity.id, 'head', g.variant),
+    base: urlOf(g.head),
+    refs: headRefCandidates.value,
+    defaultPicked: [g.head.id],
+    baseOptions,
+    directUseBaseUrl,
+    directUse: master.value ? () => useMasterAsHeadDirectly(groupId) : undefined,
+    size: headGenSize.value,
+    groupId,
+    replacing: g.head.id
+  }
+}
+
+/**
+ * 「直接用基模头」：把本组 headId 指向基模头，并删掉旧组头（与「重出流程」行为一致）。
+ * 复用 onDone 的删除守卫：基模头 / 仍被别的组引用的图不能真删。
+ */
+async function useMasterAsHeadDirectly(groupId: ID) {
+  const g = findGroup(sheet.value, groupId)
+  if (!g || !master.value) return
+  // 已经就是基模头时不再重复写，也不动旧头。
+  if (g.headId === master.value.id) return
+  const prev = g.headId
+  await registry.setRefSheet(props.entity.id, patchGroup(sheet.value, groupId, { headId: master.value.id }))
+  message.success('已用基模头替换本组头')
+  // prev 若是仍被别的组引用的素材，不能删：只改引用、留图本体。
+  if (prev && prev !== master.value.id) {
+    let shared = false
+    for (const other of sheet.value.groups) {
+      if (other.headId === prev || other.viewIds.includes(prev)) { shared = true; break }
+    }
+    if (!shared) await registry.removeAsset(prev)
+  }
+}
+
+/**
+ * 直接拿现成的基模头当这组的头（不重新生成）。
+ * 组还没有头时可用；直接把 headId 指向基模头素材 id，无需走图生图。
+ */
+async function useMasterAsHead(groupId: ID) {
+  if (!master.value) {
+    message.warning('先生成基模头：没有现成的头可以拿来用')
+    return
+  }
+  const g = findGroup(sheet.value, groupId)
+  if (!g) return
+  // 已经就是基模头时不再重复写
+  if (g.headId === master.value.id) return
+  busy.value = true
+  try {
+    await registry.setRefSheet(props.entity.id, patchGroup(sheet.value, groupId, { headId: master.value.id }))
+    message.success('已用基模头作为本组头')
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+/* ------------------------------ 直接上传 ------------------------------ */
+
+/**
+ * 把上传的文件作为三视图加进指定组。
+ * 走 addSheetImage（不占 Picture N），再挂到组的 viewIds 上。
+ */
+async function uploadView(groupId: ID, file: File) {
+  const pid = project.currentId
+  if (!pid || busy.value) return
+  busy.value = true
+  try {
+    const asset = await registry.addSheetImage(pid, props.entity.id, file, '三视图')
+    await registry.setRefSheet(props.entity.id, addView(sheet.value, groupId, asset.id))
+    bust.value++
+    // 上传后顺手拼一次参考图（有组头 + 这张图就能拼）
+    const g = findGroup(sheet.value, groupId)
+    if (g?.headId) {
+      await autoCompose(groupId, asset.id)
+    }
+    message.success('已上传到本组')
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 每个组一个隐藏文件 input（ref 收集） */
+const uploadInputs: Record<ID, HTMLInputElement | null> = {}
+
+/** 触发某组的文件选择 */
+function uploadPick(groupId: ID) {
+  uploadInputs[groupId]?.click()
+}
+
+/** 触发文件选择（每个组一个隐藏 input） */
+function onUploadPick(groupId: ID, ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (file) void uploadView(groupId, file)
+  input.value = ''
 }
 
 async function onDone(blob: Blob) {
@@ -303,19 +475,31 @@ async function onDone(blob: Blob) {
         variantDraft.value = ''
       }
     } else {
-      await registry.setRefSheet(eid, addView(sheet.value, g.groupId!, asset.id))
-      // 三视图一落地，这一组就凑齐了「头 + 身子」：自动拼成参考图。
-      // 让用户再点一次「拼成参考图」是没必要的，而且十有八九会忘记点 ——
-      // 结果就是参考图一直停在基模头那张脸上（这正是最初的病根）。
+      if (g.replacing) {
+        // 替换已有三视图：把旧 id 换成新 id，保持位置不变。
+        // 旧素材由下方 `prev` 统一删除，这里只改引用。
+        const gInSheet = findGroup(sheet.value, g.groupId!)
+        if (gInSheet) {
+          const newViewIds = gInSheet.viewIds.map((id) => (id === g.replacing ? asset.id : id))
+          const patch: Partial<RefSheetGroup> = { viewIds: newViewIds }
+          if (gInSheet.pickedViewId === g.replacing) patch.pickedViewId = asset.id
+          await registry.setRefSheet(eid, patchGroup(sheet.value, g.groupId!, patch))
+        }
+      } else {
+        await registry.setRefSheet(eid, addView(sheet.value, g.groupId!, asset.id))
+      }
       composed = await autoCompose(g.groupId!, asset.id)
     }
 
-    // 换掉的那张旧头已经不在组里了，别让它挂在素材目录里占地方
-    if (prev && prev !== asset.id) await registry.removeAsset(prev)
-
-    if (composed) {
-      message.success(`已自动拼成参考图（组头 + 三视图，${SHEET_LABEL}）`)
+    // prev 若是基模头（被多组共享）或仍被别的组引用，不能删：只改引用、留图本体。
+    if (prev && prev !== asset.id && prev !== sheet.value.masterId) {
+      let shared = false
+      for (const other of sheet.value.groups) {
+        if (other.headId === prev || other.viewIds.includes(prev)) { shared = true; break }
+      }
+      if (!shared) await registry.removeAsset(prev)
     }
+    if (composed) message.success(`已自动拼成参考图（${SHEET_LABEL}）`)
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e))
   } finally {
@@ -323,16 +507,190 @@ async function onDone(blob: Blob) {
   }
 }
 
-/* --------------------- 默认值：能拼就别停在单张上 --------------------- */
+/* ------------------------------ 组列表 ------------------------------ */
+
+interface GroupView {
+  id: ID
+  label: string
+  variant?: string
+  head: Asset | null
+  views: Asset[]
+  pickedViewId: ID | null
+}
+
+const groups = computed<GroupView[]>(() =>
+  sheet.value.groups.map((g) => ({
+    id: g.id,
+    label: g.label,
+    variant: g.variant,
+    head: registry.sheetAssetById(g.headId),
+    views: g.viewIds
+      .map((id) => registry.sheetAssetById(id))
+      .filter((a): a is Asset => !!a),
+    pickedViewId: g.pickedViewId ?? null
+  }))
+)
+
+function pickedOf(g: GroupView): Asset | null {
+  if (g.pickedViewId) {
+    const hit = g.views.find((v) => v.id === g.pickedViewId)
+    if (hit) return hit
+  }
+  return g.views[0] ?? null
+}
+
+function pickView(groupId: ID, assetId: ID) {
+  void registry.setRefSheet(props.entity.id, patchGroup(sheet.value, groupId, { pickedViewId: assetId }))
+}
+
+const variantDraft = ref('')
+
+/* ------------------------------ 新建组：选底图 ------------------------------ */
+
+/** 新建一组时拿哪张图当底图 / 参考（默认基模头）。不强制基模头必须存在。 */
+const newBaseId = ref<ID | ''>('')
 
 /**
- * 参考图的口径是「必须有，而且必须是组头 + 三视图拼的一张」，所以数据**已经够拼**
- * 却没有拼过时，这里自动拼一张 —— 不是替用户做决定，而是不让他停在一个不合格状态里
- * 还不知道（老项目里最常见：三视图早就有了，参考图仍是基模头那张脸）。
- *
- * 拼图是服务端的画布合成，不占显卡；失败就安静地留一句提示，
- * 用户还能手点「拼参考图」—— 不能因为自动那一次失败把状态弄坏。
+ * 可选底图：只允许**基模头**或**由基模头编辑出来的组头**。
+ * 三视图是全身图，不是"头"，不能拿来当新建组的底图。
  */
+const newBaseOptions = computed(() => {
+  const opts: Array<{ label: string; value: ID }> = []
+  if (master.value) opts.push({ label: `基模头 · ${liveEntity.value.name}`, value: master.value.id })
+  for (const g of groups.value) {
+    if (g.head) opts.push({ label: `${g.label} · 组头`, value: g.head.id })
+  }
+  return opts
+})
+
+/** 实际选中的底图素材：优先 newBaseId，缺省回退基模头 */
+function selectedNewBase(): Asset | null {
+  const id = newBaseId.value || master.value?.id
+  if (!id) return null
+  if (master.value?.id === id) return master.value
+  for (const g of groups.value) if (g.head?.id === id) return g.head
+  return null
+}
+
+function refOf(a: Asset, label: string): RefCandidate {
+  return {
+    key: a.id,
+    label,
+    kind: 'subject',
+    ref: { projectId: a.projectId, fileName: a.fileName },
+    url: registry.assetUrl(a)
+  }
+}
+
+/* ------------------------------ 拼接参考图 ------------------------------ */
+
+/** 当前参考图（拼接产物） */
+const currentRef = computed(() => registry.subjectImageFor(props.entity.id))
+const currentRefUrl = computed(() => urlOf(currentRef.value, true))
+
+/**
+ * 自动组合备注：根据已有内容（长相 + 服装 + 变体）生成拼接图的描述。
+ * 用户可手动修改，但每次重新拼接时会自动更新。
+ */
+function autoComposeNote(): string {
+  const e = liveEntity.value
+  const parts: string[] = []
+  if (e.textDesc) parts.push(`基模头：${e.textDesc}`)
+  if (e.costumeDesc) parts.push(`服装与身形：${e.costumeDesc}`)
+  // 当前活跃组的变体
+  const active = sheet.value.active
+  if (active?.groupId) {
+    const g = findGroup(sheet.value, active.groupId)
+    if (g?.variant) parts.push(`造型变体：${g.variant}`)
+  }
+  return parts.join('。')
+}
+
+/** 拼接参考图的备注（可编辑） */
+const composedNote = ref('')
+let composedNoteInit = false
+
+watch(
+  () => currentRef.value?.id,
+  (id) => {
+    if (!id) {
+      composedNote.value = ''
+      composedNoteInit = false
+      return
+    }
+    // 新拼接图落地：自动填充备注
+    if (!composedNoteInit) {
+      composedNote.value = autoComposeNote()
+      composedNoteInit = true
+      // 落库
+      const ref = currentRef.value
+      if (ref && ref.desc !== composedNote.value) {
+        void registry.updateAsset(ref.id, { desc: composedNote.value })
+      }
+    }
+  },
+  { immediate: true }
+)
+
+function onComposedNoteInput(v: string) {
+  composedNote.value = v
+  const ref = currentRef.value
+  if (ref) void registry.updateAsset(ref.id, { desc: v || undefined })
+}
+
+/** 手动重新拼接 */
+async function composeGroup(g: GroupView) {
+  const pid = project.currentId
+  if (!pid || busy.value) return
+  const view = pickedOf(g)
+  if (!g.head) {
+    message.warning('这一组还没有组头')
+    return
+  }
+  if (!view) {
+    message.warning('这一组还没有三视图')
+    return
+  }
+  busy.value = true
+  try {
+    await registry.composeGroupAsReference(pid, props.entity.id, g.id, view.id)
+    bust.value++
+    // 拼接后自动更新备注
+    composedNoteInit = false
+    const note = autoComposeNote()
+    composedNote.value = note
+    const ref = currentRef.value
+    if (ref) void registry.updateAsset(ref.id, { desc: note })
+    message.success(`已拼成参考图 ${SHEET_LABEL}`)
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 自动拼接（三视图落地后） */
+async function autoCompose(groupId: ID, viewId: ID): Promise<boolean> {
+  const pid = project.currentId
+  const g = findGroup(sheet.value, groupId)
+  if (!pid || !g?.headId) return false
+  try {
+    await registry.composeGroupAsReference(pid, props.entity.id, groupId, viewId)
+    bust.value++
+    // 自动更新备注
+    composedNoteInit = false
+    const note = autoComposeNote()
+    composedNote.value = note
+    const ref = currentRef.value
+    if (ref) void registry.updateAsset(ref.id, { desc: note })
+    return true
+  } catch (e) {
+    message.warning(`三视图已保存，但自动拼接没成功：${e instanceof Error ? e.message : String(e)}`)
+    return false
+  }
+}
+
+/* 默认值：能拼就自动拼 */
 const autoTried = ref<Set<string>>(new Set())
 
 async function ensureComposedDefault() {
@@ -350,9 +708,14 @@ async function ensureComposedDefault() {
   try {
     await registry.composeGroupAsReference(pid, e.id, g.id, view)
     bust.value++
+    composedNoteInit = false
+    const note = autoComposeNote()
+    composedNote.value = note
+    const ref = currentRef.value
+    if (ref) void registry.updateAsset(ref.id, { desc: note })
     message.success(`已默认拼成参考图（${g.label}：组头 + 三视图，${SHEET_LABEL}）`)
   } catch (err) {
-    message.warning(`自动拼接没成功：${err instanceof Error ? err.message : String(err)}，请手动点「拼参考图」`)
+    message.warning(`自动拼接没成功：${err instanceof Error ? err.message : String(err)}`)
   } finally {
     busy.value = false
   }
@@ -361,108 +724,26 @@ async function ensureComposedDefault() {
 onMounted(() => {
   void ensureComposedDefault()
 })
-// 三视图刚出来 / 换了一组：都可能让"够拼了但没拼"变成事实
 watch(
   () => sheet.value.groups.map((g) => `${g.id}:${g.viewIds.length}:${g.headId}`).join('|'),
-  () => {
-    void ensureComposedDefault()
-  }
+  () => { void ensureComposedDefault() }
 )
 
-/* ------------------------------ 选 / 删 ------------------------------ */
-
-/**
- * 三视图落地后自动拼参考图。
- *
- * 只在"这一组已经有组头"时才拼 —— 没有组头就拼不出来，那就安静地等用户
- * 补完那一步（不弹错，因为这是正常的中途状态）。
- */
-async function autoCompose(groupId: ID, viewId: ID): Promise<boolean> {
-  const pid = project.currentId
-  const g = findGroup(sheet.value, groupId)
-  if (!pid || !g?.headId) return false
-  try {
-    await registry.composeGroupAsReference(pid, props.entity.id, groupId, viewId)
-    bust.value++
-    return true
-  } catch (e) {
-    // 拼接失败不该把"三视图已经存好"这件事一起回滚：图还在，用户能手动再拼
-    message.warning(
-      `三视图已保存，但自动拼接没成功：${e instanceof Error ? e.message : String(e)}`
-    )
-    return false
-  }
-}
-
-/**
- * 一键补齐到「可用的参考图」：基模头 → 组头 → 三视图 → 拼接。
- *
- * 老项目里常见只做了第一步（出一张脸就当参考图了）。四个按钮挨个点一遍太绕，
- * 而缺哪一步是确定的：没有组就用基模头开一组（同一个人同一发型，不需重画），
- * 有组就直接出三视图。三视图落地时的自动拼接会把最后一步也接上。
- */
-async function quickBuild() {
-  const pid = project.currentId
-  if (!pid || busy.value || !master.value) return
-  const existing = groups.value[0]
-  if (existing?.views.length) {
-    await composeGroup(existing)
-    return
-  }
-  let gid = existing?.id ?? null
-  busy.value = true
-  try {
-    if (!gid) {
-      gid = uid('grp')
-      await registry.setRefSheet(props.entity.id, addGroup(sheet.value, {
-        id: gid,
-        label: nextGroupLabel(sheet.value),
-        headId: master.value.id,
-        viewIds: [],
-        createdAt: now()
-      }))
-    }
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e))
-    return
-  } finally {
-    busy.value = false
-  }
-  startViews(gid)
-}
-
-/**
- * 把这一组拼成参考图：组头（左 1/3）+ 选定的一张三视图（右 2/3）→ 1376×768。
- *
- * 这是每集"选用造型"的正式入口。为什么不是"挑一张直接用"：
- * 单张全身 / 单张头都只定住一半 —— 模型拿到的参考图只有一张，
- * 那就把头和身形拼在一起交给它。拼接在服务端做，这里只负责等结果。
- */
-async function composeGroup(g: GroupView) {
-  const pid = project.currentId
-  if (!pid || busy.value) return
-  const view = pickedOf(g)
-  if (!g.head) {
-    message.warning('这一组还没有组头')
-    return
-  }
-  if (!view) {
-    message.warning('这一组还没有三视图：拼图需要一张三视图放在右边')
-    return
-  }
-  busy.value = true
-  try {
-    await registry.composeGroupAsReference(pid, props.entity.id, g.id, view.id)
-    bust.value++
-    message.success(`已拼成参考图 ${SHEET_LABEL}${liveEntity.value.pictureN ? `（Picture ${liveEntity.value.pictureN}）` : ''}`)
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
-  } finally {
-    busy.value = false
-  }
-}
+/* ------------------------------ 删 / 改 ------------------------------ */
 
 async function dropImage(asset: Asset) {
+  // 共享素材（基模头 / 被别的组引用）只能摘引用、不能真删本体。
+  if (sheet.value.masterId === asset.id) {
+    message.warning('这是全局基模头，不能删：改用它的那一组即可')
+    return
+  }
+  let shared = false
+  for (const other of sheet.value.groups) {
+    if (other.headId === asset.id || other.viewIds.includes(asset.id)) {
+      shared = true
+      break
+    }
+  }
   await registry.removeSheetImage(props.entity.id, asset.id)
   bust.value++
 }
@@ -470,7 +751,16 @@ async function dropImage(asset: Asset) {
 async function dropGroup(groupId: ID) {
   const g = findGroup(sheet.value, groupId)
   if (!g) return
-  const ids = [...(g.headId ? [g.headId] : []), ...g.viewIds]
+  // 这组删掉后、仍被其它地方引用的素材 id（基模头 / 别的组的头或三视图）不能删，
+  // 否则会把共享的图一起清掉 —— 只摘引用、留下图本体。
+  const stillUsed = new Set<ID>()
+  if (sheet.value.masterId) stillUsed.add(sheet.value.masterId)
+  for (const other of sheet.value.groups) {
+    if (other.id === groupId) continue
+    if (other.headId) stillUsed.add(other.headId)
+    for (const vid of other.viewIds) stillUsed.add(vid)
+  }
+  const ids = [...(g.headId ? [g.headId] : []), ...g.viewIds].filter((id) => !stillUsed.has(id))
   await registry.setRefSheet(props.entity.id, removeGroupOf(sheet.value, groupId))
   for (const id of ids) await registry.removeAsset(id)
 }
@@ -481,165 +771,403 @@ function renameGroup(groupId: ID, label: string) {
   void registry.setRefSheet(props.entity.id, patchGroup(sheet.value, groupId, { label: v }))
 }
 
-function pickMaster() {
-  masterInput.value?.click()
+/* ------------------------------ 音色绑定 ------------------------------ */
+
+const voiceDraft = ref('')
+let voiceTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(
+  () => liveEntity.value.id,
+  () => {
+    voiceDraft.value = stripSxSuffix(liveEntity.value.voiceDesc ?? '')
+  },
+  { immediate: true }
+)
+
+function flushVoice() {
+  if (voiceTimer) { clearTimeout(voiceTimer); voiceTimer = null }
+  const e = liveEntity.value
+  if (!e) return
+  const next = normalizeVoiceDesc(voiceDraft.value)
+  if ((e.voiceDesc ?? '') !== next) void registry.updateEntity(e.id, { voiceDesc: next || null })
 }
 
-async function onMasterPicked(ev: Event) {
-  const input = ev.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  const pid = project.currentId
-  if (!file || !pid) return
-  const asset = await registry.addSheetImage(pid, props.entity.id, file, '基模头')
-  const prev = sheet.value.masterId
-  await registry.setRefSheet(props.entity.id, { ...sheet.value, masterId: asset.id })
-  // 传一张头当基模头，只解决"脸从哪来"，不能顺手当参考图 —— 单张头参考不了
-  // 身高、体型和穿着，正是这个自动行为让参考图一直停在脸上
-  if (prev && prev !== asset.id) await registry.removeAsset(prev)
+function onVoiceInput(v: string) {
+  voiceDraft.value = v
+  if (voiceTimer) clearTimeout(voiceTimer)
+  voiceTimer = setTimeout(flushVoice, 500)
+}
+
+const VOICE_SAMPLES = [
+  'a young male voice, clear and steady',
+  'a young female voice, soft but firm',
+  'a middle-aged male voice, low and gravelly',
+  'an elderly female voice, slow and warm'
+]
+
+function addVoiceSample(s: string) {
+  voiceDraft.value = voiceDraft.value ? `${stripSxSuffix(voiceDraft.value)}, ${s}` : s
+  flushVoice()
+}
+
+/** AI 写声音描述 */
+async function aiVoiceDesc(brief: string) {
+  const e = liveEntity.value
+  if (!e) return
+  if (!provider.ready) {
+    message.warning('请先在「模型设置」里配置文本模型')
+    return
+  }
+  aiDescBusy.value = 'voiceDesc'
+  try {
+    const text = await pipeline.writeEntityDesc({
+      field: 'voiceDesc',
+      entity: {
+        name: e.name,
+        type: e.type,
+        kind: e.kind,
+        textDesc: e.textDesc,
+        costumeDesc: e.costumeDesc,
+        voiceDesc: e.voiceDesc
+      },
+      storyExcerpt: storyExcerptOf(e.name),
+      peers: registry.entities.filter((x) => x.id !== e.id).slice(0, 8).map((x) => x.name),
+      requirement: brief.trim() || undefined,
+      // 音色描述是「建中文底稿」环节：固定中文，不跟随 workLanguage
+      language: 'zh'
+    })
+    voiceDraft.value = stripSxSuffix(text)
+    flushVoice()
+    message.success('声音描述已写入')
+  } catch (err) {
+    message.error((err as Error).message || '生成失败', { duration: 8000 })
+  } finally {
+    aiDescBusy.value = ''
+  }
+}
+
+/* 音色包 */
+const voiceCands = ref<VoiceCandidate[]>([])
+const voiceBusy = ref(false)
+const voiceFixId = ref('')
+const voiceSeeds = ref<number[]>([...VOICE_SEEDS])
+const voiceErr = ref('')
+const voiceSvc = ref<VoiceStatus | null>(null)
+const packBusy = ref(false)
+
+const VOICE_PREVIEW_TEXT = '风从北边来了，今晚怕是要下雨。你先坐，我去把灯点上。'
+const { isPlaying, togglePlay, stopPlay } = useAudioPlayback()
+
+const voiceDescPlain = computed(() =>
+  stripSxSuffix(voiceDraft.value).replace(/。\s*\.+\s*$/, '。').trim()
+)
+
+const packPlayId = computed(() => (liveEntity.value.voicePack ? `pack:${liveEntity.value.voicePack.id}` : ''))
+const packUrl = ref('')
+const packUrlId = ref('')
+
+async function loadVoiceStatus() {
+  try { voiceSvc.value = await voiceStatus() } catch { voiceSvc.value = null }
+}
+onMounted(loadVoiceStatus)
+
+watch(
+  () => liveEntity.value.id,
+  () => {
+    voiceCands.value = []
+    voiceErr.value = ''
+    voiceFixId.value = ''
+    voiceSeeds.value = [...VOICE_SEEDS]
+    if (packPlayId.value) stopPlay(packPlayId.value)
+  }
+)
+
+async function designVoice(fresh = false) {
+  const desc = voiceDescPlain.value
+  if (!liveEntity.value || !desc) {
+    message.warning('先写清声音描述，再设计')
+    return
+  }
+  if (fresh) voiceSeeds.value = freshSeeds()
+  voiceBusy.value = true
+  voiceErr.value = ''
+  voiceCands.value = []
+  stopPlay()
+  try {
+    for (const seed of voiceSeeds.value) {
+      const c = await voiceDesign(desc, seed)
+      voiceCands.value = [...voiceCands.value, c]
+    }
+    if (!voiceCands.value.length) voiceErr.value = '没有生成出候选，检查 qwen3 设计服务'
+  } catch (e) {
+    voiceErr.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    voiceBusy.value = false
+    void loadVoiceStatus()
+  }
+}
+
+async function fixCandidate(c: VoiceCandidate) {
+  const e = liveEntity.value
+  if (!e) return
+  voiceFixId.value = c.name
+  voiceErr.value = ''
+  try {
+    const pack = await voiceFix(c.name, c.desc, c.seed)
+    await registry.updateEntity(e.id, {
+      voicePack: {
+        id: pack.id,
+        desc: pack.desc || c.desc,
+        sample: pack.sample || c.name,
+        seed: pack.seed ?? c.seed,
+        text: pack.text,
+        fixedAt: pack.fixedAt || Date.now()
+      }
+    })
+    voiceCands.value = []
+    packUrl.value = ''
+    packUrlId.value = ''
+    message.success(`已固定音色 ${pack.id}`)
+  } catch (e2) {
+    voiceErr.value = e2 instanceof Error ? e2.message : String(e2)
+  } finally {
+    voiceFixId.value = ''
+  }
+}
+
+async function clearVoicePack() {
+  const e = liveEntity.value
+  if (!e) return
+  if (packPlayId.value) stopPlay(packPlayId.value)
+  packUrl.value = ''
+  packUrlId.value = ''
+  await registry.updateEntity(e.id, { voicePack: null })
+  message.success('已取消固定')
+}
+
+async function playPack() {
+  const pack = liveEntity.value.voicePack
+  if (!pack) return
+  if (!packUrl.value || packUrlId.value !== pack.id) {
+    packBusy.value = true
+    try {
+      const blob = await voiceSpeak(pack.id, VOICE_PREVIEW_TEXT)
+      if (packUrl.value) URL.revokeObjectURL(packUrl.value)
+      packUrl.value = URL.createObjectURL(blob)
+      packUrlId.value = pack.id
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e))
+      return
+    } finally {
+      packBusy.value = false
+    }
+  }
+  await togglePlay(packPlayId.value, packUrl.value)
+}
+
+async function playCandidate(c: VoiceCandidate) {
+  try {
+    await togglePlay(c.name, voiceWavUrl(c.name))
+  } catch {
+    message.error('浏览器放不了这条候选音频')
+  }
 }
 </script>
 
 <template>
   <div class="sheet">
-    <div class="sheet-h">
-      <b>设定图组</b>
-      <InfoTip
-        :width="340"
-        :text="`基模头 → 组头 → 三视图。用的时候选一组，拼成 ${SHEET_LABEL} 的参考图。`"
-      />
+    <!-- 描述警告 -->
+    <div v-if="issues.length" class="sheet-warn">
+      描述里像有非设定内容（{{ issues.join('、') }}）
+      <InfoTip size="sm" :width="340" text="主体只写长相 / 服装 / 材质 / 气质；动作、表情、镜头属于具体某一拍。" />
     </div>
 
-    <!-- 两条提示合并成一行：都只是"描述写法提醒"，分开各占一块会把下面的图全推下去 -->
-    <div v-if="issues.length || costumeInFace.length" class="sheet-warn">
-      <template v-if="issues.length">描述里像有非设定内容（{{ issues.join('、') }}）</template>
-      <template v-if="issues.length && costumeInFace.length"> · </template>
-      <template v-if="costumeInFace.length">长相里写了穿着（{{ costumeInFace.join('、') }}）</template>
-      <InfoTip
-        size="sm"
-        :width="340"
-        text="主体只写长相 / 服装 / 材质 / 气质；动作、表情、镜头属于具体某一拍，请写到那个片段的画面描述里。&#10;长相里的穿着会在基模头 / 组头生成时自动略过，三视图仍照它画全身 —— 不改也能出对图；想让不同组换造型，再挪到「服装与身形」。"
-      />
-    </div>
-
-    <!-- 当前参考图：拼接产物是一张 16:9 的整图，缩略图按 1376×768 显示 -->
-    <div class="cur">
-      <div class="cur-thumb">
-        <img
-          v-if="currentRefUrl"
-          class="zoomable"
-          :src="currentRefUrl"
-          alt=""
-          title="点击看大图"
-          @click="openPreview(currentRef)"
-        />
-        <div v-else class="ph">还没有参考图</div>
-      </div>
-      <div class="cur-body">
-        <div class="cur-h">
-          <n-tag v-if="liveEntity.pictureN" size="small" :bordered="false" type="info">
-            &lt;Picture {{ liveEntity.pictureN }}&gt;
-          </n-tag>
-          <span v-else class="muted">纯文本（还没定参考图）</span>
-          <n-tag v-if="sheet.active?.mode === 'compose'" size="small" :bordered="false" type="success">
-            {{ SHEET_LABEL }}
-          </n-tag>
-          <span v-if="activeLabel" class="muted cur-from">来自 {{ activeLabel }}</span>
+    <!-- 顶部：基模头（左）+ 音色绑定（右） -->
+    <div class="sheet-top">
+      <!-- 基模头 -->
+      <div class="sheet-master">
+        <div class="sheet-master-h">
+          <b>基模头</b>
+          <InfoTip
+            size="sm"
+            :width="280"
+            text="全片一张 · 正面头肩特写 · 头颈完整可见。&#10;一张画布只画一张脸：写成「左边头像右边三视图」会让脸只占 1/3，必然糊。"
+          />
         </div>
-        <!-- 参考图"有"不等于"能用"：一张脸也能占住 <Picture N>，下游却拿它当唯一依据。
-             这条提示放到 .cur 外面（整行宽）：塞进右侧栏会被缩成四行，没人读。 -->
+        <div class="sheet-master-body">
+          <div class="shot master-shot">
+            <img v-if="masterUrl" :src="masterUrl" alt="" title="点击看大图" @click="openPreview(master)" />
+            <div v-else class="ph">还没有<br />基模头</div>
+          </div>
+          <div class="sheet-master-side">
+            <n-input
+              class="master-desc"
+              type="textarea"
+              size="small"
+              :rows="3"
+              :value="liveEntity.textDesc ?? ''"
+              placeholder="长相描述：脸型、五官、发型、肤色、年龄、骨架、标志性细节"
+              @update:value="(v: string) => onMasterDescInput(v)"
+            />
+            <div class="master-ops">
+              <AiWrite
+                title="写长相"
+                hint="只写脸与身形，不许写穿着。"
+                :presets="AI_DESC_PRESETS.textDesc"
+                :busy="aiDescBusy === 'textDesc'"
+                :disabled="!provider.ready || (!!aiDescBusy && aiDescBusy !== 'textDesc')"
+                :disabled-reason="provider.ready ? '另一段描述正在生成' : '还没配置文本模型'"
+                variant="chip"
+                label="AI 写"
+                @run="(brief: string) => aiMasterDesc(brief)"
+              />
+              <n-button size="small" type="primary" :disabled="busy" :loading="busy" @click="regenMaster">
+                {{ master ? '重新生成' : '生成基模头' }}
+              </n-button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 音色绑定 -->
+      <div class="sheet-voice">
+        <div class="sheet-voice-h">
+          <b>音色绑定</b>
+          <InfoTip
+            size="sm"
+            :width="280"
+            text="声音描述 → 设计候选 → 试听 → 固定。&#10;固定后段内配音都用这个音色。"
+          />
+        </div>
         <n-input
-          v-if="currentRef"
-          class="cur-desc"
+          class="voice-desc"
           type="textarea"
           size="small"
           :rows="2"
-          :value="currentRef.desc ?? ''"
-          placeholder="图片说明（供大模型理解参考图，不进提示词）"
-          @update:value="(v: string) => currentRef && registry.updateAsset(currentRef.id, { desc: v })"
+          :value="voiceDraft"
+          placeholder="speaking with a young male voice, slightly hoarse, tired but determined"
+          @update:value="onVoiceInput"
+          @blur="flushVoice"
         />
-      </div>
-    </div>
-
-    <!--
-      参考图不合格不是"提醒"，是硬条件：出关键帧、出片都要先过它（见 domain/gate 的 ③）。
-      所以这块用错误色，并且把"怎么补"直接摆在同一个框里 —— 只说问题不给动作，
-      用户会当成一条可以忽略的黄条。
-    -->
-    <div v-if="refProblem" class="sheet-warn is-bad">
-      <div class="sheet-warn-t">
-        <b>参考图不合格</b>
-        <span>{{ refProblem }}</span>
-        <InfoTip
-          size="sm"
-          :width="330"
-          :text="`参考图必须是组头 + 三视图拼成的 ${SHEET_LABEL} 一张图 —— 左边认脸，右边定身高、体型和这一身衣服；一张都不能少，空着更不行。`"
-        />
-      </div>
-      <div class="sheet-fix">
-        <n-button
-          size="small"
-          type="primary"
-          :disabled="!master || busy"
-          :loading="busy"
-          @click="quickBuild"
-        >
-          {{ groups.some((g) => g.views.length) ? '用现有造型拼成参考图' : '补齐参考图（出三视图后自动拼）' }}
-        </n-button>
-        <span class="muted">缺什么补什么：没有组头先用基模头顶上，三视图出来会自动拼</span>
-      </div>
-    </div>
-
-    <!-- 基模头 -->
-    <div class="master">
-      <div class="master-h">
-        <b>基模头</b>
-        <InfoTip
-          size="sm"
-          :width="300"
-          text="全片一张 · 正面头肩特写 · 头颈完整可见。&#10;一张画布只画一张脸：写成「左边头像右边三视图」会让脸只占 1/3，必然糊。"
-        />
-      </div>
-      <div class="master-body">
-        <div class="shot" :class="{ on: activeId === master?.id }">
-          <img v-if="masterUrl" :src="masterUrl" alt="" />
-          <div v-else class="ph">还没有<br />基模头</div>
-          <div v-if="master" class="ops">
-            <button class="op op-del" @click="dropImage(master)">删</button>
-          </div>
-        </div>
-        <div class="master-ops">
-          <n-button size="small" type="primary" ghost :disabled="busy" @click="genMaster(false)">
-            生成基模头
-          </n-button>
-          <n-button size="small" :disabled="busy" @click="pickMaster">上传</n-button>
-          <n-button v-if="master" size="small" quaternary :disabled="busy" @click="genMaster(true)">
-            改这张（图生图）
-          </n-button>
-          <input
-            ref="masterInput"
-            type="file"
-            accept="image/*"
-            style="display: none"
-            @change="onMasterPicked"
+        <div class="voice-ops">
+          <AiWrite
+            title="写声音描述"
+            hint="只写音色特征，不写台词、不写情绪变化。"
+            :presets="AI_DESC_PRESETS.voiceDesc"
+            :busy="aiDescBusy === 'voiceDesc'"
+            :disabled="!provider.ready || (!!aiDescBusy && aiDescBusy !== 'voiceDesc')"
+            :disabled-reason="provider.ready ? '另一段描述正在生成' : '还没配置文本模型'"
+            variant="chip"
+            label="AI 写"
+            @run="(brief: string) => aiVoiceDesc(brief)"
           />
+        </div>
+        <div class="voice-samples">
+          <button v-for="s in VOICE_SAMPLES" :key="s" class="voice-sample" :title="`插入：${s}`" @click="addVoiceSample(s)">
+            {{ s }}
+          </button>
+        </div>
+
+        <!-- 音色包 -->
+        <div class="voice-pack">
+          <div v-if="liveEntity.voicePack" class="vp-fixed">
+            <button
+              type="button"
+              class="vp-play"
+              :class="{ on: isPlaying(packPlayId), busy: packBusy }"
+              :title="packBusy ? '正在合成试听…' : '用固定音色念一句试听'"
+              :disabled="packBusy"
+              @click="playPack"
+            >
+              <span v-if="packBusy" class="vp-dot" />
+              <span v-else>{{ isPlaying(packPlayId) ? '❚❚' : '▶' }}</span>
+            </button>
+            <div class="vp-main">
+              <div class="vp-t">固定音色 · {{ liveEntity.voicePack.id }}</div>
+              <div class="vp-s">{{ liveEntity.voicePack.desc || '（没有记录描述）' }}</div>
+            </div>
+            <n-button size="tiny" quaternary :disabled="voiceBusy" @click="designVoice()">重新设计</n-button>
+            <n-popconfirm @positive-click="clearVoicePack">
+              <template #trigger>
+                <n-button size="tiny" quaternary type="error">取消固定</n-button>
+              </template>
+              取消固定后，段内配音要重新设计一次音色才能用。
+            </n-popconfirm>
+          </div>
+
+          <div v-else class="vp-empty">
+            <n-button
+              size="tiny"
+              type="primary"
+              ghost
+              :loading="voiceBusy"
+              :disabled="!voiceDescPlain"
+              @click="designVoice()"
+            >
+              {{ voiceBusy ? '正在设计…' : voiceCands.length ? '按当前描述重做' : '① 按描述设计音色' }}
+            </n-button>
+            <n-button
+              v-if="voiceCands.length"
+              size="tiny"
+              quaternary
+              :disabled="voiceBusy"
+              @click="designVoice(true)"
+            >
+              换一批
+            </n-button>
+            <span class="vp-s">
+              {{ voiceDescPlain ? '一次出 3 条候选，听完点「固定这个」' : '先写声音描述' }}
+            </span>
+          </div>
+
+          <div v-if="voiceSvc && !voiceSvc.hub?.on && (!voiceSvc.qwen3.ok || !voiceSvc.s2.ok)" class="vp-warn">
+            音色服务没起全：
+            <b :class="{ bad: !voiceSvc.qwen3.ok }">qwen3{{ voiceSvc.qwen3.ok ? '在线' : '离线' }}</b>
+            ·
+            <b :class="{ bad: !voiceSvc.s2.ok }">s2{{ voiceSvc.s2.ok ? '在线' : '离线' }}</b>
+          </div>
+
+          <div v-if="voiceErr" class="vp-err">{{ voiceErr }}</div>
+
+          <div v-for="c in voiceCands" :key="c.name" class="vp-cand">
+            <button type="button" class="vp-play" :class="{ on: isPlaying(c.name) }" title="试听这条候选" @click="playCandidate(c)">
+              {{ isPlaying(c.name) ? '❚❚' : '▶' }}
+            </button>
+            <div class="vp-main">
+              <div class="vp-t">候选 · 种子 {{ c.seed }}</div>
+              <div class="vp-s">{{ c.seconds }}s · {{ c.cached ? '之前生成过' : '刚生成' }}</div>
+            </div>
+            <n-button size="tiny" type="primary" :loading="voiceFixId === c.name" :disabled="!!voiceFixId" @click="fixCandidate(c)">
+              ② 固定这个
+            </n-button>
+          </div>
         </div>
       </div>
     </div>
 
     <!-- 新建组 -->
     <div class="newgrp">
+      <span class="newgrp-lb">底图</span>
+      <n-select
+        :value="newBaseId || master?.id || null"
+        :options="newBaseOptions"
+        size="small"
+        style="width: 200px"
+        placeholder="基模头 / 某组头"
+        @update:value="(v: ID | null) => { newBaseId = v ?? '' }"
+      />
       <n-input
         v-model:value="variantDraft"
         size="small"
+        class="newgrp-variant"
         placeholder="变体要求（可空）：换季军大衣 / 老了十岁 / 头发湿透"
       />
-      <n-button size="small" type="primary" :disabled="!master || busy" @click="startHead(null)">
+      <n-button size="small" type="primary" :disabled="!newBaseOptions.length || busy" @click="startHead(null)">
         + 新建一组
       </n-button>
     </div>
 
-    <!-- 组列表：左 1/3 组头，右 2/3 三视图 -->
+    <!-- 组列表 -->
     <div v-for="g in groups" :key="g.id" class="grp">
       <div class="grp-h">
         <n-input
@@ -648,18 +1176,25 @@ async function onMasterPicked(ev: Event) {
           style="width: 104px"
           @update:value="(v: string) => renameGroup(g.id, v)"
         />
-        <span class="muted" :title="`1 张组头 · ${g.views.length} 张三视图`">视图 {{ g.views.length }}</span>
+        <span class="muted" :title="`1 张组头 · ${g.views.length} 张三视图（可多张，点选哪张拼参考图）`">{{ g.views.length }} 张三视图</span>
         <span class="sp" />
-        <n-button size="tiny" quaternary :disabled="busy" @click="startHead(g.id)">重出组头</n-button>
-        <n-button size="tiny" quaternary :disabled="!g.head || busy" @click="startViews(g.id)">
-          三视图
+        <n-button v-if="!g.head" size="tiny" type="primary" :disabled="busy || !master" @click="useMasterAsHead(g.id)">用基模头</n-button>
+        <n-button v-else size="tiny" quaternary :disabled="busy" @click="startHead(g.id)">重出组头</n-button>
+        <n-button size="tiny" quaternary :disabled="busy" @click="uploadPick(g.id)">上传</n-button>
+        <n-button
+          size="tiny"
+          :type="g.views.length ? 'default' : 'primary'"
+          :quaternary="!!g.views.length"
+          :disabled="!g.head || busy"
+          @click="startViews(g.id)"
+        >
+          {{ g.views.length ? `+ 再加一张（${g.views.length}）` : '生成三视图' }}
         </n-button>
         <n-button
           size="tiny"
           type="primary"
           :disabled="!g.head || !g.views.length || busy"
           :loading="busy"
-          :title="`拼成 ${SHEET_LAYOUT.width}×${SHEET_LAYOUT.height} 的参考图`"
           @click="composeGroup(g)"
         >
           拼参考图
@@ -673,7 +1208,7 @@ async function onMasterPicked(ev: Event) {
       </div>
 
       <div class="grp-body">
-        <!-- 左：组头（竖版，定宽 140） -->
+        <!-- 左：组头 -->
         <div class="cell head" :class="{ on: activeId === g.head?.id }">
           <div class="shot tall">
             <img
@@ -686,13 +1221,14 @@ async function onMasterPicked(ev: Event) {
             />
             <div v-else class="ph">还没有组头<br />（由基模头编辑）</div>
             <div v-if="g.head" class="ops">
-              <button class="op op-del" @click="dropImage(g.head)">删</button>
+              <button class="op op-edit" title="改提示词重出（替换这张组头）" @click.stop="startHeadEdit(g.id)">改</button>
+              <button class="op op-del" title="删除组头" @click="dropImage(g.head)">删</button>
             </div>
           </div>
           <div v-if="g.variant" class="variant" :title="g.variant">变体：{{ g.variant }}</div>
         </div>
 
-        <!-- 右：三视图横排。点一张 = 指定拼图用哪张（拼图只需要一张） -->
+        <!-- 右：三视图 -->
         <div class="cell views">
           <div
             v-for="v in g.views"
@@ -705,19 +1241,96 @@ async function onMasterPicked(ev: Event) {
             <div v-if="pickedOf(g)?.id === v.id" class="pick-badge">拼这张</div>
             <div class="ops">
               <button class="op op-see" title="看大图" @click.stop="openPreview(v)">看</button>
-              <button class="op op-del" @click.stop="dropImage(v)">删</button>
+              <button class="op op-edit" title="改提示词重出（替换这张）" @click.stop="startViewEdit(g.id, v)">改</button>
+              <button class="op op-del" title="删除这张" @click.stop="dropImage(v)">删</button>
             </div>
           </div>
+          <!-- 空位：显示提示词 + 生成按钮 -->
           <div v-if="!g.views.length" class="shot view empty">
-            <div class="ph">还没有三视图<br />（由组头编辑 · 正 / 侧 / 背 全身并排）</div>
+            <div v-if="g.head" class="view-prompt">
+              <div class="view-prompt-t">提示词</div>
+              <div class="view-prompt-text">{{ viewPromptOf(g.id) }}</div>
+            </div>
+            <n-button
+              v-if="g.head"
+              class="empty-btn"
+              size="small"
+              type="primary"
+              :disabled="busy"
+              @click="startViews(g.id)"
+            >
+              生成三视图
+            </n-button>
+          </div>
+
+          <!-- 已有三视图时，行尾常驻一个「再加一张」格子 -->
+          <div v-if="g.views.length && g.head" class="shot view add-view" :class="{ busy }" @click="startViews(g.id)">
+            <div class="add-plus">＋</div>
+            <div class="add-label">再加一张</div>
           </div>
         </div>
       </div>
+
+      <!-- 本组上传入口（隐藏 input，由「传」按钮触发） -->
+      <input
+        :ref="(el) => { if (el) uploadInputs[g.id] = el as HTMLInputElement }"
+        type="file"
+        accept="image/*"
+        style="display: none"
+        @change="(ev: Event) => onUploadPick(g.id, ev)"
+      />
     </div>
 
     <div v-if="!groups.length" class="empty-all">
       还没有任何一组造型
-      <InfoTip size="sm" :width="300" text="先出基模头，再「新建一组」—— 每一组都是一套造型的完整设定。" />
+      <InfoTip size="sm" :width="300" text="先生成基模头，再「新建一组」—— 每一组都是一套造型的完整设定。" />
+    </div>
+
+    <!-- 拼接参考图 + 自动备注 -->
+    <div class="sheet-composed">
+      <div class="composed-h">
+        <b>拼接参考图</b>
+        <n-tag v-if="liveEntity.pictureN" size="small" :bordered="false" type="info">
+          &lt;Picture {{ liveEntity.pictureN }}&gt;
+        </n-tag>
+        <n-tag v-if="sheet.active?.mode === 'compose'" size="small" :bordered="false" type="success">
+          {{ SHEET_LABEL }}
+        </n-tag>
+      </div>
+      <div class="composed-body">
+        <div class="composed-thumb">
+          <img
+            v-if="currentRefUrl"
+            class="zoomable"
+            :src="currentRefUrl"
+            alt=""
+            title="点击看大图"
+            @click="openPreview(currentRef)"
+          />
+          <div v-else class="ph">还没有拼接参考图<br />（组头 + 三视图拼成）</div>
+        </div>
+        <div class="composed-note">
+          <n-input
+            type="textarea"
+            size="small"
+            :rows="3"
+            :value="composedNote"
+            placeholder="图片说明（自动根据长相/服装/变体组合，可手动修改）"
+            @update:value="(v: string) => onComposedNoteInput(v)"
+          />
+        </div>
+      </div>
+    </div>
+
+    <!-- 参考图不合格提示 -->
+    <div v-if="refProblem" class="sheet-warn is-bad">
+      <b>参考图不合格</b>
+      <span>{{ refProblem }}</span>
+      <InfoTip
+        size="sm"
+        :width="330"
+        :text="`参考图必须是组头 + 三视图拼成的 ${SHEET_LABEL} 一张图 —— 左边认脸，右边定身高、体型和这一身衣服。`"
+      />
     </div>
 
     <ImageGenModal
@@ -726,13 +1339,18 @@ async function onMasterPicked(ev: Event) {
       :title="gen.title"
       :default-prompt="gen.prompt"
       :base-image-url="gen.base"
+      :base-options="gen.baseOptions"
+      :direct-use-base-url="gen.directUseBaseUrl"
+      :direct-use="gen.directUse"
       :default-size="gen.size"
+      :hide-size-selector="true"
       :refs="gen.refs"
+      :default-picked="gen.defaultPicked"
+      :ai-write="modalAiWrite"
       @done="onDone"
       @update:show="(v: boolean) => { if (!v) gen = null }"
     />
 
-    <!-- 缩略图 140px 宽只够认轮廓：细节 / 脸要靠这一层看 -->
     <AssetPreview
       :show="!!preview"
       :asset="preview"
@@ -745,7 +1363,7 @@ async function onMasterPicked(ev: Event) {
 .sheet {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -755,140 +1373,264 @@ async function onMasterPicked(ev: Event) {
   gap: 8px;
   flex-wrap: wrap;
 }
-.sheet-h b {
-  font-size: 13px;
-}
-.sheet-h .muted,
-.muted {
-  color: var(--muted);
-  font-size: 12px;
-}
+.sheet-h b { font-size: 13px; }
+.muted { color: var(--muted); font-size: 12px; }
 
 .sheet-warn {
-  border: 1px solid color-mix(in srgb, var(--warn, var(--warn)) 45%, transparent);
-  background: color-mix(in srgb, var(--warn, var(--warn)) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 11.5px;
   line-height: 1.5;
 }
-/* 参考图不合格：错误色，不是可以划过去的黄条 */
 .sheet-warn.is-bad {
   border-color: var(--err-line);
   background: var(--err-soft);
   color: var(--err-ink);
   padding: 6px 9px;
 }
-.sheet-warn-t {
-  display: flex;
-  align-items: flex-start;
-  gap: 5px;
-  flex-wrap: wrap;
+
+/* 顶部：基模头 + 音色并排 */
+.sheet-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  gap: 12px;
+  align-items: start;
 }
-.sheet-warn-t b {
-  flex: none;
-}
-/* 补图动作跟问题同一个框：单摆一行按钮，人不会把它和上面那句话连起来 */
-.sheet-fix {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 6px;
-}
-.sheet-fix .muted {
-  font-size: 11px;
+@media (max-width: 900px) {
+  .sheet-top { grid-template-columns: 1fr; }
 }
 
-/* 当前参考图 */
-.cur {
+/* 基模头 */
+.sheet-master {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--panel-2);
+}
+.sheet-master-h {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.sheet-master-h b { font-size: 13px; }
+.sheet-master-body {
   display: flex;
   gap: 10px;
-  align-items: stretch;
 }
-.cur-thumb {
-  /* 拼接产物是 1376×768 的 16:9 整图，缩略图必须按同一个比例显示 ——
-     按 3:4 裁，左边那张脸会被切掉一半，看起来像"拼歪了" */
-  width: 132px;
+.master-shot {
+  width: 120px;
   flex: none;
-  /* 高度不能靠 img 的 100% 撑：父级高度 auto 时那是 0，图会整块消失 */
-  aspect-ratio: 1376 / 768;
+  aspect-ratio: 448 / 768;
   border-radius: 6px;
   overflow: hidden;
-  background: var(--panel-2, var(--panel-3));
-  border: 1px solid var(--line, var(--line-strong));
+  background: var(--panel-3);
+  border: 1px solid var(--line);
 }
-.cur-thumb img {
+.master-shot img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  cursor: zoom-in;
 }
-.cur-body {
+.sheet-master-side {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.cur-h {
+.master-desc { flex: 1; }
+.master-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 音色绑定 */
+.sheet-voice {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sheet-voice-h {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.sheet-voice-h b { font-size: 13px; }
+.voice-desc { flex: none; }
+.voice-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.voice-samples {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.voice-sample {
+  flex: none;
+  white-space: nowrap;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  color: var(--muted);
+  background: var(--panel-3);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.voice-sample:hover {
+  color: var(--accent);
+  border-color: var(--accent-line);
+}
+
+/* 音色包 */
+.voice-pack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--panel-3);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.vp-fixed {
   display: flex;
   align-items: center;
   gap: 8px;
 }
+.vp-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.vp-play {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.vp-play.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-ink); }
+.vp-play.busy { opacity: 0.6; }
+.vp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1s infinite;
+}
+@keyframes pulse { 50% { opacity: 0.3; } }
+.vp-main { flex: 1; min-width: 0; }
+.vp-t { font-size: 11.5px; font-weight: 600; color: var(--text); }
+.vp-s { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vp-warn {
+  font-size: 11px;
+  color: var(--warn-ink);
+  padding: 4px 6px;
+  background: var(--warn-soft);
+  border-radius: 4px;
+}
+.vp-warn .bad { color: var(--err-ink); }
+.vp-err { font-size: 11px; color: var(--err-ink); }
+.vp-cand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
 
-/* 基模头 */
-.master {
-  border: 1px solid var(--line, var(--line-strong));
+/* 新建组 */
+.newgrp {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.newgrp-lb {
+  font-size: 12px;
+  color: var(--muted);
+}
+.newgrp-variant {
+  flex: 1;
+  min-width: 160px;
+}
+
+/* 组 */
+.grp {
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 9px;
-  background: var(--panel-2, var(--panel-2));
 }
-.master-h {
+.grp-h {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+  flex-wrap: wrap;
 }
-.master-body {
+.sp { flex: 1; }
+.grp-body {
   display: flex;
   gap: 10px;
-}
-/* 三个按钮横排：竖排在左侧那一列里会占满整张基模头的高度 */
-.master-ops {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
   align-items: flex-start;
-  align-content: flex-start;
-  min-width: 0;
 }
-.tip {
-  color: var(--muted);
+.cell { min-width: 0; }
+.cell.head { flex: none; width: 118px; }
+.cell.views {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 880px;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.variant {
+  margin-top: 4px;
   font-size: 11.5px;
-  line-height: 1.5;
-  max-width: 300px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* 一张图 = 一个格子，鼠标移上去才出操作 */
+/* 图片格子 */
 .shot {
   position: relative;
   border-radius: 6px;
   overflow: hidden;
-  background: var(--panel-2, var(--panel-3));
-  border: 1px solid var(--line, var(--line-strong));
+  background: var(--panel-2);
+  border: 1px solid var(--line);
   width: 104px;
-  /* 头图是 448×768（7:12），不是 3:4 —— 按 3:4 裁的话，拼进左边槽位会
-     上下各留一条空白，看着像"图没铺满" */
   aspect-ratio: 448 / 768;
   flex: none;
 }
-.shot.tall {
-  width: 100%;
-}
+.shot.tall { width: 100%; }
 .shot.view {
-  /* 高度定死、宽度按 928×768 自己推：跟着容器宽度长的话，一张就能撑到 365 高，
-     一组吃掉半屏。认轮廓够用，看细节还是点开大图。 */
   flex: 0 0 auto;
   height: 216px;
   width: auto;
@@ -901,15 +1643,8 @@ async function onMasterPicked(ev: Event) {
   object-fit: cover;
   display: block;
 }
-/* 缩略图只够认轮廓，点开看细节 */
-img.zoomable {
-  cursor: zoom-in;
-}
-.shot.on {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-/* 选中"拼这张"的角标：和 .on（当前参考图）不是一回事，用角标区分 */
+img.zoomable { cursor: zoom-in; }
+.shot.on { outline: 2px solid var(--accent); outline-offset: -2px; }
 .pick-badge {
   position: absolute;
   top: 4px;
@@ -922,9 +1657,7 @@ img.zoomable {
   background: var(--accent);
   pointer-events: none;
 }
-.shot.picked {
-  box-shadow: inset 0 0 0 2px var(--accent);
-}
+.shot.picked { box-shadow: inset 0 0 0 2px var(--accent); }
 .shot .ph {
   position: absolute;
   inset: 0;
@@ -950,9 +1683,7 @@ img.zoomable {
   transition: opacity 0.15s;
 }
 .shot:hover .ops,
-.shot:focus-within .ops {
-  opacity: 1;
-}
+.shot:focus-within .ops { opacity: 1; }
 .op {
   flex: 1;
   border: none;
@@ -963,78 +1694,115 @@ img.zoomable {
   background: rgba(255, 255, 255, 0.86);
   color: var(--text);
 }
-.op:hover {
-  background: #fff;
-}
-.op-del {
-  flex: none;
-  width: 26px;
-  color: var(--err-ink);
-}
+.op:hover { background: #fff; }
+.op-del { flex: none; width: 26px; color: var(--err-ink); }
+.op-edit { flex: none; width: 26px; color: var(--accent-ink, var(--accent)); }
+.op-up { flex: none; width: 26px; color: var(--accent-ink, var(--accent)); }
 
-/* 新建组 */
-/* 一键补齐：参考图不合格时才出现，所以给它一条左色条强调，不做成大卡片 */
-.newgrp {
+/* 三视图空位：提示词 + 按钮 */
+.shot.view.empty {
   display: flex;
-  gap: 8px;
+  flex-direction: column;
   align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px;
+}
+.view-prompt {
+  width: 100%;
+  max-height: 120px;
+  overflow: hidden;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: left;
+}
+.view-prompt-t {
+  font-weight: 600;
+  font-size: 10px;
+  color: var(--muted-3);
+  margin-bottom: 2px;
+}
+.view-prompt-text {
+  max-height: 80px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.empty-btn {
+  flex: none;
 }
 
-/* 组 */
-.grp {
-  border: 1px solid var(--line, var(--line-strong));
-  border-radius: 8px;
-  padding: 9px;
+/* 行尾常驻的「再加一张」格子 */
+.shot.view.add-view {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-style: dashed;
+  cursor: pointer;
+  color: var(--muted);
 }
-.grp-h {
+.shot.view.add-view:hover {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+.shot.view.add-view.busy {
+  opacity: 0.5;
+  cursor: default;
+}
+.add-plus {
+  font-size: 26px;
+  line-height: 1;
+  font-weight: 300;
+}
+.add-label {
+  font-size: 11px;
+}
+
+/* 拼接参考图 */
+.sheet-composed {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--panel-2);
+}
+.composed-h {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
-  flex-wrap: wrap;
 }
-.sp {
-  flex: 1;
-}
-/* 组图排布：左边一张组头（竖），右边三视图横排。
-   以前按 448fr : 928fr 把整行铺满 —— 组头会被撑到 340×583，一组就吃掉
-   大半屏，多组根本没法同时看。现在组头定宽 140（高 240）、三视图限宽 880
-   （每张约 288×238），两者几乎等高，一组约 240px，一屏能看三四组。
-   左右"窄竖 + 宽横"的关系没变，只是不再随容器宽度无限放大。 */
-.grp-body {
+.composed-h b { font-size: 13px; }
+.composed-body {
   display: flex;
   gap: 10px;
-  align-items: flex-start;
+  align-items: stretch;
 }
-.cell {
-  min-width: 0;
-}
-.cell.head {
+.composed-thumb {
+  width: 160px;
   flex: none;
-  width: 118px;
-}
-.cell.views {
-  flex: 1 1 0;
-  min-width: 0;
-  /* 宽屏下三视图跟着长就会比组头高出一截，一组组高矮不一反而更乱 */
-  max-width: 880px;
-  display: flex;
-  gap: 8px;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-.variant {
-  margin-top: 4px;
-  font-size: 11.5px;
-  color: var(--muted);
+  aspect-ratio: 1376 / 768;
+  border-radius: 6px;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  background: var(--panel-3);
+  border: 1px solid var(--line);
 }
+.composed-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.composed-note {
+  flex: 1;
+  min-width: 0;
+}
+
 .empty-all {
   color: var(--muted);
   font-size: 12px;
-  border: 1px dashed var(--line, var(--line-strong));
+  border: 1px dashed var(--line);
   border-radius: 8px;
   padding: 14px;
   text-align: center;
