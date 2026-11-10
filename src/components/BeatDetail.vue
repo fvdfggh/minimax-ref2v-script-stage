@@ -4,6 +4,7 @@ import { NButton, NInput, NInputNumber, NSelect } from 'naive-ui'
 import { BEAT_KIND_COLOR, BEAT_KIND_LABEL, beatIssueLabel, resolveSubjectId } from '@/domain/beats'
 import { beatFrames, dialogueFrames, secondsFromFrames } from '@/domain/timing'
 import type { Beat, BeatKind, Entity, ID, ProjectSettings } from '@/domain/types'
+import type { HubBind } from '@/domain/hubJob'
 import { AUTO_KINDS } from '@/domain/types'
 import { sceneGenSizeOf } from '@/domain/refSheet'
 import { useRegistryStore } from '@/stores/registry'
@@ -50,9 +51,26 @@ function sceneImageUrl(): string | null {
 /* 场景图出图尺寸：从项目级单一来源（registry.compose）推导，随版式设置变化。 */
 const sceneGenSize = computed(() => sceneGenSizeOf(registry.compose))
 
+/**
+ * 场景图的落点：写进后台任务记录，跑完由队列直接换掉这一段旧图。
+ * 以前只靠弹窗的「确认使用」本地补写 —— 关掉弹窗 / 刷新就永远丢一张。
+ */
+const sceneTaskBind = computed<HubBind>(() => ({
+  one: {
+    to: 'generatedImage',
+    kind: 'scene',
+    refId: beat.value.id,
+    label: beat.value.title || '场景图'
+  }
+}))
+function onSceneDone(blob: Blob, _prompt?: string, _refs?: ID[], queued = false) {
+  // 队列已接管时不再本地写第二遍；没走队列（远端供应商直连）才补写。
+  if (!queued) void images.attachSceneImage(beat.value.id, blob)
+}
+
 const frames = computed(() => beatFrames(beat.value, props.settings))
 const autoFrames = computed(() => dialogueFrames(beat.value.dialogue, props.settings.fps))
-const issue = computed(() => beatIssueLabel(beat.value))
+const issue = computed(() => beatIssueLabel(beat.value, props.entityById))
 
 const kindOptions = [
   { label: '台词', value: 'dialogue' },
@@ -104,7 +122,7 @@ const sceneIsValid = computed(() => !!sceneEntity.value && sceneEntity.value.typ
 const kindColor = computed(() => BEAT_KIND_COLOR[beat.value.kind as BeatKind] ?? '#6b7280')
 
 const focusName = computed(() => {
-  const id = resolveSubjectId(beat.value)
+  const id = resolveSubjectId(beat.value, props.entityById)
   const e = id ? props.entityById.get(id) : undefined
   return e ? labelOf(e) : '—'
 })
@@ -289,7 +307,7 @@ function resetFrames() {
           <n-input
             size="small"
             :value="beat.direction ?? ''"
-            placeholder="medium shot, slow push in"
+            placeholder="medium shot, eye level"
             @update:value="(v: string) => patch({ direction: v })"
           />
         </div>
@@ -359,7 +377,9 @@ function resetFrames() {
       :base-image-url="sceneImageUrl()"
       :default-size="sceneGenSize"
       :hide-size-selector="true"
-      @done="(blob: Blob) => images.attachSceneImage(beat.id, blob)"
+      :task-bind="sceneTaskBind"
+      task-label="场景图"
+      @done="onSceneDone"
       @update:show="(v: boolean) => { if (!v) sceneModal = false }"
     />
   </div>

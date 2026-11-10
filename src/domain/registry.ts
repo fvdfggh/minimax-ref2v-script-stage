@@ -1,5 +1,5 @@
 import type { Beat, Entity, ID, Lang, ProjectSettings } from './types'
-import { DEFAULT_SETTINGS, isSceneEntity, normalizeEntityType } from './types'
+import { DEFAULT_SETTINGS, isSceneEntity, isVoiceOnly, normalizeEntityType } from './types'
 import { allEntityIdsOf } from './beats'
 import {
   DEFAULT_LANG,
@@ -60,8 +60,10 @@ export interface NumberAssignment {
  * 返回 id -> 编号 的映射，不修改原对象（由调用方写库）。
  */
 export function computeNumbering(entities: Entity[], beats: Beat[]): Map<ID, NumberAssignment> {
-  const scenes = entities.filter(isSceneEntity)
-  const others = entities.filter((e) => !isSceneEntity(e))
+  // 只有声音的主体不进画面、不写 subject_definitions，自然也不占 <Subject N>
+  const visible = entities.filter((e) => !isVoiceOnly(e))
+  const scenes = visible.filter(isSceneEntity)
+  const others = visible.filter((e) => !isSceneEntity(e))
   const speaking = others.filter((e) => e.kind === 'speaking')
   const silent = others.filter((e) => e.kind !== 'speaking')
 
@@ -117,6 +119,10 @@ export function groupEntitiesByLayer(entities: Entity[]): {
 /** 把编号写回实体；仅在发生变化时返回新对象 */
 export function applyNumbering(entities: Entity[], map: Map<ID, NumberAssignment>): Entity[] {
   return entities.map((e) => {
+    if (isVoiceOnly(e)) {
+      if (e.subjectN == null && e.sx == null) return e
+      return { ...e, subjectN: null, sx: null, updatedAt: Date.now() }
+    }
     const a = map.get(e.id)
     if (!a) return e
     if (e.subjectN === a.subjectN && e.sx === a.sx) return e
@@ -128,6 +134,7 @@ export function applyNumbering(entities: Entity[], map: Map<ID, NumberAssignment
 export function numberingIsStale(entities: Entity[], beats: Beat[]): boolean {
   const map = computeNumbering(entities, beats)
   return entities.some((e) => {
+    if (isVoiceOnly(e)) return e.subjectN != null || e.sx != null
     const a = map.get(e.id)
     if (!a) return false
     return e.subjectN !== a.subjectN || e.sx !== a.sx
@@ -197,6 +204,7 @@ export function buildSubjectDefinitions(
   lang: Lang = DEFAULT_LANG
 ): string {
   return [...entitiesInSegment]
+    .filter((e) => !isVoiceOnly(e))
     .sort((a, b) => (a.subjectN ?? 999) - (b.subjectN ?? 999))
     .map((e) => buildSubjectDefinition(e, lang))
     .join('\n')
@@ -224,6 +232,7 @@ export function newEntity(
     sx: patch.sx ?? null,
     pictureN: patch.pictureN ?? null,
     voiceDesc: patch.voiceDesc ?? null,
+    voiceOnly: patch.voiceOnly,
     textDesc: patch.textDesc ?? null,
     note: patch.note,
     createdAt: patch.createdAt ?? ts,

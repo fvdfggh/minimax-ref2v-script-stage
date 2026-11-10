@@ -12,7 +12,7 @@
  * 3. `align` 会改写最终尺寸（向上取整到 32 的倍数），面板要能把这个偏移显示出来。
  */
 import { computed } from 'vue'
-import { NAlert, NButton, NRadioButton, NRadioGroup } from 'naive-ui'
+import { NAlert, NButton, NSelect } from 'naive-ui'
 import ParamField from './ParamField.vue'
 import {
   UPSCALE_MODES,
@@ -21,7 +21,7 @@ import {
   upscaleParamSpecs
 } from '@/domain/workflow'
 import { useLocalStore } from '@/stores/local'
-import type { ParamValue } from '@/domain/workflow'
+import type { ParamSpec, ParamValue } from '@/domain/workflow'
 import InfoTip from '@/components/common/InfoTip.vue'
 
 const props = defineProps<{
@@ -29,6 +29,11 @@ const props = defineProps<{
   baseWidth: number
   baseHeight: number
   present: boolean
+  /**
+   * 参数规格由控制台传入（已经贴过 ComfyUI 的节点定义，`model_name` 等
+   * 下拉候选是当前进程真实的清单）。不传时退回内置那份，供运行页等场景使用。
+   */
+  specs?: ParamSpec[]
 }>()
 
 const emit = defineEmits<{
@@ -38,20 +43,35 @@ const emit = defineEmits<{
 
 const local = useLocalStore()
 
-const specs = upscaleParamSpecs()
+const specs = computed<ParamSpec[]>(() =>
+  props.specs?.length ? props.specs : upscaleParamSpecs()
+)
 
-/** 当前模式下要显示的子参数。 */
+const mode = computed(() => String(props.values.mode ?? 'megapixels'))
+
+/**
+ * 尺寸模式的候选：优先用节点定义给的（ComfyUI 加新模式就自动出现），
+ * 拿不到才用内置表。值必须原样保留 —— `scale by multiplier` 中间是空格。
+ */
+const modeOptions = computed(() => {
+  const spec = specs.value.find((s) => s.key === 'mode')
+  const list = spec?.options?.length ? spec.options : [...UPSCALE_MODES]
+  return list.map((m) => ({ label: UPSCALE_MODE_LABELS[m] ?? m, value: m }))
+})
+
+/** 当前模式下要显示的子参数（四种模式互斥，包括 p 档）。 */
 const modeChild = computed(() => {
-  const mode = String(props.values.mode ?? 'megapixels')
-  if (mode === 'scale by multiplier') return ['scale']
-  if (mode === 'target dimensions') return ['width', 'height']
+  const m = mode.value
+  if (m === 'scale by multiplier') return ['scale']
+  if (m === 'target dimensions') return ['width', 'height']
+  if (m === 'p') return ['p']
   return ['megapixels']
 })
 
 const shownParams = computed(() =>
-  specs.filter((s) => {
+  specs.value.filter((s) => {
     if (s.key === 'mode') return false
-    if (['scale', 'width', 'height', 'megapixels'].includes(s.key)) {
+    if (['scale', 'width', 'height', 'megapixels', 'p'].includes(s.key)) {
       return modeChild.value.includes(s.key)
     }
     return true
@@ -79,16 +99,16 @@ const ratio = computed(() => {
       <InfoTip :width="320" text="导入包含 MiniMaxH3LatentUpscaleModelOpt 的工作流后才会真正生效。" />
     </n-alert>
 
+    <!-- 模式是「多候选取一个」，用选择器而不是并排按钮：四种模式名较长，按钮在窄栏会换行 -->
     <div class="up-mode">
-      <n-radio-group
-        :value="String(values.mode ?? 'megapixels')"
+      <span class="up-mode-label">尺寸模式</span>
+      <n-select
         size="small"
+        style="max-width: 320px"
+        :value="mode"
+        :options="modeOptions"
         @update:value="(v: string) => emit('update', 'mode', v)"
-      >
-        <n-radio-button v-for="m in UPSCALE_MODES" :key="m" :value="m">
-          {{ UPSCALE_MODE_LABELS[m] ?? m }}
-        </n-radio-button>
-      </n-radio-group>
+      />
     </div>
 
     <div class="up-grid">
@@ -128,7 +148,15 @@ const ratio = computed(() => {
 
 <style scoped>
 .up-mode {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   padding: 4px 0 12px;
+}
+.up-mode-label {
+  font-size: 13px;
+  color: var(--text);
+  flex: 0 0 auto;
 }
 .up-grid {
   display: grid;

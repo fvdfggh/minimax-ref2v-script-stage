@@ -21,7 +21,7 @@ import {
 import { computeNumbering, normalizeVoiceDesc, pictureTag, subjectTag, sxTag } from './registry'
 import { entityVoiceDesc, hasCjkOutsideD, isZh, langOf } from './lang'
 import type { Beat, Entity, FieldSchema, ID, Lang, ProjectSettings, SeamAnalysis } from './types'
-import { DEFAULT_SETTINGS, isSceneEntity } from './types'
+import { DEFAULT_SETTINGS, isSceneEntity, isVoiceOnly } from './types'
 
 /* ------------------------------------------------------------------ *
  * 校验引擎 —— 把「检查清单」变成可执行代码
@@ -70,7 +70,12 @@ const REVERSE_PATTERNS = [
 ]
 
 const TIMECODE_RE = /\[Shot\s+\d+\]\s+At\s+\d{2}:\d{2}\.\d{3},/
-const DIALOGUE_RE = /<Subject\s+(\d+)>\s*\(S(\d+)\)\s+says:\s*<d>\[Chinese\][\s\S]*?<\/d>/g
+/** 台词句式：对白 says: / 画外音与内心话 says in an off-screen voiceover: */
+const SAYS_RE = /says(?:\s+in\s+an\s+off-screen\s+voiceover)?:/
+const DIALOGUE_LINE_RE =
+  /<Subject\s+\d+>\s*\(S\d+\)\s+says(?:\s+in\s+an\s+off-screen\s+voiceover)?:\s*<d>/
+const SPEAKER_SAYS_RE = /<Subject\s+(\d+)>\s*\(S(\d+)\)\s+says(?:\s+in\s+an\s+off-screen\s+voiceover)?:/
+const VOICEOVER_SAYS_RE = /says\s+in\s+an\s+off-screen\s+voiceover:/
 
 /* --------------------------- 单段校验 --------------------------- */
 
@@ -185,9 +190,14 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
   const defSubjectNs = new Set<number>()
   for (const m of defs.matchAll(/<Subject\s+(\d+)>/g)) defSubjectNs.add(Number(m[1]))
 
+  /*
+   * 只有声音的主体（旁白）不进画面：它不占 <Subject N>，也不该被要求
+   * 在 subject_definitions 里出现。把它留在出场名单里，这段就永远报
+   * 「实体没有分配 <Subject N>」——那条错对旁白没有意义。
+   */
   const presentEntities = collectEntities(narrativeBeats)
     .map((id) => ctx.entityById.get(id))
-    .filter((e): e is Entity => !!e)
+    .filter((e): e is Entity => !!e && !isVoiceOnly(e))
 
   for (const e of presentEntities) {
     if (e.subjectN == null) {
@@ -275,14 +285,14 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
 
   // --- 台词格式 ---
   const dd = fields.detailed_description ?? ''
-  const dialogueLines = dd.split('\n').filter((l) => l.includes('says:'))
+  const dialogueLines = dd.split('\n').filter((l) => SAYS_RE.test(l))
   for (const line of dialogueLines) {
-    if (!/<Subject\s+\d+>\s*\(S\d+\)\s*says:\s*<d>/.test(line)) {
+    if (!DIALOGUE_LINE_RE.test(line)) {
       issues.push({
         ruleId: 'dialogue:format',
         level: 'error',
         field: 'detailed_description',
-        message: `台词行格式不正确，应为 <Subject N> (Sx) says: <d>...</d> → ${line.slice(0, 60)}`
+        message: `台词行格式不正确，应为 <Subject N> (Sx) says: <d>...</d>（画外音 / 内心话用 says in an off-screen voiceover:）→ ${line.slice(0, 60)}`
       })
     }
     const idx = line.indexOf('<d>')
@@ -298,9 +308,14 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
 
   // --- 谁说话镜头给谁 ---
   for (const line of dialogueLines) {
-    const only = line.match(/Only\s+([^,]+?)\s+is in frame/i)
-    const says = line.match(/<Subject\s+(\d+)>\s*\(S(\d+)\)\s+says:/)
+    const says = line.match(SPEAKER_SAYS_RE)
     if (!says) continue
+    /*
+     * 画外音 / 内心话不要求 Only 说话人：镜头本来就可以给听他说话的人，
+     * 画面里也可以有别人。硬套「谁说话只给谁」会把合法的画外音镜头判成错的。
+     */
+    if (VOICEOVER_SAYS_RE.test(line)) continue
+    const only = line.match(/Only\s+([^,]+?)\s+is in frame/i)
     const speakerN = Number(says[1])
     if (!only) {
       issues.push({
@@ -331,7 +346,7 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
   const legacySeam = (settings.seamPolicy ?? 'guide') === 'legacy'
 
   // --- 预备镜头（legacy）---
-  const speaker = firstSpeakerId(narrativeBeats)
+  const speaker = firstSpeakerId(narrativeBeats, ctx.entityById)
   if (legacySeam && speaker && settings.autoPreshoot) {
     const firstShot = beats[0]
     if (!firstShot || firstShot.kind !== 'preshoot') {
@@ -341,7 +356,7 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
         field: 'detailed_description',
         message: '每段第一个说话镜头前必须有 0.3 秒说话人独占预备镜头'
       })
-    } else if (resolveSubjectId(firstShot) !== speaker) {
+    } else if (resolveSubjectId(firstShot, ctx.entityById) !== speaker) {
       issues.push({
         ruleId: 'shot:preshoot-wrong-subject',
         level: 'error',

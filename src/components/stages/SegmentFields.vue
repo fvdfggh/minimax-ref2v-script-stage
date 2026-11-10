@@ -197,6 +197,8 @@ function syncText(key: string): string {
       return '引用改过：中文和英文都该按新素材重做'
     case 'conflict':
       return '中英两份都改过：去「同步」页定一个方向'
+    case 'kept':
+      return '已确认保留差异：两份不要求一致'
     default:
       return ''
   }

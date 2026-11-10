@@ -33,6 +33,9 @@ describe('单点助手：一拍的镜头 / 画面', () => {
     expect(t).toContain('只写机位语言')
     expect(t).toContain('一次只给一个运镜')
     expect(t).toContain('不写动作、表情、台词')
+    // 默认是固定机位的切镜，运镜只在需要时才加
+    expect(t).toContain('默认固定机位')
+    expect(t).toContain('大多数镜头只写景别与角度')
     // 台词拍要提示用固定机位，避免口型对不上
     expect(t).toContain('口型')
   })

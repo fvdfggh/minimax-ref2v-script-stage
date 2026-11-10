@@ -1,16 +1,16 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 cd /d "%~dp0"
 
 rem ------------------------------------------------------------------
-rem å¯åŠ¨å•å¡æ¨¡å‹å‰ç½®æœåŠ¡ï¼ˆç”Ÿå›¾ / å›¾ç‰‡ç¼–è¾‘ / è¯­éŸ³è®¾è®¡ / è¯­éŸ³åˆæˆ / æ–‡æœ¬ç”Ÿæˆï¼‰
+rem Æô¶¯µ¥¿¨Ä£ĞÍÇ°ÖÃ·şÎñ£¨ÉúÍ¼ / Í¼Æ¬±à¼­ / ÓïÒôÉè¼Æ / ÓïÒôºÏ³É / ÎÄ±¾Éú³É£©
 rem
-rem   start-modelhub.bat                  é»˜è®¤ï¼šGPU 2ï¼Œç«¯å£ 8790
-rem   start-modelhub.bat --gpu 3          æ¢ä¸€å¼ å¡ï¼ˆæ•´ä»½æœåŠ¡åªç”¨è¿™ä¸€å¼ ï¼‰
-rem   start-modelhub.bat --port 8791      æ¢ç«¯å£
+rem   start-modelhub.bat                  Ä¬ÈÏ£ºGPU 2£¬¶Ë¿Ú 8790
+rem   start-modelhub.bat --gpu 3          »»Ò»ÕÅ¿¨£¨Õû·İ·şÎñÖ»ÓÃÕâÒ»ÕÅ£©
+rem   start-modelhub.bat --port 8791      »»¶Ë¿Ú
 rem
-rem å’Œ start-backend.bat ä¸€æ ·ï¼Œä¸èƒ½ç›´æ¥å†™ pythonï¼šWindows ä¸Š PATH é‡Œçš„
-rem python å¯èƒ½æ˜¯ Microsoft Store çš„å­˜æ ¹ï¼Œä¸€è¿è¡Œå°±å¼¹å•†åº—ã€‚
+rem ºÍ start-backend.bat Ò»Ñù£¬²»ÄÜÖ±½ÓĞ´ python£ºWindows ÉÏ PATH ÀïµÄ
+rem python ¿ÉÄÜÊÇ Microsoft Store µÄ´æ¸ù£¬Ò»ÔËĞĞ¾Íµ¯ÉÌµê¡£
 rem ------------------------------------------------------------------
 
 set "PY="
@@ -33,18 +33,39 @@ if not defined PY (
 )
 
 if not defined PY (
-    echo æ²¡æ‰¾åˆ° Pythonã€‚
-    echo è¯·å®‰è£… Minicondaï¼ˆhttps://docs.conda.io/en/latest/miniconda.htmlï¼‰
-    echo æˆ–è€…æŠŠæœ¬æ–‡ä»¶é‡Œçš„  set "PY=..."  æ”¹æˆä½ çš„ python.exe å®Œæ•´è·¯å¾„ã€‚
+    echo Ã»ÕÒµ½ Python¡£
+    echo Çë°²×° Miniconda£¨https://docs.conda.io/en/latest/miniconda.html£©
+    echo »òÕß°Ñ±¾ÎÄ¼şÀïµÄ  set "PY=..."  ¸Ä³ÉÄãµÄ python.exe ÍêÕûÂ·¾¶¡£
     echo.
     pause
     exit /b 1
 )
 
-echo ä½¿ç”¨è§£é‡Šå™¨: %PY%
+rem ÒÑ¾­ÔÚÅÜ¾ÍÏÈÍ£µôÔÙÆğ£º¾ÉÊµÀıÀ­ÆğµÄÄ£ĞÍ×Ó½ø³Ì²»Ò»ÆğÊÕµô»á¼ÌĞøÕ¼ÏÔ´æ
+set "PORT=8790"
+:kh_parse
+if "%~1"=="" goto kh_ready
+if /i "%~1"=="--port" goto kh_take
+shift
+goto kh_parse
+:kh_take
+set "PORT=%~2"
+shift
+shift
+goto kh_parse
+:kh_ready
+call "%~dp0..\scripts\kill-port.bat" %PORT%
+if errorlevel 1 (
+    echo ¶Ë¿Ú %PORT% Í£²»ÏÂÀ´£¬ÏÈÊÖ¶¯´¦ÀíÔÙÊÔ¡£
+    echo.
+    pause
+    exit /b 1
+)
+
+echo Ê¹ÓÃ½âÊÍÆ÷: %PY%
 echo.
 "%PY%" -m modelhub serve %*
 
 echo.
-echo æœåŠ¡å·²é€€å‡ºï¼ˆæœ¬æœåŠ¡æ‹‰èµ·çš„æ¨¡å‹éƒ½å·²å¸è½½ï¼‰ã€‚
+echo ·şÎñÒÑÍË³ö£¨±¾·şÎñÀ­ÆğµÄÄ£ĞÍ¶¼ÒÑĞ¶ÔØ£©¡£
 pause

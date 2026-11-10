@@ -9,6 +9,23 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url))
     }
   },
+  build: {
+    /**
+     * 主包 520KB 里大半是 vue / naive-ui 这些**版本不变**的库。
+     *
+     * 它们和业务代码打进同一个 chunk 时，前端改一行，用户就要重下这半兆；
+     * 拆成 vendor 后浏览器直接命中缓存，只有业务包需要重下。
+     * 这几个包的版本一升，chunk 名里的 hash 自然变，缓存也不会用错。
+     */
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-vue': ['vue', 'vue-router', 'pinia'],
+          'vendor-ui': ['naive-ui']
+        }
+      }
+    }
+  },
   server: {
     port: 5178,
     host: true,

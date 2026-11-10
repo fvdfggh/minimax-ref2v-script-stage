@@ -4,6 +4,7 @@
  * 和工作流控制台的分工：
  *
  *   控制台（stores/workflow.ts）= **节点参数** —— 模型、LoRA、加速、输出、二采放大。
+ *                                交付页的「模型配置」直接编辑同一份模板值。
  *   运行配置（本文件）         = **导演节点的运行旋钮** —— seed / cfg / steps / 采样器
  *                                 / 调度器 / 画布 / 帧率 / 选卡 / 二采开关 / 缓存分集。
  *
@@ -194,6 +195,13 @@ export interface RunConfig {
 
   /** ComfyUI 地址。前端经剧本台后端转发，不受浏览器 CORS / 本机代理影响 */
   baseUrl: string
+  /**
+   * 指向服务清单里的某一台（`domain/comfyServer`）。
+   *
+   * 有了它，换机器只改清单、不动参数；地址以清单为准，这里是老配置的兜底。
+   * 空 = 这条配置自成一体，按自己的 `baseUrl` 走（旧数据就是这个状态）。
+   */
+  serverId?: string
   /** 是否走 /minimax/director_opt/import_pack（否则直接用剧本站生成的 timeline） */
   usePackImport: boolean
 
@@ -286,6 +294,8 @@ export interface RunConfig {
    * 一等公民字段管到的键见 `OWNED_DIRECTOR_KEYS`，这里绝不重复。
    */
   extras: Record<string, unknown>
+  /** 由哪份全局模板套出来的：切模板时复用这一条配置，不每次新建 */
+  templateId?: string
 
   createdAt: number
   updatedAt: number

@@ -10,7 +10,8 @@ export type { Lang }
  *
  * 关键设计：结构锚点在中英两种语言下都保持英文原文 ——
  *   <Subject N> / (Sx) / <Picture N> / <d> / [Shot N] At 00:00.000, /
- *   Only X is in frame. / says: / speaking with / fully_preserved
+ *   Only X is in frame. / says: / says in an off-screen voiceover: /
+ *   lips remain completely closed / speaking with / fully_preserved
  * 本地化阶段只替换「自由描述」，锚点由引擎直接拼装、不经过模型，
  * 因此结构不可能被翻译改坏，校验规则也不必按语言分叉。
  * ------------------------------------------------------------------ */

@@ -9,6 +9,8 @@
 import { describe, expect, it } from 'vitest'
 import { attachmentsOf, packSegmentOf } from './packInput'
 import { comfySegmentClipUrl } from '@/core/comfy'
+import { buildDirectorPack } from './pack'
+import { DEFAULT_SETTINGS } from './types'
 import type { Beat, Entity, FieldSchema } from './types'
 
 const schema: FieldSchema[] = [
@@ -90,6 +92,118 @@ describe('packSegmentOf', () => {
       new Map()
     )
     expect(seg.entities).toEqual([])
+  })
+})
+
+describe('对齐下段：人工焊接优先于接缝自动判定，并驱动 weldSeams', () => {
+  /** 默认接缝判成「不连续」，免得自动判定盖过人工值、把测试看糊 */
+  const src = (patch: Record<string, unknown> = {}) =>
+    ({
+      group: { id: 'g1' },
+      frames: 141,
+      narrativeBeats: [beat()],
+      fields: {},
+      refPrev: false,
+      seam: { continuityFromPrev: false },
+      nextSeam: { continuityToNext: false },
+      ...patch
+    }) as any
+
+  const packOf = (patch: Record<string, unknown> = {}) =>
+    packSegmentOf(src(patch), schema, new Map([['e1', ent('e1')]]))
+
+  it('没手动设过（undefined）：沿用接缝自动判定，老数据打包结果逐字不变', () => {
+    expect(packOf({ nextSeam: { continuityToNext: true } }).continuityToNext).toBe(true)
+    expect(packOf().continuityToNext).toBe(false)
+  })
+
+  it('勾了「对齐下段」：即便接缝判成不连续也强制焊接', () => {
+    expect(
+      packOf({ alignToNext: true, nextSeam: { continuityToNext: false } }).continuityToNext
+    ).toBe(true)
+  })
+
+  it('明确不勾：压过接缝的顺接判定，不写 continuityToNext', () => {
+    expect(
+      packOf({ alignToNext: false, nextSeam: { continuityToNext: true } }).continuityToNext
+    ).toBe(false)
+  })
+
+  it('人工值也压过出片时的冻结判定快照', () => {
+    expect(packOf({ alignToNext: false, continuityToNext: true }).continuityToNext).toBe(false)
+  })
+
+  it('任一段勾了才打开「对齐下段」，只焊勾过的段；段间引导由引用上段单独驱动', () => {
+    // 交付页 / 运行台 / 产物页兜底共用的口径
+    const views = [
+      { alignToNext: undefined },
+      { alignToNext: true },
+      { alignToNext: undefined }
+    ]
+    const weldSeams = views.some((v) => v.alignToNext === true)
+    expect(weldSeams).toBe(true)
+
+    const segments = views.map((v, i) =>
+      packOf({ alignToNext: v.alignToNext, group: { id: `g${i}` } })
+    )
+    const res = buildDirectorPack({
+      settings: DEFAULT_SETTINGS,
+      segments,
+      assets: [],
+      weldSeams
+    })
+    // 这几段都没引用上段 ⇒ 段间引导保持关；焊接只写 continuityToNext
+    expect((res.timeline.output as any).continuityEnabled).toBe(false)
+    expect(
+      (res.timeline.segments as Array<Record<string, any>>).map((s) => s.continuityToNext)
+    ).toEqual([false, true, false])
+
+    // 全没勾：continuityToNext 全 false，导演节点首跑不会因缺首帧缓存中止
+    const none = buildDirectorPack({
+      settings: DEFAULT_SETTINGS,
+      segments: views.map((_, i) =>
+        packOf({ alignToNext: undefined, group: { id: `g${i}` } })
+      ),
+      assets: [],
+      weldSeams: false
+    })
+    expect((none.timeline.output as any).continuityEnabled).toBe(false)
+    expect(
+      (none.timeline.segments as Array<Record<string, any>>).map((s) => s.continuityToNext)
+    ).toEqual([false, false, false])
+
+    // 引用上段才是段间引导的开关：与 weldSeams 无关，且 17k 帧长原样进包
+    const ref = buildDirectorPack({
+      settings: DEFAULT_SETTINGS,
+      segments: [
+        packOf({ group: { id: 'g0' } }),
+        packOf({ group: { id: 'g1' }, refPrev: true, frames: 136 })
+      ],
+      assets: [],
+      weldSeams: false
+    })
+    expect((ref.timeline.output as any).continuityEnabled).toBe(true)
+    const refSegs = ref.timeline.segments as Array<Record<string, any>>
+    expect(refSegs[1].frameCount).toBe(136)
+    expect(refSegs[1].continuityFromPrev).toBe(true)
+
+    /*
+     * weldSeams 是「对齐下段」的全局闸门：一旦有人勾了，没手动设过的段仍按接缝
+     * 自动判定参与。想彻底关掉某一段，要在选择框里勾一次再取消（写入 false）。
+     */
+    const auto = buildDirectorPack({
+      settings: DEFAULT_SETTINGS,
+      segments: [
+        packOf({ group: { id: 'g0' }, nextSeam: { continuityToNext: true } }),
+        packOf({ group: { id: 'g1' }, alignToNext: true }),
+        packOf({ group: { id: 'g2' }, alignToNext: false, nextSeam: { continuityToNext: true } })
+      ],
+      assets: [],
+      weldSeams: true
+    })
+    expect(
+      (auto.timeline.segments as Array<Record<string, any>>).map((s) => s.continuityToNext)
+    ).toEqual([true, true, false])
   })
 })
 

@@ -1,4 +1,5 @@
 import { uid } from '@/core/id'
+import { isVoiceOnly } from './types'
 import type { Beat, Entity, Group, ID } from './types'
 
 /* ------------------------------------------------------------------ *
@@ -40,17 +41,18 @@ export function fingerprint(text: string): string {
  * 改了英文词条而指纹不跟着变，段字段就会悄悄停留在旧词条上。
  */
 /** 一个片段参与指纹的那一行。字段顺序固定 —— 改动会让所有旧指纹失效。 */
-function beatLine(b: Beat): string {
+function beatLine(b: Beat, spec?: HashSpec): string {
+  const en = !spec?.noEnglish
   return [
     b.id,
     b.kind,
     b.title,
-    b.titleEn ?? '',
+    en ? (b.titleEn ?? '') : '',
     b.dialogue ?? '',
     b.direction ?? '',
-    b.directionEn ?? '',
+    en ? (b.directionEn ?? '') : '',
     b.visualDesc ?? '',
-    b.visualDescEn ?? '',
+    en ? (b.visualDescEn ?? '') : '',
     b.sceneId ?? '',
     b.speakerId ?? '',
     b.focusEntityId ?? '',
@@ -69,40 +71,52 @@ function beatLine(b: Beat): string {
  *   1. 口径任何变化都要升 FINGERPRINT_VERSION，并把旧口径留在 HASH_SPECS 里；
  *   2. 比对时新旧口径都算一遍，任一命中就算没过期（legacySegmentSourceHashes）。
  *
- * v2 = 片段全部字段 + 实体（不含服装）        ← 现行
+ * v2 = 片段全部字段 + 实体（不含服装）
  * v3 = 实体加入服装（已废弃）
  *      这三个模型字段写的是「发生了什么 / 听见什么」，跟穿什么无关；
  *      服装只影响派生的画面描述，那一条本来就每次都重算，不需要过期检测。
  *      把服装塞进指纹，只会换来升级期的假过期。
+ * v4 = 排除英文词条（titleEn/directionEn/visualDescEn/nameEn/voiceDescEn/textDescEn）
+ *      LLM 生成段字段基于中文内容，翻译加英文不是"改内容"，不该触发 stale。
+ *      否则：补字段 → 翻译 → hash 变 → stale → 补字段 → …… 死循环。
  * ------------------------------------------------------------------ */
-export const FINGERPRINT_VERSION = 2
+export const FINGERPRINT_VERSION = 4
 
 interface HashSpec {
   /** 实体行是否计入服装（上一版留档，别删） */
   costume: boolean
+  /** v4 起：英文词条不进指纹 */
+  noEnglish?: boolean
 }
 
 const HASH_SPECS: Record<number, HashSpec> = {
   2: { costume: false },
-  3: { costume: true }
+  3: { costume: true },
+  4: { costume: false, noEnglish: true }
 }
 
 /** 一个实体参与指纹的那一行。同上，顺序固定。 */
 function entityLine(e: Entity, spec: HashSpec): string {
+  const en = !spec.noEnglish
   const head = [
     e.id,
     e.name,
-    e.nameEn ?? '',
+    en ? (e.nameEn ?? '') : '',
     e.type,
     e.kind,
     e.voiceDesc ?? '',
-    e.voiceDescEn ?? '',
+    en ? (e.voiceDescEn ?? '') : '',
     e.textDesc ?? '',
-    e.textDescEn ?? ''
+    en ? (e.textDescEn ?? '') : ''
   ]
   // 服装按口径追加：字段顺序即口径，改动必须升版本
-  if (spec.costume) head.push(e.costumeDesc ?? '', e.costumeDescEn ?? '')
+  if (spec.costume) head.push(e.costumeDesc ?? '', en ? (e.costumeDescEn ?? '') : '')
   head.push(String(e.pictureN ?? ''))
+  /*
+   * 旁白开关会改变这一段的输入形态（进不进画面 / 占不占主体位），必须进指纹。
+   * 只在 true 时追加，普通实体那一行逐字节不变，历史 hash 不会集体失效。
+   */
+  if (isVoiceOnly(e)) head.push('voice-only')
   return head.join('\u0001')
 }
 
@@ -147,7 +161,7 @@ function hashLines(parts: string[]): string {
 
 function hashLinesOf(beats: Beat[], entities: Entity[], spec: HashSpec): string[] {
   return [
-    ...beats.map(beatLine),
+    ...beats.map((b) => beatLine(b, spec)),
     ...sourceEntitiesOf(beats, entities).map((e) => entityLine(e, spec))
   ]
 }
@@ -183,7 +197,7 @@ export interface SegmentSourceFingerprint {
 
 export function segmentSourceParts(beats: Beat[], entities: Entity[]): SegmentSourceFingerprint {
   const spec = HASH_SPECS[FINGERPRINT_VERSION]
-  const beatLines = beats.map(beatLine)
+  const beatLines = beats.map((b) => beatLine(b, spec))
   const usedEntities = sourceEntitiesOf(beats, entities)
   const entityLines = usedEntities.map((e) => entityLine(e, spec))
 

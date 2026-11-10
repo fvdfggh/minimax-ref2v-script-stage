@@ -69,6 +69,15 @@ export type ApiNode = {
 
 export type ApiWorkflow = Record<string, ApiNode>
 
+/**
+ * 模板里带的「统一运行参数」快照。
+ *
+ * 字段名与 domain/run.ts 的 RunConfig 完全一致，去掉配置自身的身份字段
+ * （id / name / desc / 时间戳）—— 模板才是身份，运行参数只是它的一组值。
+ * 用 Record 而不是 import RunConfig，是为了不让 workflow 层反向依赖 run 层。
+ */
+export type TemplateConfig = Record<string, unknown>
+
 export interface WorkflowTemplate {
   id: string
   name: string
@@ -77,6 +86,8 @@ export interface WorkflowTemplate {
   values: Record<string, ParamValue>
   /** 导入的 API format 基线；没有它就只能编辑放大节点 */
   api: ApiWorkflow | null
+  /** 统一运行参数（seed / steps / 选卡 / 二采…），和节点参数合成一份完整模板 */
+  config?: TemplateConfig | null
   createdAt: number
   updatedAt: number
 }
@@ -435,11 +446,31 @@ const LABEL_OVERRIDES: Record<string, string> = {
   cfg: 'CFG',
   seed: '种子',
   sampler: '采样器',
+  sampler_name: '采样器',
   scheduler: '调度器',
   filename_prefix: '文件名前缀',
+  attention_backend: 'Star7 加速类型',
   format: '格式',
   codec: '编码',
-  fps: '帧率'
+  fps: '帧率',
+  /* 导演节点（ComfyMiniMaxH3DirectorOpt）里最常改的那批 */
+  task_type: '任务类型',
+  run_model: '运行模型',
+  second_run_model: '二采运行模型',
+  second_sampler: '二采采样器',
+  second_seed: '二采种子',
+  second_only: '只跑二采',
+  pipeline_cards: '流水线选卡',
+  ref_max_size: '参考图最长边',
+  total_frames: '总帧数',
+  frame_rate: '帧率',
+  shift_video: '视频 shift',
+  shift_audio: '音频 shift',
+  use_sigmas: '自定义 sigmas',
+  upscale_model: '二采放大模型',
+  global_prompt: '全局提示词',
+  width: '宽度',
+  height: '高度'
 }
 
 /**
@@ -565,6 +596,229 @@ export function upscaleValuesFromApi(
   }
   return null
 }
+
+/* ------------------------------------------------------------------ *
+ * 三条模型支路（主模型 / 模型 B / 模型 C）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 导演节点上的三个模型口。
+ *
+ * `run_model` 只是"这次用哪一条"，三条支路本身各挂着一整套
+ * loader → LoRA → Star7 分块。所以配模型文件不能按 `MiniMaxH3FP16LoaderStar7#0/1/2`
+ * 硬编码 —— 导出图里节点 id 的顺序和主/B/C 并不一致（实测主=1、C=18、B=22），
+ * 序号一错，"模型 B"就会改到模型 C 上。这里按导演节点的 `model` / `model_b` /
+ * `model_c` 连线往上反查。
+ */
+export const MODEL_PORTS = [
+  { port: 'model', label: '主模型' },
+  { port: 'model_b', label: '模型 B' },
+  { port: 'model_c', label: '模型 C' }
+] as const
+
+export type ModelPort = (typeof MODEL_PORTS)[number]['port']
+
+export interface ModelBranch {
+  port: ModelPort
+  label: string
+  /** `MiniMaxH3FP16LoaderStar7#序号`；支路里没有该节点时为 null */
+  loaderKey: string | null
+  /** `LoraLoaderModelOnly#序号` */
+  loraKey: string | null
+  /** `MiniMaxH3ActivationChunkStar7#序号`（Star7 加速类型挂在这里） */
+  chunkKey: string | null
+}
+
+const MODEL_DIRECTOR_TYPES = ['ComfyMiniMaxH3DirectorOpt', 'MiniMaxH3DirectorOpt']
+
+/** 沿模型连线往上走时可能遇到的节点；只认这些，避免顺着 VAE / CLIP 走偏 */
+const MODEL_CHAIN_TYPES = new Set([
+  'MiniMaxH3FP16LoaderStar7',
+  'LoraLoaderModelOnly',
+  'MiniMaxH3ActivationChunkStar7',
+  'TESpeedMiniMaxH3',
+  'H3MultiGPUPatchModel'
+])
+
+/** node id → `class_type#序号`，序号规则与 :func:`parseApiWorkflow` 完全一致 */
+export function nodeKeysById(api: ApiWorkflow): Map<string, string> {
+  const counters = new Map<string, number>()
+  const out = new Map<string, string>()
+  for (const nodeId of orderedNodeIds(api)) {
+    const type = String(api[nodeId]?.class_type ?? '')
+    if (!type) continue
+    const ordinal = counters.get(type) ?? 0
+    counters.set(type, ordinal + 1)
+    out.set(nodeId, `${type}#${ordinal}`)
+  }
+  return out
+}
+
+/** 取节点自己的上游 MODEL 连线（`inputs.model` 优先，其次任一模型链上的连线） */
+function modelUpstream(api: ApiWorkflow, node: ApiNode | undefined): unknown {
+  let fallback: unknown
+  for (const [key, value] of Object.entries(node?.inputs ?? {})) {
+    if (!isLink(value)) continue
+    const upType = String(api[(value as [string, number])[0]]?.class_type ?? '')
+    if (key === 'model' || MODEL_CHAIN_TYPES.has(upType)) return value
+    if (fallback === undefined) fallback = value
+  }
+  return fallback
+}
+
+/** 找导演节点：顺序口径与 nodeKeysById / parseApiWorkflow 一致 */
+function directorNodeId(api: ApiWorkflow): string | undefined {
+  return orderedNodeIds(api).find((id) => {
+    const t = api[id]?.class_type
+    return typeof t === 'string' && MODEL_DIRECTOR_TYPES.includes(t)
+  })
+}
+
+/**
+ * 沿导演节点的一个模型口走一遍，记下整条链上的节点与三类核心节点。
+ *
+ * `modelBranchesOf`（交付页配模型文件）和 `groupNodesByBranch`（控制台分模块）
+ * 共用这一份走法 —— 两边必须认同一条链，否则控制台里的「模型 B」和交付页改的
+ * 就不是同一个 loader。
+ *
+ * 走法：沿着 `model` 连线一层层往上游，最近的同类型节点算这条支路的。同一类
+ * 节点串了两个时取离导演节点最近的那个 —— 那才是决定最终权重的那个。
+ */
+function walkModelPort(
+  api: ApiWorkflow,
+  directorId: string | undefined,
+  port: ModelPort,
+  keys: Map<string, string>
+): { ids: string[]; branch: ModelBranch } {
+  const label = MODEL_PORTS.find((p) => p.port === port)?.label ?? port
+  const branch: ModelBranch = { port, label, loaderKey: null, loraKey: null, chunkKey: null }
+  const ids: string[] = []
+  if (!directorId) return { ids, branch }
+
+  let link: unknown = (api[directorId].inputs ?? {})[port]
+  const seen = new Set<string>()
+  while (isLink(link)) {
+    const id = (link as [string, number])[0]
+    if (seen.has(id)) break
+    seen.add(id)
+    ids.push(id)
+    const node = api[id]
+    const type = String(node?.class_type ?? '')
+    if (type === 'MiniMaxH3ActivationChunkStar7' && !branch.chunkKey) {
+      branch.chunkKey = keys.get(id) ?? null
+    } else if (type === 'LoraLoaderModelOnly' && !branch.loraKey) {
+      branch.loraKey = keys.get(id) ?? null
+    } else if (type === 'MiniMaxH3FP16LoaderStar7') {
+      branch.loaderKey = keys.get(id) ?? null
+      break
+    }
+    link = modelUpstream(api, node)
+  }
+  return { ids, branch }
+}
+
+/** 从导演节点的三个模型口反查每条支路上的 loader / LoRA / Star7 分块。 */
+export function modelBranchesOf(api: ApiWorkflow): ModelBranch[] {
+  const keys = nodeKeysById(api)
+  const directorId = directorNodeId(api)
+  return MODEL_PORTS.map(({ port }) => walkModelPort(api, directorId, port, keys).branch)
+}
+
+export interface BranchNodeSection {
+  port: ModelPort
+  label: string
+  /** 这一路的核心节点（模型文件 / LoRA / Star7 各挂在哪） */
+  branch: ModelBranch
+  /** 链上的节点卡片，按离导演节点由近到远排 */
+  nodes: NodeSpec[]
+}
+
+export interface BranchNodeLayout {
+  sections: BranchNodeSection[]
+  /** 不接在任何一个模型口上的节点（CLIP / VAE、采样、输出、预览…） */
+  shared: NodeSpec[]
+}
+
+/**
+ * 把参数表节点按导演节点的三个模型口分模块，供工作流控制台用。
+ *
+ * 以前控制台只按功能类别分（模型 / LoRA / 加速…），三条支路各自的 loader、
+ * LoRA、Star7 全混在一起，看不出哪个属于主模型、哪个属于 B / C。这里按
+ * `model` / `model_b` / `model_c` 的连线反查，不按 `类型#序号` 硬编码 ——
+ * 导出图里节点顺序和主/B/C 对不上（实测主=1、C=18、B=22）。
+ *
+ * 返回 null = 这份图认不出模型支路（没导入 / 没有导演节点 / 三个口都没接线），
+ * 调用方应退回按功能分组，而不是摆三个空模块。
+ */
+export function groupNodesByBranch(
+  api: ApiWorkflow | null | undefined,
+  nodes: NodeSpec[]
+): BranchNodeLayout | null {
+  if (!api) return null
+  const directorId = directorNodeId(api)
+  if (!directorId) return null
+
+  const keys = nodeKeysById(api)
+  const walks = MODEL_PORTS.map(({ port }) => walkModelPort(api, directorId, port, keys))
+  if (!walks.some((w) => w.ids.length)) return null
+
+  /** 节点 key → 独占它的支路；被两条以上支路共用时记 null */
+  const owner = new Map<string, ModelPort | null>()
+  for (const w of walks) {
+    for (const id of w.ids) {
+      const key = keys.get(id)
+      if (!key) continue
+      if (!owner.has(key)) owner.set(key, w.branch.port)
+      else if (owner.get(key) !== w.branch.port) owner.set(key, null)
+    }
+  }
+
+  const byKey = new Map(nodes.map((n) => [n.key, n]))
+  const sections: BranchNodeSection[] = walks.map((w) => ({
+    port: w.branch.port,
+    label: w.branch.label,
+    branch: w.branch,
+    nodes: w.ids
+      .map((id) => keys.get(id) ?? '')
+      .filter((key) => key && owner.get(key) === w.branch.port)
+      .map((key) => byKey.get(key))
+      .filter((n): n is NodeSpec => !!n)
+  }))
+
+  // 共用的 loader 两条支路都不独占，统一落到「通用」，不让同一张卡片出现两次。
+  const inBranch = new Set(sections.flatMap((s) => s.nodes.map((n) => n.key)))
+  return { sections, shared: nodes.filter((n) => !inBranch.has(n.key)) }
+}
+
+/**
+ * Star7 分块节点的 `attention_backend` 候选。
+ *
+ * 抄自节点源码 `minimax-h3-chunk-star7/nodes.py:_attention_backend_choices()`
+ * （顺序也一致）。这只是兜底：ComfyUI 活着时由 schema store 的 object_info
+ * 覆盖 —— 节点升级后新增的模式不会漏。
+ */
+export const STAR7_ATTENTION_BACKENDS = [
+  'existing',
+  'comfy_kitchen_int8',
+  'sla_sm75_qk_int8_pv_fp16',
+  'sla_sm75_all_int8',
+  'sol_sm75_all_int8',
+  'sol_sm75_all_int8_local',
+  'vsa_sm75',
+  'hybrid_sm75_ck_sla_all_int8',
+  'hybrid_sm75_ck_sol_all_int8',
+  'hybrid_sm75_ck_vsa',
+  'sla_sm80+_qk_int8_pv_bf16',
+  'sla_sm80+_all_int8',
+  'sol_sm80+_bf16_official',
+  'sol_sm80+_all_int8',
+  'vsa_sm80+',
+  'hybrid_sm80+_ck_sla_all_int8',
+  'hybrid_sm80+_ck_sol_all_int8',
+  'hybrid_sm80+_ck_sla_qk_int8_pv_bf16',
+  'hybrid_sm80+_ck_sol_bf16_official',
+  'hybrid_sm80+_ck_vsa'
+]
 
 /**
  * 把模板值写回 API 工作流（深拷贝，不改原对象）。

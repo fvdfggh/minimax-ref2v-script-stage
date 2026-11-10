@@ -1,21 +1,19 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { NAlert, NButton, NInput, NModal, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
+import { NAlert, NButton, NInput, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
 import { useAssemblyStore, type SegmentView } from '@/stores/assembly'
-import { usePipelineStore, type SegmentLocalizeTask } from '@/stores/pipeline'
+import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
 import { useGateStore } from '@/stores/gate'
 import SectionNav, { type SectionNavItem } from '@/components/SectionNav.vue'
 import StageAdvice from '@/components/StageAdvice.vue'
-import DetailModal from '@/components/DetailModal.vue'
-import FieldRow from '@/components/FieldRow.vue'
 import { hasCjkOutsideD } from '@/domain/lang'
-import { useWorkLanguage } from '@/composables/useWorkLanguage'
-import { fieldName } from '@/domain/fieldLabels'
-import type { Beat, Entity, ID } from '@/domain/types'
+import { fieldLabel } from '@/domain/fieldLabels'
+import { localizeNeed, needLabel, type LocalizeNeed } from '@/domain/localizeFields'
+import type { Beat, Entity, FieldSchema, ID } from '@/domain/types'
 import InfoTip from '@/components/common/InfoTip.vue'
 
 const project = useProjectStore()
@@ -27,35 +25,11 @@ const provider = useProviderStore()
 const gate = useGateStore()
 const message = useMessage()
 
-const concurrency = ref(2)
 const busy = ref(false)
 const showGlossary = ref(true)
-const expanded = ref<ID | null>(null)
-const failed = ref<Record<string, string>>({})
-
-/**
- * 通用确认框（Promise 化）：runAll 流程中途也能停下来等用户决定，
- * 而不是静默抹掉手工改过的内容。
- */
-const confirmState = ref<{ message: string; resolve: (ok: boolean) => void } | null>(null)
-
-function confirmAction(message: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    confirmState.value = { message, resolve }
-  })
-}
-
-function onConfirm(ok: boolean) {
-  const st = confirmState.value
-  confirmState.value = null
-  st?.resolve(ok)
-}
 
 const settings = computed(() => project.settings)
 const schema = computed(() => project.fieldSchema)
-const llmFields = computed(() => schema.value.filter((f) => f.source === 'llm'))
-const derivedKeys = computed(() => schema.value.filter((f) => f.source === 'derived').map((f) => f.key))
-const finalMode = computed(() => settings.value.workLanguage === 'en')
 
 const views = computed<SegmentView[]>(() => {
   const asm = assembly.current
@@ -70,17 +44,198 @@ const views = computed<SegmentView[]>(() => {
   )
 })
 
-/* --------------------------- 词条进度 --------------------------- */
+/* --------------------------- 段字段 --------------------------- */
 
 /*
- * 切回中文工作稿：已经译成英文的模型字段不会自己变回中文 ——
- * 「英语那一侧有内容、中文那一侧是空的」必须先回写，否则切过去还是英文。
+ * ③ 缝合完会把每段的模型字段补出来（summary / 声景 / 配乐…），
+ * 这些字段是中文底稿，英文要在这里补 —— 以前这一页只有词条表，
+ * 缝合后补出来的字段就卡在中文，得去 ⑤ 一格一格点「AI 写」。
  */
-const {
-  gapCount: enOnlyCount,
-  gapLabelText: enOnlyText,
-  backToChinese: switchToChinese
-} = useWorkLanguage(views)
+
+const llmFields = computed(() => schema.value.filter((f) => f.source === 'llm'))
+
+interface SegRow {
+  v: SegmentView
+  segNo: number
+  title: string
+  rows: Array<{ f: FieldSchema; zh: string; en: string; need: LocalizeNeed }>
+  /** 中文还没补的字段名（③ 的事） */
+  missingZh: string[]
+  /** 这一段还要翻几项 */
+  todo: number
+  /** 引用的片段/主体改过：英文算不上对齐，得去「同步」按新素材重做 */
+  srcStale: boolean
+}
+
+const segRows = computed<SegRow[]>(() =>
+  views.value.map((v, i) => {
+    const rows = llmFields.value
+      .map((f) => ({
+        f,
+        zh: (v.fields[f.key] ?? '').trim(),
+        en: (v.fieldsEn[f.key] ?? '').trim(),
+        need: localizeNeed(v.fields[f.key], v.fieldsEn[f.key], v.fieldSync[f.key])
+      }))
+      .filter((r) => r.zh)
+    return {
+      v,
+      segNo: i + 1,
+      title: v.narrativeBeats[0]?.title || v.beats[0]?.title || '（未命名）',
+      rows,
+      missingZh: llmFields.value
+        .filter((f) => !(v.fields[f.key] ?? '').trim())
+        .map((f) => fieldLabel(f)),
+      todo: rows.filter((r) => r.need).length,
+      // 有英文但引用变了：两侧都得按新素材重做，不归这一页管
+      srcStale: rows.some((r) => r.en && v.fieldSync[r.f.key] === 'src-newer')
+    }
+  })
+)
+
+const segTodo = computed(() => segRows.value.filter((s) => s.todo))
+const segTodoFields = computed(() => segTodo.value.reduce((n, s) => n + s.todo, 0))
+const segWithZh = computed(() => segRows.value.filter((s) => s.rows.length).length)
+
+/** 勾选整段：模型按段调用，选段就是选那次请求 */
+const pickedSegs = ref<Set<ID>>(new Set())
+const pickedSegCount = computed(() => pickedSegs.value.size)
+
+function toggleSegPick(id: ID, on: boolean) {
+  const set = new Set(pickedSegs.value)
+  if (on) set.add(id)
+  else set.delete(id)
+  pickedSegs.value = set
+}
+
+function pickSegTodo() {
+  pickedSegs.value = new Set(segTodo.value.map((s) => s.v.group.id))
+  if (!pickedSegCount.value) message.info('段字段都已经有英文了')
+}
+
+function clearSegPicks() {
+  pickedSegs.value = new Set()
+}
+
+/** 中英译名对照表：中文名 → 英文名 */
+function entityNameMap(): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const e of registry.entities) {
+    if (e.nameEn?.trim()) out[e.name] = e.nameEn.trim()
+  }
+  return out
+}
+
+/** 这一段还没翻的模型字段 */
+function todoFieldsOf(v: SegmentView): FieldSchema[] {
+  return llmFields.value.filter((f) => localizeNeed(v.fields[f.key], v.fieldsEn[f.key], v.fieldSync[f.key]))
+}
+
+/** summary 有独立写入位，和 StageSync 保持同一口径 */
+async function writeEn(pid: ID, groupId: ID, fields: Record<string, string>) {
+  const summary = fields.summary
+  const rest: Record<string, string> = { ...fields }
+  delete rest.summary
+  if (summary) await assembly.setSummary(pid, groupId, summary, 'en', 'ai')
+  if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, 'en', 'ai')
+}
+
+function pickFilled(fields: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(fields)) if ((v ?? '').trim()) out[k] = v
+  return out
+}
+
+/** 模型返回的英文落库，并记下"这一格已对齐"：否则同步页会把它当成英文单方面改过 */
+async function applyTranslated(groupId: ID, fields: Record<string, string>): Promise<number> {
+  const pid = project.currentId
+  const v = views.value.find((x) => x.group.id === groupId)
+  if (!pid || !v) return 0
+  const got = pickFilled(fields)
+  const keys = Object.keys(got)
+  if (!keys.length) return 0
+  await writeEn(pid, groupId, got)
+  await assembly.markSynced(pid, groupId, v.hash, keys)
+  return keys.length
+}
+
+/** 把若干段一次性交给模型；返回成功段数 / 失败段数 / 实际写入项数 */
+async function runSegTasks(segs: SegRow[]) {
+  const targets = segs.filter((s) => s.todo)
+  if (!targets.length) return { ok: 0, failed: 0, written: 0 }
+  let written = 0
+  const tasks = targets.map((s) => ({
+    id: s.v.group.id,
+    // 只把这几个字段交给模型：已经有英文的字段不重写，免得洗掉手调过的译文
+    schema: todoFieldsOf(s.v),
+    beats: s.v.beats,
+    entities: registry.entities,
+    // 完整中文稿作为上下文，但输出只会收 schema 里那几个字段
+    fields: { ...s.v.fields },
+    index: s.segNo - 1,
+    total: views.value.length,
+    frames: s.v.frames,
+    direction: 'zh2en' as const
+  }))
+  const res = await pipeline.localizeSegments(
+    tasks,
+    settings.value,
+    entityNameMap(),
+    async (id, fields) => {
+      written += await applyTranslated(id, fields)
+    }
+  )
+  return { ...res, written }
+}
+
+async function translateSegs(segs: SegRow[]) {
+  if (!provider.ready) {
+    message.warning('请先在模型设置里配置好供应商')
+    return
+  }
+  if (!segs.some((s) => s.todo)) {
+    message.info('所选段的字段都已经有英文了')
+    return
+  }
+  busy.value = true
+  try {
+    const r = await runSegTasks(segs)
+    if (r.failed) {
+      message.warning(`成功 ${r.ok} 段、失败 ${r.failed} 段；已写入 ${r.written} 项字段`)
+    } else {
+      message.success(`已翻译 ${r.ok} 段，共 ${r.written} 项字段`)
+    }
+    clearSegPicks()
+  } catch (e) {
+    message.error((e as Error).message)
+  } finally {
+    busy.value = false
+  }
+}
+
+function translateOneSeg(s: SegRow) {
+  void translateSegs([s])
+}
+
+function translatePickedSegs() {
+  const picked = segRows.value.filter((s) => pickedSegs.value.has(s.v.group.id))
+  void translateSegs(picked)
+}
+
+/** 手改英文：先落库；失焦再记对齐，避免每敲一个字都写一次基线 */
+async function editSegEn(s: SegRow, key: string, value: string) {
+  const pid = project.currentId
+  if (!pid) return
+  await assembly.setField(pid, s.v.group.id, key, value, 'en', 'user')
+}
+
+async function commitSegEn(s: SegRow, key: string) {
+  const pid = project.currentId
+  const v = views.value.find((x) => x.group.id === s.v.group.id)
+  if (!pid || !v || !(v.fieldsEn[key] ?? '').trim()) return
+  await assembly.markSynced(pid, s.v.group.id, v.hash, [key])
+}
+
+/* --------------------------- 词条进度 --------------------------- */
 
 function beatNeeds(b: Beat): boolean {
   if (!b.titleEn) return true
@@ -121,63 +276,20 @@ const glossaryStats = computed(() => {
   return { total, todo, done: total - todo }
 })
 
-/* --------------------------- 段字段进度 --------------------------- */
-
-/**
- * 该段还有哪些模型字段没英文化。
- *
- * ★ 判断依据是英文那一份空不空，而不是"中文里还有没有中文"——
- *   中文稿本来就该是中文，拿它当进度会永远显示"没翻"。
- */
-function pendingFields(v: SegmentView): string[] {
-  return llmFields.value
-    .map((f) => f.key)
-    .filter((k) => (v.fields[k] ?? '').trim() && !(v.fieldsEn[k] ?? '').trim())
-}
-
-/** 英文稿里仍残留中文的字段（<d> 之外）：翻译没翻干净 */
-function residualFields(v: SegmentView): string[] {
-  return schema.value
-    .map((f) => f.key)
-    .filter((k) => hasCjkOutsideD(v.fieldsEn[k] || v.fields[k]))
-}
-
-/** 弹窗正在对照的那一段 */
-const detailView = computed<SegmentView | null>(() => {
-  if (!expanded.value) return null
-  return views.value.find((v) => v.group.id === expanded.value) ?? null
-})
-
-const detailIndex = computed(() => {
-  if (!expanded.value) return 0
-  return views.value.findIndex((v) => v.group.id === expanded.value)
-})
-
-/** 弹窗开关。复用 expanded——非空即打开，关闭时清空。 */
-const detailOpen = computed({
-  get: () => expanded.value !== null,
-  set: (v: boolean) => {
-    if (!v) expanded.value = null
-  }
-})
-
-const segStats = computed(() => {
-  let done = 0
-  let todo = 0
-  for (const v of views.value) {
-    if (pendingFields(v).length) todo++
-    else done++
-  }
-  return { done, todo, total: views.value.length }
-})
-
 const progressPercent = computed(() => {
-  const total = glossaryStats.value.total + segStats.value.total
+  const total = glossaryStats.value.total
   if (!total) return 0
-  return Math.round(((glossaryStats.value.done + segStats.value.done) / total) * 100)
+  return Math.round((glossaryStats.value.done / total) * 100)
 })
 
-/** 侧边目录：词条表三大块 + 逐段定位 */
+/** 英文字段是否有问题：为空或残留中文 */
+function enFieldIssue(val: string | null | undefined): boolean {
+  if (!val?.trim()) return true
+  if (hasCjkOutsideD(val)) return true
+  return false
+}
+
+/** 侧边目录：词条表两大块 */
 const navItems = computed<SectionNavItem[]>(() => {
   const out: SectionNavItem[] = []
   if (showGlossary.value) {
@@ -188,21 +300,79 @@ const navItems = computed<SectionNavItem[]>(() => {
   } else {
     out.push({ id: 'lo-glossary', label: '词条表（已收起）' })
   }
-  const todo = segStats.value.todo
-  out.push({ id: 'lo-seg-head', label: '段字段', hint: todo ? `${todo}段待翻` : '完成', tone: todo ? 'warn' : 'ok' })
-  views.value.forEach((v, i) => {
-    const pending = pendingFields(v).length
-    out.push({
-      id: `lo-g-${v.group.id}`,
-      label: `seg${String(i + 1).padStart(2, '0')}`,
-      hint: failed.value[v.group.id] ? '失败' : pending ? `缺${pending}` : '已英文化',
-      tone: failed.value[v.group.id] ? 'err' : pending ? 'warn' : 'ok'
-    })
+  out.push({
+    id: 'lo-segs',
+    label: '段字段 · 中英',
+    hint: segTodoFields.value ? `${segTodoFields.value} 待翻` : segWithZh.value ? '完成' : '无',
+    tone: segTodoFields.value ? 'warn' : 'ok'
   })
   return out
 })
 
+/* --------------------------- 勾选翻译 --------------------------- */
+
+/*
+ * 词条是逐条落库的，所以也可以逐条翻：只把勾中的那几行发给模型。
+ * 改一两个译名、补几条漏翻的，不必把整张表再跑一遍（那是一堆批次）。
+ */
+const pickedEntities = ref<Set<ID>>(new Set())
+const pickedBeats = ref<Set<ID>>(new Set())
+const pickedCount = computed(() => pickedEntities.value.size + pickedBeats.value.size)
+
+function toggleEntityPick(id: ID, on: boolean) {
+  const set = new Set(pickedEntities.value)
+  if (on) set.add(id)
+  else set.delete(id)
+  pickedEntities.value = set
+}
+
+function toggleBeatPick(id: ID, on: boolean) {
+  const set = new Set(pickedBeats.value)
+  if (on) set.add(id)
+  else set.delete(id)
+  pickedBeats.value = set
+}
+
+/** 把还没翻的实体与片段一次勾上 */
+function pickPending() {
+  pickedEntities.value = new Set(pendingEntities.value.map((e) => e.id))
+  pickedBeats.value = new Set(pendingBeats.value.map((b) => b.id))
+  if (!pickedCount.value) message.info('所有词条都已翻译')
+}
+
+function clearPicks() {
+  pickedEntities.value = new Set()
+  pickedBeats.value = new Set()
+}
+
 /* --------------------------- 动作 --------------------------- */
+
+/** 把模型返回的词条落库：整表翻译、单条翻译共用同一条写入路径 */
+async function translate(bs: Beat[], es: Entity[]) {
+  const res = await pipeline.runGlossary(bs, es, settings.value)
+  if (res.beats.length) {
+    await beats.patchBeats(
+      res.beats.map((b) => ({
+        id: b.id,
+        patch: { titleEn: b.title || undefined, directionEn: b.direction || undefined, visualDescEn: b.visualDesc || undefined }
+      }))
+    )
+  }
+  if (res.entities.length) {
+    await registry.patchEntities(
+      res.entities.map((e) => ({
+        id: e.id,
+        patch: {
+          nameEn: e.name || undefined,
+          voiceDescEn: e.voiceDesc || undefined,
+          textDescEn: e.textDesc || undefined,
+          costumeDescEn: e.costumeDesc || undefined
+        }
+      }))
+    )
+  }
+  return { beats: res.beats.length, entities: res.entities.length }
+}
 
 async function localizeGlossary() {
   if (!provider.ready) {
@@ -215,29 +385,8 @@ async function localizeGlossary() {
   }
   busy.value = true
   try {
-    const res = await pipeline.runGlossary(pendingBeats.value, pendingEntities.value, settings.value)
-    if (res.beats.length) {
-      await beats.patchBeats(
-        res.beats.map((b) => ({
-          id: b.id,
-          patch: { titleEn: b.title || undefined, directionEn: b.direction || undefined, visualDescEn: b.visualDesc || undefined }
-        }))
-      )
-    }
-    if (res.entities.length) {
-      await registry.patchEntities(
-        res.entities.map((e) => ({
-          id: e.id,
-          patch: {
-            nameEn: e.name || undefined,
-            voiceDescEn: e.voiceDesc || undefined,
-            textDescEn: e.textDesc || undefined,
-            costumeDescEn: e.costumeDesc || undefined
-          }
-        }))
-      )
-    }
-    message.success(`词条已翻译：实体 ${res.entities.length} 条、片段 ${res.beats.length} 条`)
+    const n = await translate(pendingBeats.value, pendingEntities.value)
+    message.success(`词条已翻译：实体 ${n.entities} 条、片段 ${n.beats} 条`)
   } catch (e) {
     message.error((e as Error).message)
   } finally {
@@ -245,172 +394,31 @@ async function localizeGlossary() {
   }
 }
 
-function tasksFor(targets: SegmentView[]): SegmentLocalizeTask[] {
-  const nameMap: Record<string, string> = {}
-  for (const e of registry.entities) {
-    if (e.nameEn?.trim()) nameMap[e.name] = e.nameEn.trim()
-  }
-  return targets.map((v) => ({
-    id: v.group.id,
-    schema: schema.value,
-    beats: v.beats,
-    entities: registry.entities,
-    fields: { ...v.fields },
-    index: views.value.findIndex((x) => x.group.id === v.group.id),
-    total: views.value.length,
-    frames: v.frames
-  }))
-}
-
-function entityNameMap(): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const e of registry.entities) {
-    if (e.nameEn?.trim()) out[e.name] = e.nameEn.trim()
-  }
-  return out
-}
-
-/**
- * 本地化的产物写进英文那一份。
- *
- * ★ 必须显式传 'en'：默认语言是中文，漏传就会把刚翻译好的英文
- *   写回中文侧，等于又走了一遍"覆盖中文"的老路。
- */
-async function writeBack(groupId: ID, fields: Record<string, string>) {
-  const pid = project.currentId
-  if (!pid || !Object.keys(fields).length) return
-  const summary = fields.summary
-  const rest: Record<string, string> = { ...fields }
-  delete rest.summary
-  if (summary) await assembly.setSummary(pid, groupId, summary, 'en')
-  if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, 'en')
-
-  // 英文段字段也是"基于某份内容"生成的，同样要记指纹
-  const v = views.value.find((x) => x.group.id === groupId)
-  if (v) {
-    await assembly.markGenerated(pid, groupId, v.beats, registry.entities, v.frames)
-    /*
-     * ★ 记下"刚对齐过"。
-     *   没有这条基线，中英两份的修改时间必然不同（一个先写一个后写），
-     *   下一次打开页面就会互相判成"对方落后了"，整页红点 —— 而实际上刚翻完。
-     */
-    await assembly.markSynced(pid, groupId, v.hash)
-  }
-}
-
-async function localizeSegments(targets: SegmentView[], label: string) {
+/** 只翻勾中的行；做完清掉勾选，避免再点一次重复花钱 */
+async function translateSelected() {
   if (!provider.ready) {
     message.warning('请先在模型设置里配置好供应商')
     return
   }
-  if (!targets.length) {
-    message.info('没有需要本地化的段')
+  const bs = beats.ordered.filter((b) => pickedBeats.value.has(b.id))
+  const es = registry.sortedEntities.filter((e) => pickedEntities.value.has(e.id))
+  if (!bs.length && !es.length) {
+    message.info('先勾选要翻译的词条')
     return
   }
-  if (!llmFields.value.length) {
-    message.warning('当前字段配置里没有「模型生成」类型的字段，无需逐段翻译')
-    return
-  }
-  failed.value = {}
   busy.value = true
   try {
-    const res = await pipeline.localizeSegments(
-      tasksFor(targets),
-      settings.value,
-      entityNameMap(),
-      async (taskId, fields, err) => {
-        if (err) {
-          failed.value = { ...failed.value, [taskId]: err }
-          return
-        }
-        await writeBack(taskId, fields)
-      },
-      concurrency.value
-    )
-    if (res.failed) message.warning(`${label}：成功 ${res.ok} 段，失败 ${res.failed} 段`)
-    else message.success(`${label}：${res.ok} 段已转为英文`)
+    const n = await translate(bs, es)
+    message.success(`已翻译：实体 ${n.entities} 条、片段 ${n.beats} 条`)
+    clearPicks()
+  } catch (e) {
+    message.error((e as Error).message)
   } finally {
     busy.value = false
   }
 }
 
-/**
- * 切到英文终稿：清掉被锁定的派生字段，让引擎用英文词条重新渲染。
- * 但「手改锁定」过的派生字段是人工成果，切换会直接抹掉 —— 先确认。
- */
-async function applyEnglish() {
-  const pid = project.currentId
-  if (!pid) return
-
-  const locked = views.value
-    .map((v) => ({
-      index: views.value.findIndex((x) => x.group.id === v.group.id) + 1,
-      keys: assembly.lockedKeys(v.group.id).filter((k) => derivedKeys.value.includes(k))
-    }))
-    .filter((x) => x.keys.length)
-
-  if (locked.length) {
-    const detail = locked
-      .slice(0, 5)
-      .map((x) => `seg${String(x.index).padStart(2, '0')}（${x.keys.join('/')}）`)
-      .join('，')
-    const ok = await confirmAction(
-      `${locked.length} 段存在「手改锁定」的派生字段（${detail}${locked.length > 5 ? '…' : ''}）。` +
-        '切换到英文终稿会清空这些锁定，由引擎用英文词条重新渲染，手工改动不会保留。' +
-        '要继续吗？（想保留就先切回自动或手动备份这些字段）'
-    )
-    if (!ok) {
-      message.warning('已取消切换，手工锁定的字段保持不变')
-      return
-    }
-  }
-
-  const keys = derivedKeys.value
-  if (keys.length) {
-    for (const v of views.value) await assembly.clearFields(pid, v.group.id, keys)
-  }
-  await project.updateSettings({ workLanguage: 'en' })
-  message.success('已切换到英文终稿：派生字段由引擎用英文词条重新生成')
-}
-
-/**
- * 切回中文工作稿：英文词条保留，随时可再切回来。
- *
- * ★ 已经译成英文的模型字段（summary / overall_soundscape / non_diegetic_music）
- * 不会跟着回来 —— 界面切到中文，它们还是英文。所以这里先把「只有英文」的项数
- * 摆出来问一句：要顺手回写中文，还是只切语言。
- */
-async function backToChinese() {
-  if (!enOnlyCount.value) {
-    await switchToChinese()
-    message.info('已切回中文工作稿（英文那份保留，随时可再切回来）')
-    return
-  }
-  const ok = await confirmAction(
-    `有 ${enOnlyCount.value} 项模型字段只有英文（${enOnlyText.value}）。\n` +
-      '点「确定」＝ 切回中文，并让模型把它们回写成中文；\n' +
-      '点「取消」＝ 只切语言开关，这几项仍然是英文。'
-  )
-  if (ok && !provider.ready) {
-    message.warning('回写中文要调模型，请先在模型设置里配好供应商')
-    return
-  }
-  busy.value = true
-  try {
-    const res = await switchToChinese({ writeBack: ok })
-    if (res.failed.length) {
-      message.warning(`已切回中文，但有 ${res.failed.length} 段没回写成功：${res.failed[0]}`)
-    } else if (ok) {
-      message.success(`已切回中文工作稿，并回写 ${res.translated} 项字段`)
-    } else {
-      message.info('已切回中文工作稿（已经译成英文的模型字段保持英文）')
-    }
-  } finally {
-    busy.value = false
-  }
-}
-
-/** 一键本地化：词条 → 段字段 → 切换英文模式 */
+/** 一键本地化：先把词条表翻成英文，再把缝合后补出来的段字段逐段译成英文 */
 async function runAll() {
   // ④ 还有字段空缺 / 过期内容时，翻译的是一份残缺稿，翻完还得再翻一遍
   if (!gate.gates.complete.passed) {
@@ -423,54 +431,26 @@ async function runAll() {
   }
   busy.value = true
   try {
+    let words = { beats: 0, entities: 0 }
     if (glossaryStats.value.todo) {
-      const res = await pipeline.runGlossary(pendingBeats.value, pendingEntities.value, settings.value)
-      if (res.beats.length) {
-        await beats.patchBeats(
-          res.beats.map((b) => ({
-            id: b.id,
-            patch: {
-              titleEn: b.title || undefined,
-              directionEn: b.direction || undefined,
-              visualDescEn: b.visualDesc || undefined
-            }
-          }))
-        )
-      }
-      if (res.entities.length) {
-        await registry.patchEntities(
-          res.entities.map((e) => ({
-            id: e.id,
-            patch: {
-              nameEn: e.name || undefined,
-              voiceDescEn: e.voiceDesc || undefined,
-              textDescEn: e.textDesc || undefined,
-              costumeDescEn: e.costumeDesc || undefined
-            }
-          }))
-        )
-      }
+      words = await translate(pendingBeats.value, pendingEntities.value)
     }
+    const segRes = await runSegTasks(segTodo.value)
 
-    const targets = views.value.filter((v) => pendingFields(v).length > 0)
-    if (targets.length && llmFields.value.length) {
-      await pipeline.localizeSegments(
-        tasksFor(targets),
-        settings.value,
-        entityNameMap(),
-        async (taskId, fields, err) => {
-          if (err) {
-            failed.value = { ...failed.value, [taskId]: err }
-            return
-          }
-          await writeBack(taskId, fields)
-        },
-        concurrency.value
-      )
+    const bits: string[] = []
+    if (words.beats || words.entities) {
+      bits.push(`词条 ${words.entities} 条主体 / ${words.beats} 条片段`)
     }
+    if (segRes.ok) bits.push(`段字段 ${segRes.ok} 段 / ${segRes.written} 项`)
 
-    await applyEnglish()
-    message.success('本地化完成')
+    if (!bits.length) {
+      message.info('词条和段字段都已本地化')
+    } else if (segRes.failed) {
+      message.warning(`本地化部分完成：${bits.join('；')}，${segRes.failed} 段失败`)
+    } else {
+      message.success(`本地化完成：${bits.join('；')}`)
+    }
+    clearSegPicks()
   } catch (e) {
     message.error((e as Error).message)
   } finally {
@@ -500,10 +480,6 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
   await beats.updateBeat(b.id, { [kind]: value.trim() || undefined } as Partial<Beat>)
 }
 
-function segLabel(index: number) {
-  return `seg${String(index + 1).padStart(2, '0')}`
-}
-
 </script>
 
 <template>
@@ -511,11 +487,10 @@ function segLabel(index: number) {
     <div class="panel-head" style="border-radius: 0">
       <div class="row" style="gap: 10px; flex-wrap: wrap">
         <span>阶段四 · 中英本地化</span>
-        <n-tag size="small" :bordered="false" :type="finalMode ? 'success' : 'default'">
-          {{ finalMode ? '英文终稿模式' : '中文工作稿模式' }}
-        </n-tag>
         <n-tag size="small" :bordered="false">词条 {{ glossaryStats.done }}/{{ glossaryStats.total }}</n-tag>
-        <n-tag size="small" :bordered="false">段字段 {{ segStats.done }}/{{ segStats.total }}</n-tag>
+        <n-tag v-if="segWithZh" size="small" :bordered="false">
+          段字段 {{ segWithZh - segTodo.length }}/{{ segWithZh }} 段
+        </n-tag>
       </div>
       <div class="row" style="gap: 8px">
         <span class="muted" style="font-size: 12.5px">每批词条</span>
@@ -527,14 +502,6 @@ function segLabel(index: number) {
           @update:value="setGlossaryBatch"
         />
         <span class="muted" style="font-size: 12px; white-space: nowrap">{{ glossaryBatches }} 批</span>
-        <span class="muted" style="font-size: 12.5px">并发</span>
-        <n-select
-          size="small"
-          style="width: 80px"
-          :value="concurrency"
-          :options="[1, 2, 3, 4].map((n) => ({ label: String(n), value: n }))"
-          @update:value="(v: number) => (concurrency = v)"
-        />
         <n-button
           size="small"
           type="primary"
@@ -570,20 +537,11 @@ function segLabel(index: number) {
         {{ pipeline.error }}
       </n-alert>
 
-      <div v-if="finalMode" class="lo-mode is-final">
-        英文终稿模式
+      <div class="lo-mode">
+        翻译词条表 · 中英对照
         <InfoTip
           :width="400"
-          :text="`派生字段由引擎用英文词条实时渲染，改了片段会自动跟着变；仅模型字段（${llmFields.map((f) => f.key).join(' / ')}）是翻译结果，改动时点「重译」。`"
-        />
-        <div style="flex: 1" />
-        <n-button size="tiny" quaternary @click="backToChinese">切回中文工作稿</n-button>
-      </div>
-      <div v-else class="lo-mode">
-        中文工作稿 · 三步转英文
-        <InfoTip
-          :width="400"
-          text="① 翻译词条表（实体名 / 音色 / 外观 + 片段标题 / 运镜 / 画面）→ ② 逐段翻译模型字段 → ③ 切换到英文终稿。&#10;词条是逐条落库的，可先人工修正再点第 ② 步。"
+          text="把实体名 / 音色 / 外观 + 片段标题 / 运镜 / 画面翻成英文。&#10;词条是逐条落库的，可先人工修正再翻译；交付时自动优先用英文、缺的补中文，无需手动切换。"
         />
       </div>
 
@@ -611,24 +569,61 @@ function segLabel(index: number) {
         </div>
 
         <div v-if="showGlossary" class="lo-glossary-body">
+          <!-- 勾选翻译：只把勾中的实体 / 片段发给模型，其余原样不动 -->
+          <div class="lo-pickbar">
+            <span class="muted">勾选词条，只翻译勾中的</span>
+            <span class="lo-picked mono">已选 {{ pickedCount }}</span>
+            <n-button size="tiny" title="勾上还没翻的实体与片段" @click="pickPending">
+              选待翻
+            </n-button>
+            <n-button size="tiny" :disabled="!pickedCount" @click="clearPicks">清空</n-button>
+            <n-button
+              size="tiny"
+              type="primary"
+              secondary
+              :loading="busy"
+              :disabled="!pickedCount || !provider.ready || busy"
+              title="只对勾中的词条调用模型，已翻译的其余词条保持原样"
+              @click="translateSelected"
+            >
+              翻译所选 {{ pickedCount || '' }}
+            </n-button>
+          </div>
+
           <div id="lo-g-ents">
             <div class="muted row" style="font-size: 12px; margin-bottom: 6px; gap: 0; align-items: center">
               实体名 / 音色 / 外观
               <InfoTip size="sm" :width="280" text="音色描述必须跨段逐字一致，这里定稿后全片复用。" />
             </div>
             <div class="lo-rows">
-              <div v-for="e in registry.sortedEntities" :key="e.id" class="lo-item">
+              <div
+                v-for="e in registry.sortedEntities"
+                :key="e.id"
+                class="lo-item"
+                :class="{ 'is-picked': pickedEntities.has(e.id) }"
+              >
+                <label
+                  class="lo-pick"
+                  :title="pickedEntities.has(e.id) ? '取消勾选' : '勾上：只翻译这一条实体词条'"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="pickedEntities.has(e.id)"
+                    @change="(ev: Event) => toggleEntityPick(e.id, (ev.target as HTMLInputElement).checked)"
+                  />
+                </label>
                 <div class="lo-row lo-row-ent">
-                  <span class="lo-k mono">&lt;Subject {{ e.subjectN ?? '?' }}&gt;</span>
+                  <span v-if="e.voiceOnly" class="lo-k mono">旁白（不入画）</span>
+                  <span v-else class="lo-k mono">&lt;Subject {{ e.subjectN ?? '?' }}&gt;</span>
                   <span class="lo-zh lo-zh-strong">{{ e.name }}</span>
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
                     :value="e.nameEn ?? ''"
                     placeholder="英文名"
+                    :status="enFieldIssue(e.nameEn) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityName(e, v)"
                   />
-                  <n-tag v-if="!e.nameEn" size="tiny" type="warning" :bordered="false">缺</n-tag>
                 </div>
                 <div v-if="e.kind === 'speaking'" class="lo-row">
                   <span class="lo-k">音色</span>
@@ -638,6 +633,7 @@ function segLabel(index: number) {
                     size="small"
                     :value="e.voiceDescEn ?? ''"
                     placeholder="a young male voice, slightly hoarse"
+                    :status="enFieldIssue(e.voiceDescEn) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityVoice(e, v)"
                   />
                 </div>
@@ -649,6 +645,7 @@ function segLabel(index: number) {
                     size="small"
                     :value="e.textDescEn ?? ''"
                     placeholder="high cheekbones, pale skin, short black hair"
+                    :status="enFieldIssue(e.textDescEn) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityText(e, v)"
                   />
                 </div>
@@ -661,6 +658,7 @@ function segLabel(index: number) {
                     size="small"
                     :value="e.costumeDescEn ?? ''"
                     placeholder="grey cotton jacket, worn jeans, canvas sneakers"
+                    :status="enFieldIssue(e.costumeDescEn) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityCostume(e, v)"
                   />
                 </div>
@@ -674,7 +672,22 @@ function segLabel(index: number) {
               <InfoTip size="sm" :width="280" text="这些会直接进 detailed_description 的镜头行。" />
             </div>
             <div class="lo-rows">
-              <div v-for="(b, i) in beats.ordered" :key="b.id" class="lo-item">
+              <div
+                v-for="(b, i) in beats.ordered"
+                :key="b.id"
+                class="lo-item"
+                :class="{ 'is-picked': pickedBeats.has(b.id) }"
+              >
+                <label
+                  class="lo-pick"
+                  :title="pickedBeats.has(b.id) ? '取消勾选' : '勾上：只翻译这一条片段词条'"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="pickedBeats.has(b.id)"
+                    @change="(ev: Event) => toggleBeatPick(b.id, (ev.target as HTMLInputElement).checked)"
+                  />
+                </label>
                 <div class="lo-row lo-row-beat">
                   <span class="lo-idx mono">{{ String(i + 1).padStart(2, '0') }}</span>
                   <span class="lo-k mono">{{ b.kind }}</span>
@@ -684,6 +697,7 @@ function segLabel(index: number) {
                     size="small"
                     :value="b.titleEn ?? ''"
                     placeholder="英文标题"
+                    :status="enFieldIssue(b.titleEn) ? 'error' : undefined"
                     @update:value="(v: string) => editBeat('titleEn', b, v)"
                   />
                 </div>
@@ -694,7 +708,8 @@ function segLabel(index: number) {
                   <n-input
                     size="small"
                     :value="b.directionEn ?? ''"
-                    placeholder="medium shot, slow push in"
+                    placeholder="medium shot, eye level"
+                    :status="enFieldIssue(b.directionEn) ? 'error' : undefined"
                     @update:value="(v: string) => editBeat('directionEn', b, v)"
                   />
                 </div>
@@ -706,10 +721,117 @@ function segLabel(index: number) {
                     size="small"
                     :value="b.visualDescEn ?? ''"
                     placeholder="visual details"
+                    :status="enFieldIssue(b.visualDescEn) ? 'error' : undefined"
                     @update:value="(v: string) => editBeat('visualDescEn', b, v)"
                   />
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ② 段字段：③ 缝合后按整段补出来的中文底稿，这里逐段译成英文 -->
+      <div id="lo-segs" class="panel lo-card lo-card-last">
+        <div class="row-between" style="gap: 10px">
+          <div class="row" style="gap: 8px">
+            <span style="font-weight: 600">② 段字段</span>
+            <InfoTip
+              size="sm"
+              :width="340"
+              text="③ 缝合后按整段补出来的中文底稿，这里只补英文、不改中文。&#10;先翻上面的词条：段里的主体名按词条的英文名替换。&#10;已经是英文的字段不会重发，手改过的译文不会被洗掉。"
+            />
+            <n-tag v-if="segTodoFields" size="small" type="warning" :bordered="false">
+              待翻译 {{ segTodoFields }} 项
+            </n-tag>
+            <n-tag v-else-if="segWithZh" size="small" type="success" :bordered="false">已全部翻译</n-tag>
+            <n-tag v-else size="small" :bordered="false">还没有中文底稿</n-tag>
+          </div>
+          <div class="row" style="gap: 8px">
+            <span class="muted" style="font-size: 12px">已选 {{ pickedSegCount }} 段</span>
+            <n-button size="tiny" :disabled="!segTodo.length" @click="pickSegTodo">选待翻</n-button>
+            <n-button size="tiny" :disabled="!pickedSegCount" @click="clearSegPicks">清空</n-button>
+            <n-button
+              size="tiny"
+              type="primary"
+              secondary
+              :loading="busy"
+              :disabled="!pickedSegCount || !provider.ready || busy"
+              title="只翻译勾中段里还没有英文的字段"
+              @click="translatePickedSegs"
+            >
+              翻译所选 {{ pickedSegCount || '' }}
+            </n-button>
+          </div>
+        </div>
+
+        <div class="lo-glossary-body">
+          <div v-if="!segWithZh" class="muted" style="font-size: 12.5px">
+            还没有可本地化的段字段：先去「③ 组合与缝合」把每段的字段补全。
+          </div>
+
+          <div
+            v-for="s in segRows"
+            v-show="s.rows.length"
+            :key="s.v.group.id"
+            class="lo-item"
+            :class="{ 'is-picked': pickedSegs.has(s.v.group.id) }"
+          >
+            <label class="lo-pick" :title="pickedSegs.has(s.v.group.id) ? '取消勾选' : '勾上：翻译这一段的字段'">
+              <input
+                type="checkbox"
+                :checked="pickedSegs.has(s.v.group.id)"
+                @change="(ev: Event) => toggleSegPick(s.v.group.id, (ev.target as HTMLInputElement).checked)"
+              />
+            </label>
+
+            <div class="row-between lo-seg-h">
+              <div class="row" style="gap: 8px; min-width: 0">
+                <span class="lo-k mono">seg{{ String(s.segNo).padStart(2, '0') }}</span>
+                <span class="lo-zh lo-zh-strong" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ s.title }}
+                </span>
+                <span class="muted" style="font-size: 11.5px; white-space: nowrap">
+                  {{ s.v.narrativeBeats.length }} 拍 · {{ s.v.frames }} 帧
+                </span>
+              </div>
+              <div class="row" style="gap: 8px">
+                <n-tag v-if="s.todo" size="tiny" type="warning" :bordered="false">待翻 {{ s.todo }}</n-tag>
+                <n-tag v-else-if="s.srcStale" size="tiny" type="info" :bordered="false">引用变了</n-tag>
+                <n-tag v-else size="tiny" type="success" :bordered="false">已对齐</n-tag>
+                <n-button
+                  size="tiny"
+                  :disabled="!s.todo || !provider.ready || busy"
+                  @click="translateOneSeg(s)"
+                >
+                  翻译本段{{ s.todo ? ` ${s.todo}` : '' }}
+                </n-button>
+              </div>
+            </div>
+
+            <div v-if="s.missingZh.length" class="lo-missing">
+              中文还缺 {{ s.missingZh.length }} 项：{{ s.missingZh.join('、') }}（回「③」字段补全生成）
+            </div>
+            <div v-if="s.srcStale" class="lo-missing">
+              引用的片段或主体改过：英文可能已过期，去「⑤ 同步」按新素材重做
+            </div>
+
+            <div v-for="r in s.rows" :key="r.f.key" class="lo-row lo-row-wide lo-row-field">
+              <span class="lo-k" :title="fieldLabel(r.f)">
+                {{ fieldLabel(r.f) }}
+              </span>
+              <span class="lo-zh">{{ r.zh }}</span>
+              <span class="lo-ar">→</span>
+              <n-input
+                type="textarea"
+                size="small"
+                :autosize="{ minRows: 1, maxRows: 5 }"
+                :value="r.en"
+                :placeholder="r.need ? needLabel(r.need) : '英文译文'"
+                :status="r.need ? 'warning' : undefined"
+                @update:value="(val: string) => editSegEn(s, r.f.key, val)"
+                @blur="() => commitSegEn(s, r.f.key)"
+              />
             </div>
           </div>
         </div>
@@ -720,154 +842,10 @@ function segLabel(index: number) {
         :presets="['某个角色的译名不合适', '英文太啰嗦，压短一点', '音色描述要统一说法']"
       />
 
-      <!-- ② 段字段 -->
-      <div id="lo-seg-head" class="panel lo-card lo-card-last">
-        <div class="row-between" style="gap: 10px; flex-wrap: wrap">
-          <div class="row" style="gap: 8px">
-            <span style="font-weight: 600">② 段字段</span>
-            <n-tag v-if="segStats.todo" size="small" type="warning" :bordered="false">
-              待翻译 {{ segStats.todo }} 段
-            </n-tag>
-            <n-tag v-else size="small" type="success" :bordered="false">已全部翻译</n-tag>
-            <span class="muted" style="font-size: 12px">
-              仅 {{ llmFields.map((f) => f.key).join(' / ') || '（无）' }}；其余字段由引擎派生
-            </span>
-          </div>
-          <div class="row" style="gap: 6px">
-            <n-button
-              size="tiny"
-              :loading="busy"
-              :disabled="!segStats.todo || !provider.ready"
-              @click="localizeSegments(views.filter((v) => pendingFields(v).length > 0), '翻译段字段')"
-            >
-              翻译待处理段
-            </n-button>
-            <n-button
-              size="tiny"
-              :loading="busy"
-              :disabled="!views.length || !provider.ready"
-              @click="localizeSegments(views, '全部重译')"
-            >
-              全部重译
-            </n-button>
-            <n-button size="tiny" :type="finalMode ? 'default' : 'primary'" :disabled="finalMode" @click="applyEnglish">
-              ③ 切换到英文终稿
-            </n-button>
-          </div>
-        </div>
-
-        <div v-if="!views.length" class="empty" style="margin-top: 12px">
-          <div>还没有组合好的段，先到「组合与缝合」生成方案</div>
-        </div>
-
-        <div class="lo-segs">
-          <div v-for="(v, i) in views" :key="v.group.id" :id="'lo-g-' + v.group.id" class="panel lo-seg">
-            <div class="row-between" style="gap: 10px">
-              <div class="row" style="gap: 8px; min-width: 0">
-                <span style="font-weight: 600">{{ segLabel(i) }}</span>
-                <span class="muted mono" style="font-size: 12px">{{ v.frames }}f</span>
-                <n-tag v-if="failed[v.group.id]" size="small" type="error" :bordered="false">翻译失败</n-tag>
-                <n-tag
-                  v-else-if="pendingFields(v).length"
-                  size="small"
-                  type="warning"
-                  :bordered="false"
-                >
-                  待翻译 {{ pendingFields(v).length }}
-                </n-tag>
-                <n-tag
-                  v-else-if="residualFields(v).length"
-                  size="small"
-                  type="warning"
-                  :bordered="false"
-                  style="cursor: help"
-                >
-                  词条缺 {{ residualFields(v).length }}
-                </n-tag>
-                <n-tag v-else size="small" type="success" :bordered="false">已英文化</n-tag>
-              </div>
-              <div class="row" style="gap: 6px">
-                <n-button size="tiny" quaternary @click="expanded = v.group.id">
-                  对照
-                </n-button>
-                <n-button
-                  size="tiny"
-                  :loading="busy"
-                  :disabled="!provider.ready"
-                  @click="localizeSegments([v], 'seg 重译')"
-                >
-                  重译
-                </n-button>
-              </div>
-            </div>
-
-            <div v-if="failed[v.group.id]" class="issue error" style="margin-top: 8px">
-              {{ failed[v.group.id] }}
-            </div>
-
-            <div
-              v-if="residualFields(v).length && !pendingFields(v).length"
-              class="issue warn"
-              style="margin-top: 8px"
-            >
-              这些字段里还有中文
-              <span class="mono">{{ residualFields(v).join('、') }}</span>
-              <InfoTip size="sm" :width="240" text="多半是词条表没翻全，回上面的「① 词条表」补翻。" />
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
     <SectionNav title="目录" container="#lo-list" :items="navItems" />
     </div>
 
-    <n-modal
-      :show="!!confirmState"
-      preset="dialog"
-      title="确认"
-      positive-text="继续"
-      negative-text="取消"
-      @positive-click="onConfirm(true)"
-      @negative-click="onConfirm(false)"
-    >
-      {{ confirmState?.message }}
-    </n-modal>
-
-    <!-- 中英对照统一走弹窗 -->
-    <DetailModal
-      v-model:show="detailOpen"
-      :title="`第 ${detailIndex + 1} 段 · 中英对照`"
-      :width="820"
-    >
-      <div v-if="!detailView" class="empty">没有选中视频段</div>
-      <div v-else class="stack lo-fields">
-        <FieldRow
-          v-for="key in llmFields.map((f) => f.key)"
-          :key="key"
-          :label="fieldName(key)"
-          :field-key="key"
-          :tone="
-            !(detailView.fields[key] ?? '').trim()
-              ? 'empty'
-              : hasCjkOutsideD(detailView.fields[key])
-                ? 'warn'
-                : 'plain'
-          "
-        >
-          <span v-if="hasCjkOutsideD(detailView.fields[key])" class="tag-chip warn">中文原稿</span>
-          <span v-else class="tag-chip ok">英文终稿</span>
-          <div class="lo-fx-val mono">{{ detailView.fields[key] || '（空）' }}</div>
-        </FieldRow>
-        <div class="muted" style="font-size: 12px">
-          派生字段（{{ derivedKeys.map(fieldName).join(' / ') }}）不在这里翻译
-          <InfoTip
-            size="sm"
-            :width="300"
-            text="切到英文终稿后由引擎用英文词条重新渲染，改动片段会自动跟着更新。"
-          />
-        </div>
-      </div>
-    </DetailModal>
   </div>
 </template>
 
@@ -877,8 +855,7 @@ function segLabel(index: number) {
  * 于是"卡片"有四种内距、"提示条"有四种字号。这里统一收成几个类：
  *
  *   .lo-guide  顶部进度条 + 一句说明（不是第二个页头）
- *   .lo-card   主卡（词条表 / ② 段字段），卡头用负 margin 顶到边缘
- *   .lo-seg    单个段的卡片，比主卡小一号
+ *   .lo-card   主卡（词条表），卡头用负 margin 顶到边缘
  *   .lo-item   词条表里的一行（实体一条、片段一条）
  *   .lo-row    词条表里的一行对照：左中文 / 箭头 / 右英文，网格列对齐
  */
@@ -948,25 +925,6 @@ function segLabel(index: number) {
   margin-bottom: 4px;
 }
 
-.lo-segs {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-/* 段卡片：头也是卡头，只是字号和间距小一号 */
-.lo-seg {
-  padding: 10px 12px;
-}
-.lo-seg > .row-between:first-child {
-  margin: -10px -12px 8px;
-  padding: 6px 12px;
-  background: var(--panel-2);
-  border-bottom: 1px solid var(--line);
-  box-shadow: inset 3px 0 0 var(--stage, var(--accent));
-}
-
 .lo-glossary-body {
   display: flex;
   flex-direction: column;
@@ -980,11 +938,53 @@ function segLabel(index: number) {
   flex-direction: column;
   gap: 6px;
 }
+
+/* 勾选条：和词条行同宽，按钮靠右 */
+.lo-pickbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0 2px;
+}
+.lo-pickbar .muted {
+  font-size: 12px;
+}
+.lo-picked {
+  font-size: 12px;
+  color: var(--accent);
+  background: rgba(47, 111, 237, 0.09);
+  border-radius: 4px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
 .lo-item {
-  padding: 8px 10px;
+  position: relative;
+  /* 左边留出勾选框的位置：勾选框挂在盒子外沿，不挤占对照网格的列宽 */
+  padding: 8px 10px 8px 32px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--panel-2);
+}
+.lo-item.is-picked {
+  border-color: var(--accent-line);
+  background: rgba(47, 111, 237, 0.06);
+}
+.lo-pick {
+  position: absolute;
+  left: 9px;
+  top: 10px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.lo-pick input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
 }
 .lo-item + .lo-item {
   margin-top: 0;
@@ -1012,6 +1012,38 @@ function segLabel(index: number) {
 }
 .lo-row-beat {
   grid-template-columns: 22px 90px minmax(0, 1fr) 12px minmax(0, 1fr);
+}
+
+/* 段字段：字段名比词条长（详细画面描述），给它一列固定宽；多行时顶对齐 */
+.lo-row-field {
+  grid-template-columns: 92px minmax(0, 1fr) 12px minmax(0, 1fr);
+  align-items: start;
+}
+.lo-row-field .lo-k {
+  padding-top: 4px;
+  white-space: normal;
+  line-height: 1.4;
+}
+.lo-row-field .lo-zh {
+  padding-top: 4px;
+}
+
+.lo-seg-h {
+  gap: 10px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px dashed var(--line);
+}
+
+/* 中文还没补全：不是这一页能做的事，给一条去 ③ 的路 */
+.lo-missing {
+  margin-bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .lo-k {
@@ -1042,16 +1074,4 @@ function segLabel(index: number) {
   text-align: center;
 }
 
-/* 中英对照弹窗：一条字段 = 徽章 + 条，和其他几个页同一个写法 */
-.lo-fields {
-  gap: 4px;
-}
-.lo-fx-val {
-  margin-top: 3px;
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--text);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 </style>

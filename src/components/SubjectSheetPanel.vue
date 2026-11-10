@@ -30,6 +30,9 @@ import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
 import { useProviderStore } from '@/stores/provider'
 import { usePipelineStore } from '@/stores/pipeline'
+import { useHubStore } from '@/stores/hub'
+import { isHubActive, hubTargetFor } from '@/domain/hubJob'
+import type { HubBind } from '@/domain/hubJob'
 import { uid, now } from '@/core/id'
 import {
   addGroup,
@@ -45,6 +48,7 @@ import {
   removeGroup as removeGroupOf,
   SHEET_LABEL,
   SHEET_LAYOUT,
+  composeNoteOf,
   sheetOf,
   viewGenSizeOf
 } from '@/domain/refSheet'
@@ -72,6 +76,7 @@ const project = useProjectStore()
 const provider = useProviderStore()
 const pipeline = usePipelineStore()
 const message = useMessage()
+const hub = useHubStore()
 
 /* 出图尺寸从「该主体的拼接版式」推导（逐实体覆盖 → 项目默认），不写死常量：
    用户给某个角色设了独立像素密度 / 比例后，这里出头图、三视图的尺寸得跟着它变；
@@ -92,14 +97,19 @@ const liveEntity = computed(() => registry.entityById.get(props.entity.id) ?? pr
 function urlOf(a: Asset | null | undefined, bustIt = false): string | null {
   if (!a) return null
   const base = registry.assetUrl(a)
-  if (!base) return null
-  return bustIt ? `${base}?v=${bust.value}` : base
+  if (!base || !bustIt) return base
+  // registry.assetUrl 已经带了一份 ?v=（同名覆盖后换版本），这里再叠一个本地
+  // bust 时要换成 &，别拼成 "?v=1?v=2" 这种畸形 query。
+  return `${base}${base.includes('?') ? '&' : '?'}v=${bust.value}`
 }
 
 const master = computed(() => registry.sheetAssetById(sheet.value.masterId))
 const masterUrl = computed(() => urlOf(master.value, true))
 
-const refProblem = computed(() => refProblemOf(liveEntity.value))
+/** 旁白 / 画外音：只有音色要配，整块设定图组与拼接参考图都不适用 */
+const voiceOnly = computed(() => !!liveEntity.value.voiceOnly)
+
+const refProblem = computed(() => (voiceOnly.value ? null : refProblemOf(liveEntity.value)))
 const activeId = computed(() => sheet.value.active?.assetId ?? null)
 const issues = computed(() => designIssues(liveEntity.value.textDesc))
 
@@ -180,10 +190,43 @@ interface GenState {
   size: string
   groupId: ID | null
   replacing: ID | null
+  /**
+   * 这一跑要落回主体的哪个槽位。交给后台队列后，就算页面刷新 / 弹窗关掉，
+   * 产物也会由队列直接写进 refSheet —— 不再只靠浏览器内存里那条等待。
+   */
+  bind: HubBind
 }
 
 const gen = ref<GenState | null>(null)
 const busy = ref(false)
+
+/** 单张出图的落库意图：槽位 + 要替换的旧素材，队列和本地写入共用同一份语义 */
+function slotBind(
+  slot: SheetSlot,
+  extra: { groupId?: ID | null; replaceAssetId?: ID | null; variant?: string; label?: string } = {}
+): HubBind {
+  return {
+    one: {
+      to: 'sheetSlot',
+      entityId: props.entity.id,
+      slot,
+      groupId: extra.groupId ?? undefined,
+      replaceAssetId: extra.replaceAssetId ?? undefined,
+      variant: extra.variant ?? undefined,
+      label: extra.label ?? (slot === 'master' ? '基模头' : slot === 'head' ? '组头' : '三视图')
+    }
+  }
+}
+/*
+ * 出头图 / 三视图 / 拼接期间，本面板自己的按钮全按 `busy` 禁掉 —— 但**不锁全屏**。
+ *
+ * 原来这里往全局登记处报一条 'sheet-gen'，出几张图就把整个界面按住几分钟。
+ * 出图已经交给后端队列（切页面、关掉抽屉都不影响那一跑，跑完由队列落库），
+ * 锁全屏只剩下"什么都不许做"这一条坏处；这一面板内部的重复点击由 `busy` 挡。
+ *
+ * 音色设计 / 固化 / 试听同样排进那条队列（单卡一次只让一条占卡），所以这里
+ * 也不再登记任何全局忙碌：关掉抽屉，那三条候选照样在后端跑完。
+ */
 const preview = ref<Asset | null>(null)
 
 function openPreview(a: Asset | null | undefined) {
@@ -200,7 +243,8 @@ function regenMaster() {
     refs: [],
     size: headGenSize.value,
     groupId: null,
-    replacing: master.value?.id ?? null
+    replacing: master.value?.id ?? null,
+    bind: slotBind('master', { replaceAssetId: master.value?.id })
   }
 }
 
@@ -225,7 +269,8 @@ function startHead(groupId: ID | null) {
       refs: [refOf(base, isMaster ? '基模头' : `参考 · ${liveEntity.value.name}`)],
       size: headGenSize.value,
       groupId: null,
-      replacing: null
+      replacing: null,
+      bind: slotBind('head', { variant })
     }
     return
   }
@@ -243,7 +288,8 @@ function startHead(groupId: ID | null) {
     refs: [refOf(master.value, '基模头')],
     size: headGenSize.value,
     groupId,
-    replacing: findGroup(sheet.value, groupId)?.headId ?? null
+    replacing: findGroup(sheet.value, groupId)?.headId ?? null,
+    bind: slotBind('head', { groupId, replaceAssetId: findGroup(sheet.value, groupId)?.headId })
   }
 }
 
@@ -277,7 +323,8 @@ function openViewGen(groupId: ID, replacing?: Asset) {
     defaultPicked: [g.head.id],
     size: viewGenSize.value,
     groupId,
-    replacing: replacing?.id ?? null
+    replacing: replacing?.id ?? null,
+    bind: slotBind('view', { groupId, replaceAssetId: replacing?.id })
   }
 }
 
@@ -349,7 +396,8 @@ function startHeadEdit(groupId: ID) {
     directUse: master.value ? () => useMasterAsHeadDirectly(groupId) : undefined,
     size: headGenSize.value,
     groupId,
-    replacing: g.head.id
+    replacing: g.head.id,
+    bind: slotBind('head', { groupId, replaceAssetId: g.head.id })
   }
 }
 
@@ -442,9 +490,23 @@ function onUploadPick(groupId: ID, ev: Event) {
   input.value = ''
 }
 
-async function onDone(blob: Blob) {
+async function onDone(blob: Blob, _prompt?: string, _refIds?: ID[], queuedApplied = false) {
   const g = gen.value
   gen.value = null
+  /*
+   * 带了落库意图的那一跑，队列已经把图写回 refSheet 并拼好参考图了 ——
+   * 这里再写一次会多出一张重复素材。这一步也让「页面刷新后回来点确认」
+   * 不会变成第二次入库。
+   */
+  if (queuedApplied) {
+    bust.value++
+    // 队列重拼的是同一条 reference 素材（id 不变），watch 不会自己触发：
+    // 主动把备注重算一次，别让说明停在上一版。
+    composedNoteInit = false
+    composedNote.value = autoComposeNote()
+    message.success('已交给后台队列，入库后会自动更新')
+    return
+  }
   const pid = project.currentId
   if (!g || !pid || busy.value) return
   busy.value = true
@@ -593,17 +655,8 @@ const currentRefUrl = computed(() => urlOf(currentRef.value, true))
  * 用户可手动修改，但每次重新拼接时会自动更新。
  */
 function autoComposeNote(): string {
-  const e = liveEntity.value
-  const parts: string[] = []
-  if (e.textDesc) parts.push(`基模头：${e.textDesc}`)
-  if (e.costumeDesc) parts.push(`服装与身形：${e.costumeDesc}`)
-  // 当前活跃组的变体
-  const active = sheet.value.active
-  if (active?.groupId) {
-    const g = findGroup(sheet.value, active.groupId)
-    if (g?.variant) parts.push(`造型变体：${g.variant}`)
-  }
-  return parts.join('。')
+  // 和后台队列落库时写进 asset.desc 的是同一份算法
+  return composeNoteOf(liveEntity.value, sheet.value)
 }
 
 /** 拼接参考图的备注（可编辑） */
@@ -696,6 +749,8 @@ const autoTried = ref<Set<string>>(new Set())
 async function ensureComposedDefault() {
   const e = liveEntity.value
   if (e.type !== 'character') return
+  // 旁白没有脸，不要替它拼参考图
+  if (e.voiceOnly) return
   if (refKindOf(e) === 'compose') return
   const g = composableGroupOf(sheet.value)
   const view = g ? (g.pickedViewId ?? g.viewIds[0] ?? null) : null
@@ -847,11 +902,12 @@ async function aiVoiceDesc(brief: string) {
 }
 
 /* 音色包 */
-const voiceCands = ref<VoiceCandidate[]>([])
-const voiceBusy = ref(false)
+/** 浏览器直连那一路的候选 / 状态：只在队列读不到（后端没起 / 旧版）时才现 */
+const localCands = ref<VoiceCandidate[]>([])
+const localBusy = ref(false)
+const localErr = ref('')
 const voiceFixId = ref('')
 const voiceSeeds = ref<number[]>([...VOICE_SEEDS])
-const voiceErr = ref('')
 const voiceSvc = ref<VoiceStatus | null>(null)
 const packBusy = ref(false)
 
@@ -871,38 +927,110 @@ async function loadVoiceStatus() {
 }
 onMounted(loadVoiceStatus)
 
+/* 这个主体的音色任务（设计 / 固化）。候选与进度都从任务行读 ——
+   面板关掉再打开，那三条候选还在原地，不必重新设计一遍。 */
+const hubVoiceJobs = computed(() => {
+  const id = liveEntity.value?.id
+  if (!id || !hub.queueReady) return []
+  return hub.forEntity(id).filter((j) => j.kind === 'voice-design' || j.kind === 'voice-fix')
+})
+const hubDesignLive = computed(() =>
+  hubVoiceJobs.value.filter((j) => j.kind === 'voice-design' && isHubActive(j.status))
+)
+const hubFixLive = computed(
+  () => hubVoiceJobs.value.find((j) => j.kind === 'voice-fix' && isHubActive(j.status)) ?? null
+)
+
+const voiceCands = computed<VoiceCandidate[]>(() =>
+  hub.queueReady ? hub.voiceCandidates(liveEntity.value?.id ?? '') : localCands.value
+)
+const voiceBusy = computed(() =>
+  hub.queueReady ? hubDesignLive.value.length > 0 : localBusy.value
+)
+/** 行内那句「排队中 · 第 N 位 / 正在设计」；后端算的排位，前端不重算 */
+const voiceQueuePhase = computed(() => hub.phaseLabelOf(hubDesignLive.value))
+
+/** 只报最近一条音色任务的说法：老批次的失败不该永远挂在面板上 */
+const voiceErr = computed(() => {
+  if (!hub.queueReady) return localErr.value
+  const newest = [...hubVoiceJobs.value].sort((a, b) => b.submittedAt - a.submittedAt)[0]
+  if (!newest) return ''
+  if (newest.status === 'error') return newest.error || '这一跑失败了'
+  if (newest.status === 'cancelled') return '这一跑已取消'
+  return ''
+})
+
 watch(
   () => liveEntity.value.id,
   () => {
-    voiceCands.value = []
-    voiceErr.value = ''
+    localCands.value = []
+    localErr.value = ''
     voiceFixId.value = ''
     voiceSeeds.value = [...VOICE_SEEDS]
     if (packPlayId.value) stopPlay(packPlayId.value)
   }
 )
 
+/** 固化的那条跑完之后清掉按钮上的 loading：面板可能已经关掉，任务照旧跑完 */
+watch(hubFixLive, (j) => {
+  if (!j && voiceFixId.value) voiceFixId.value = ''
+})
+
+function voiceHubBase(): string {
+  // 本地音色任务不需要 hubBase 转发；带上只是为了让阶段话术（装模型 / 就位）能读
+  return hubTargetFor(provider.current?.baseUrl ?? '', 'audio')?.hubBase ?? ''
+}
+
 async function designVoice(fresh = false) {
+  const e = liveEntity.value
   const desc = voiceDescPlain.value
-  if (!liveEntity.value || !desc) {
+  if (!e || !desc) {
     message.warning('先写清声音描述，再设计')
     return
   }
   if (fresh) voiceSeeds.value = freshSeeds()
-  voiceBusy.value = true
-  voiceErr.value = ''
-  voiceCands.value = []
+  localErr.value = ''
   stopPlay()
+
+  if (hub.queueReady) {
+    // 一次设计 = 三条候选一起下单，队列串着跑；不锁界面，也不 await 两分钟
+    try {
+      const jobs = []
+      for (const seed of voiceSeeds.value) {
+        jobs.push(
+          await hub.submit({
+            kind: 'voice-design',
+            hubBase: voiceHubBase(),
+            path: '',
+            projectId: e.projectId,
+            label: `设计音色 · ${e.name}`,
+            body: { desc, seed },
+            bind: { one: { to: 'voiceDesign', entityId: e.id, seed } }
+          })
+        )
+      }
+      message.info(`已排进后台队列 ${jobs.length} 条候选：可以切页面，跑完回来试听`)
+      void Promise.allSettled(jobs.map((j) => hub.wait(j.id))).then(() => {
+        void loadVoiceStatus()
+      })
+    } catch (err) {
+      localErr.value = err instanceof Error ? err.message : String(err)
+    }
+    return
+  }
+
+  localBusy.value = true
+  localCands.value = []
   try {
     for (const seed of voiceSeeds.value) {
       const c = await voiceDesign(desc, seed)
-      voiceCands.value = [...voiceCands.value, c]
+      localCands.value = [...localCands.value, c]
     }
-    if (!voiceCands.value.length) voiceErr.value = '没有生成出候选，检查 qwen3 设计服务'
-  } catch (e) {
-    voiceErr.value = e instanceof Error ? e.message : String(e)
+    if (!localCands.value.length) localErr.value = '没有生成出候选，检查 qwen3 设计服务'
+  } catch (err) {
+    localErr.value = err instanceof Error ? err.message : String(err)
   } finally {
-    voiceBusy.value = false
+    localBusy.value = false
     void loadVoiceStatus()
   }
 }
@@ -911,7 +1039,38 @@ async function fixCandidate(c: VoiceCandidate) {
   const e = liveEntity.value
   if (!e) return
   voiceFixId.value = c.name
-  voiceErr.value = ''
+  localErr.value = ''
+
+  if (hub.queueReady) {
+    // 写回主体这一步在 hub store 的入库里做：点完就切页面也不会丢
+    try {
+      const job = await hub.submit({
+        kind: 'voice-fix',
+        hubBase: voiceHubBase(),
+        path: '',
+        projectId: e.projectId,
+        label: `固化音色 · ${e.name}`,
+        body: { sample: c.name, desc: c.desc, seed: c.seed },
+        bind: { one: { to: 'voicePack', entityId: e.id } }
+      })
+      message.info(`已排进后台队列（第 ${job.queuePosition} 位）：固化好会自动写回「${e.name}」`)
+      void hub.wait(job.id).then(
+        () => {
+          packUrl.value = ''
+          packUrlId.value = ''
+          message.success(`已固定音色 ${c.name}`)
+        },
+        () => {
+          /* 失败原因由 voiceErr 展示，这里不再弹第二条 */
+        }
+      )
+    } catch (err) {
+      localErr.value = err instanceof Error ? err.message : String(err)
+      voiceFixId.value = ''
+    }
+    return
+  }
+
   try {
     const pack = await voiceFix(c.name, c.desc, c.seed)
     await registry.updateEntity(e.id, {
@@ -924,12 +1083,12 @@ async function fixCandidate(c: VoiceCandidate) {
         fixedAt: pack.fixedAt || Date.now()
       }
     })
-    voiceCands.value = []
+    localCands.value = []
     packUrl.value = ''
     packUrlId.value = ''
     message.success(`已固定音色 ${pack.id}`)
-  } catch (e2) {
-    voiceErr.value = e2 instanceof Error ? e2.message : String(e2)
+  } catch (err) {
+    localErr.value = err instanceof Error ? err.message : String(err)
   } finally {
     voiceFixId.value = ''
   }
@@ -951,7 +1110,20 @@ async function playPack() {
   if (!packUrl.value || packUrlId.value !== pack.id) {
     packBusy.value = true
     try {
-      const blob = await voiceSpeak(pack.id, VOICE_PREVIEW_TEXT)
+      /*
+       * 试听也走队列：单卡一次只能有一条占卡，直连试听会和正在跑的出图抢显存。
+       * 排到了才合成，回来照旧是 Blob —— 界面上只是"等一会儿"，不是另一套通道。
+       */
+      const blob = hub.queueReady
+        ? await hub.submitForBlob({
+            kind: 'voice',
+            hubBase: voiceHubBase(),
+            path: '',
+            projectId: project.currentId ?? undefined,
+            label: '试听音色',
+            body: { voiceId: pack.id, text: VOICE_PREVIEW_TEXT }
+          })
+        : await voiceSpeak(pack.id, VOICE_PREVIEW_TEXT)
       if (packUrl.value) URL.revokeObjectURL(packUrl.value)
       packUrl.value = URL.createObjectURL(blob)
       packUrlId.value = pack.id
@@ -975,9 +1147,18 @@ async function playCandidate(c: VoiceCandidate) {
 </script>
 
 <template>
-  <div class="sheet">
+  <div class="sheet" :class="{ 'is-voice-only': voiceOnly }">
+    <!-- 只有声音：只配音色，不配设定图 -->
+    <div v-if="voiceOnly" class="sheet-warn is-voice">
+      <b>只有声音</b>
+      <span>
+        旁白 / 画外音：不占 &lt;Subject N&gt;、不进 subject_definitions，也不会成为任何镜头的画面主体。
+        这里只需把音色固定下来，台词段会自动带出音频关键帧。
+      </span>
+    </div>
+
     <!-- 描述警告 -->
-    <div v-if="issues.length" class="sheet-warn">
+    <div v-if="issues.length && !voiceOnly" class="sheet-warn">
       描述里像有非设定内容（{{ issues.join('、') }}）
       <InfoTip size="sm" :width="340" text="主体只写长相 / 服装 / 材质 / 气质；动作、表情、镜头属于具体某一拍。" />
     </div>
@@ -985,7 +1166,7 @@ async function playCandidate(c: VoiceCandidate) {
     <!-- 顶部：基模头（左）+ 音色绑定（右） -->
     <div class="sheet-top">
       <!-- 基模头 -->
-      <div class="sheet-master">
+      <div v-if="!voiceOnly" class="sheet-master">
         <div class="sheet-master-h">
           <b>基模头</b>
           <InfoTip
@@ -1032,7 +1213,7 @@ async function playCandidate(c: VoiceCandidate) {
       <!-- 音色绑定 -->
       <div class="sheet-voice">
         <div class="sheet-voice-h">
-          <b>音色绑定</b>
+          <b>{{ voiceOnly ? '音色（台词唯一的来源）' : '音色绑定' }}</b>
           <InfoTip
             size="sm"
             :width="280"
@@ -1101,7 +1282,7 @@ async function playCandidate(c: VoiceCandidate) {
               type="primary"
               ghost
               :loading="voiceBusy"
-              :disabled="!voiceDescPlain"
+              :disabled="!voiceDescPlain || voiceBusy"
               @click="designVoice()"
             >
               {{ voiceBusy ? '正在设计…' : voiceCands.length ? '按当前描述重做' : '① 按描述设计音色' }}
@@ -1116,7 +1297,13 @@ async function playCandidate(c: VoiceCandidate) {
               换一批
             </n-button>
             <span class="vp-s">
-              {{ voiceDescPlain ? '一次出 3 条候选，听完点「固定这个」' : '先写声音描述' }}
+              {{
+                voiceBusy
+                  ? voiceQueuePhase || '正在设计 3 条候选…'
+                  : voiceDescPlain
+                    ? '一次出 3 条候选，听完点「固定这个」'
+                    : '先写声音描述'
+              }}
             </span>
           </div>
 
@@ -1128,6 +1315,7 @@ async function playCandidate(c: VoiceCandidate) {
           </div>
 
           <div v-if="voiceErr" class="vp-err">{{ voiceErr }}</div>
+          <div v-if="hubFixLive" class="vp-s">固化音色 · {{ hub.phaseLabelOf([hubFixLive]) }}</div>
 
           <div v-for="c in voiceCands" :key="c.name" class="vp-cand">
             <button type="button" class="vp-play" :class="{ on: isPlaying(c.name) }" title="试听这条候选" @click="playCandidate(c)">
@@ -1146,7 +1334,7 @@ async function playCandidate(c: VoiceCandidate) {
     </div>
 
     <!-- 新建组 -->
-    <div class="newgrp">
+    <div v-if="!voiceOnly" class="newgrp">
       <span class="newgrp-lb">底图</span>
       <n-select
         :value="newBaseId || master?.id || null"
@@ -1168,6 +1356,7 @@ async function playCandidate(c: VoiceCandidate) {
     </div>
 
     <!-- 组列表 -->
+    <template v-if="!voiceOnly">
     <div v-for="g in groups" :key="g.id" class="grp">
       <div class="grp-h">
         <n-input
@@ -1280,14 +1469,15 @@ async function playCandidate(c: VoiceCandidate) {
         @change="(ev: Event) => onUploadPick(g.id, ev)"
       />
     </div>
+    </template>
 
-    <div v-if="!groups.length" class="empty-all">
+    <div v-if="!voiceOnly && !groups.length" class="empty-all">
       还没有任何一组造型
       <InfoTip size="sm" :width="300" text="先生成基模头，再「新建一组」—— 每一组都是一套造型的完整设定。" />
     </div>
 
     <!-- 拼接参考图 + 自动备注 -->
-    <div class="sheet-composed">
+    <div v-if="!voiceOnly" class="sheet-composed">
       <div class="composed-h">
         <b>拼接参考图</b>
         <n-tag v-if="liveEntity.pictureN" size="small" :bordered="false" type="info">
@@ -1347,6 +1537,8 @@ async function playCandidate(c: VoiceCandidate) {
       :refs="gen.refs"
       :default-picked="gen.defaultPicked"
       :ai-write="modalAiWrite"
+      :task-bind="gen.bind"
+      :task-label="gen.title"
       @done="onDone"
       @update:show="(v: boolean) => { if (!v) gen = null }"
     />
@@ -1390,6 +1582,15 @@ async function playCandidate(c: VoiceCandidate) {
   color: var(--err-ink);
   padding: 6px 9px;
 }
+.sheet-warn.is-voice {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  padding: 6px 9px;
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
 
 /* 顶部：基模头 + 音色并排 */
 .sheet-top {
@@ -1401,6 +1602,8 @@ async function playCandidate(c: VoiceCandidate) {
 @media (max-width: 900px) {
   .sheet-top { grid-template-columns: 1fr; }
 }
+/* 只有声音：没有基模头，音色占满整行 */
+.sheet.is-voice-only .sheet-top { grid-template-columns: 1fr; }
 
 /* 基模头 */
 .sheet-master {

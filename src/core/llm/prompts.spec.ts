@@ -293,6 +293,16 @@ describe('阶段二：分批填充', () => {
     expect(system.content).toContain('非台词 Beat 不受此限')
   })
 
+  it('★ direction 默认固定机位的切镜，只有剧情需要才写运镜', () => {
+    const [system] = buildStage2Messages(BEATS, ENTITIES)
+    // 示例本身不能是运动镜头，否则模型会照着每拍都写运镜
+    expect(system.content).toContain('中景，平视')
+    expect(system.content).not.toContain('中景，缓慢推近')
+    expect(system.content).toContain('默认是固定机位的切镜')
+    expect(system.content).toContain('绝大多数镜头**不写运镜**')
+    expect(system.content).toContain('不要连着几拍都在动')
+  })
+
   it('★ 分批时带上本批批号，并回喂上一批已填好的细节做风格锚点', () => {
     const [system, user] = buildStage2Messages(BEATS, ENTITIES, {
       batch: { index: 2, total: 5 },
@@ -587,6 +597,55 @@ describe('阶段一：外部项目主体', () => {
     expect(system.content).toContain('斑驳的木梁')
     // 场景的描述标签应是「环境」，不是「长相」
     expect(system.content).toContain('环境：斑驳的木梁')
+  })
+})
+
+describe('原文下面的「要求」：跟着原文一起进拆解 / 认主体', () => {
+  const REQ = '动作拆细，一句一拍；保留全部对白，不要改写'
+
+  it('拆解：系统提示词给出要求 + 边界，硬性规则仍在', () => {
+    const [system, user] = buildStage1Messages('故事', [], { requirement: REQ })
+    expect(system.content).toContain('用户补充要求')
+    expect(system.content).toContain(REQ)
+    expect(system.content).toContain('不能让台词拍合并动作')
+    expect(system.content).toContain('不能臆造原文没有的情节')
+    // 要求是取向，不许顶掉原有拆解规则
+    expect(system.content).toContain('台词 Beat 只装「说」这一件事')
+    expect(user.content).toContain(`【我的要求】${REQ}`)
+    expect(user.content).toContain('不是故事正文')
+  })
+
+  it('拆解分批时每一批都带同一段要求', () => {
+    const [system, user] = buildStage1Messages('故事', [], {
+      requirement: REQ,
+      batch: { index: 2, total: 3, paraFrom: 4, paraTo: 8, paragraphCount: 5, contextTitles: [] }
+    })
+    expect(system.content).toContain(REQ)
+    expect(user.content).toContain(`【我的要求】${REQ}`)
+    expect(user.content).toContain('<本批原文>')
+  })
+
+  it('没写要求 / 只有空格时不注入任何要求块', () => {
+    for (const req of [undefined, '   ']) {
+      const [system, user] = buildStage1Messages('故事', [], { requirement: req })
+      expect(system.content).not.toContain('用户补充要求')
+      expect(user.content).not.toContain('【我的要求】')
+    }
+  })
+
+  it('实体梳理：只采用与认人有关的部分，忽略拆镜节奏类要求', () => {
+    const [system, user] = buildEntityExtractMessages('故事', [], { requirement: REQ })
+    expect(system.content).toContain('用户补充要求')
+    expect(system.content).toContain(REQ)
+    expect(system.content).toContain('与本步骤无关，直接忽略')
+    expect(system.content).toContain('不许据此臆造原文里没有的主体')
+    expect(user.content).toContain(`【我的要求】${REQ}`)
+  })
+
+  it('实体梳理：留空就不带要求', () => {
+    const [system, user] = buildEntityExtractMessages('故事', [])
+    expect(system.content).not.toContain('用户补充要求')
+    expect(user.content).not.toContain('【我的要求】')
   })
 })
 

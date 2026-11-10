@@ -80,8 +80,8 @@ export function useWorkLanguage(views: ComputedRef<SegmentView[]>) {
     const summary = fields.summary
     const rest: Record<string, string> = { ...fields }
     delete rest.summary
-    if (summary) await assembly.setSummary(pid, groupId, summary, 'zh')
-    if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, 'zh')
+    if (summary) await assembly.setSummary(pid, groupId, summary, 'zh', 'ai')
+    if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, 'zh', 'ai')
   }
 
   /**

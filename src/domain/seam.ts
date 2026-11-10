@@ -21,8 +21,9 @@ import type {
   SeamOverride,
   Entity
 } from './types'
-import { AUTO_KINDS, DEFAULT_SETTINGS } from './types'
+import { AUTO_KINDS, DEFAULT_SETTINGS, isVoiceOnly } from './types'
 import { beatShotText, blackText, langOf, preshootText, tailCutText } from './lang'
+import { OFF_SCREEN_VOICEOVER, lipsClosedClause, voiceModeOf } from './voiceMode'
 
 /* ------------------------------------------------------------------ *
  * 缝合引擎
@@ -147,8 +148,8 @@ export function classifySeam(
     }
   }
 
-  const lSubject = resolveSubjectId(last)
-  const rSubject = resolveSubjectId(first)
+  const lSubject = resolveSubjectId(last, ctx.entityById)
+  const rSubject = resolveSubjectId(first, ctx.entityById)
   if (lSubject && rSubject && lSubject === rSubject) {
     return {
       kind: 'take',
@@ -157,8 +158,11 @@ export function classifySeam(
     }
   }
 
-  const lSet = new Set(entityIdsOf(last))
-  const shared = entityIdsOf(first).find((id) => lSet.has(id))
+  const isVisual = (id: ID): boolean => !isVoiceOnly(ctx.entityById?.get(id) ?? {})
+  const lSet = new Set(entityIdsOf(last).filter(isVisual))
+  const shared = entityIdsOf(first)
+    .filter(isVisual)
+    .find((id) => lSet.has(id))
   const pair = `${nameOf(lSubject)} → ${nameOf(rSubject)}`
   return {
     kind: 'cut',
@@ -181,9 +185,9 @@ export function analyzeSeam(
   const lastBeat = lastNarrativeBeat(leftBeats)
   const firstBeat = firstNarrativeBeat(rightBeats)
 
-  const lastSubjectId = lastBeat ? resolveSubjectId(lastBeat) : null
-  const firstSubjectId = firstBeat ? resolveSubjectId(firstBeat) : null
-  const speakerId = firstSpeakerId(rightBeats)
+  const lastSubjectId = lastBeat ? resolveSubjectId(lastBeat, ctx.entityById) : null
+  const firstSubjectId = firstBeat ? resolveSubjectId(firstBeat, ctx.entityById) : null
+  const speakerId = firstSpeakerId(rightBeats, ctx.entityById)
 
   /*
    * 接缝两侧的场景：优先取**边界那一拍**的 sceneId。
@@ -347,7 +351,7 @@ export function analyzeSeam(
       level: 'info',
       message: `左段尾帧最后 ${(settings.seamFrames / settings.fps).toFixed(1)}s 切镜至 ${subjectLabel(targetId, ctx)}`
     })
-    const focused = leftBeats.some((b) => resolveSubjectId(b) === targetId)
+    const focused = leftBeats.some((b) => resolveSubjectId(b, ctx.entityById) === targetId)
     if (!focused) {
       issues.push({
         code: 'seam:defined-but-not-focused',
@@ -433,7 +437,7 @@ export function materializeSegment(
    */
   const keepAuto = policy === 'legacy' || !!ctx.freeze
 
-  const speakerId = firstSpeakerId(narrativeBeats)
+  const speakerId = firstSpeakerId(narrativeBeats, ctx.entityById)
   const lastBeat = narrativeBeats[narrativeBeats.length - 1]
 
   /*
@@ -551,10 +555,39 @@ export function beatShotLine(
   switch (beat.kind) {
     case 'dialogue': {
       const who = beat.speakerId
+      const speaker = who ? ctx.entityById?.get(who) : undefined
+      if (speaker && isVoiceOnly(speaker)) {
+        /*
+         * 旁白 / 画外音：人不在画面里，所以不能写 Only [说话人] is in frame，
+         * 也不写 says: <d> —— 这句的声音由音频关键帧提供，画面只描述这一拍。
+         */
+        const text = beatShotText(beat, lang)
+        const focus = resolveSubjectId(beat, ctx.entityById)
+        const only = focus && beat.entities.length > 1 ? ` Only ${nameOf(focus)} is in frame.` : ''
+        return `${head} ${text.replace(/\.?$/, '.')}${only}`
+      }
       const tag = subjectTagOf(who)
       const sx = sxTagOf(who)
+      const text = (beat.dialogue ?? '').trim()
+      if (voiceModeOf(beat) !== 'spoken') {
+        /*
+         * 画外音 / 内心话：H3 只认 `says in an off-screen voiceover` 这个完整短语。
+         * 说话人不在这一拍的主体里时不写 Only —— 镜头给的是听他说话的人或环境；
+         * 人在画面里（内心话，或显式把说话人加进主体）时补嘴唇不动的从句。
+         */
+        const onScreen =
+          !!who &&
+          (entityIdsOf(beat).includes(who) ||
+            beat.focusEntityId === who ||
+            resolveSubjectId(beat, ctx.entityById) === who)
+        const focus = resolveSubjectId(beat, ctx.entityById)
+        const only =
+          focus && entityIdsOf(beat).length > 1 ? ` Only ${nameOf(focus)} is in frame.` : ''
+        const lips = voiceModeOf(beat) === 'inner' || onScreen ? lipsClosedClause(nameOf(who)) : ''
+        return `${head}${only} ${tag} ${sx} ${OFF_SCREEN_VOICEOVER} <d>[Chinese] ${text}</d>${lips}`
+      }
       // says: / <d> 是结构锚点，只有台词本体保持中文
-      return `${head} Only ${nameOf(who)} is in frame. ${tag} ${sx} says: <d>[Chinese] ${(beat.dialogue ?? '').trim()}</d>`
+      return `${head} Only ${nameOf(who)} is in frame. ${tag} ${sx} says: <d>[Chinese] ${text}</d>`
     }
     case 'preshoot':
       return `${head} ${preshootText(lang, nameOf(beat.focusEntityId ?? beat.entities[0]))}`
@@ -568,7 +601,7 @@ export function beatShotLine(
       return `${head} ${blackText(lang)}`
     default: {
       const text = beatShotText(beat, lang)
-      const focus = resolveSubjectId(beat)
+      const focus = resolveSubjectId(beat, ctx.entityById)
       const only = focus && beat.entities.length > 1 ? ` Only ${nameOf(focus)} is in frame.` : ''
       return `${head} ${text.replace(/\.?$/, '.')}${only}`
     }

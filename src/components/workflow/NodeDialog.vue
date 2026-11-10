@@ -11,6 +11,7 @@ import { NAlert, NButton, NModal } from 'naive-ui'
 import ParamField from './ParamField.vue'
 import { GROUP_LABELS } from '@/domain/workflow'
 import { useLocalStore } from '@/stores/local'
+import { useSchemaStore } from '@/stores/schema'
 import type { NodeSpec, ParamValue } from '@/domain/workflow'
 import InfoTip from '@/components/common/InfoTip.vue'
 
@@ -27,6 +28,12 @@ const emit = defineEmits<{
 }>()
 
 const local = useLocalStore()
+const schema = useSchemaStore()
+
+/** 有多少项真的给了候选（能选而不是靠手拼） */
+const selectable = computed(
+  () => props.node?.params.filter((p) => (p.options?.length ?? 0) > 0).length ?? 0
+)
 
 const current = computed(() =>
   props.node
@@ -81,8 +88,12 @@ function onUpdate(param: string, value: ParamValue) {
 
       <div class="row" style="justify-content: space-between; margin-top: 14px">
         <span class="muted" style="font-size: 12px">
-          {{ node.params.length }} 个参数 · 改完立即写入当前模板
-          <template v-if="!local.ready"> · 未扫描本机模型（下拉只能选当前值）</template>
+          {{ node.params.length }} 个参数<template v-if="selectable"> · {{ selectable }} 项可直接选</template>
+          · 改完立即写入当前模板
+          <template v-if="!schema.hasOnline && !local.ready">
+            · 未连 ComfyUI 也未扫本机模型，下拉只能选当前值
+          </template>
+          <template v-else-if="!schema.hasOnline"> · 未连 ComfyUI，候选来自本机扫描</template>
         </span>
         <n-button size="small" quaternary @click="emit('reset', node.key)">恢复默认</n-button>
       </div>

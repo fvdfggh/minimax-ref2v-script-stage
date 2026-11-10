@@ -91,7 +91,8 @@ async function run() {
       prevTitle: props.prevTitle,
       nextTitle: props.nextTitle,
       requirement: brief.value.trim() || undefined,
-      language: props.settings.workLanguage
+      // 拆细是「建中文底稿」环节：固定中文，不跟随 workLanguage
+      language: 'zh'
     })
   } catch (e) {
     err.value = (e as Error).message || '拆细失败'

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton, NInput, NModal, NPopconfirm, NSpin, useMessage } from 'naive-ui'
 import { useSeriesStore } from '@/stores/series'
@@ -14,6 +14,7 @@ import RunJobRow from '@/components/run/RunJobRow.vue'
 import TopTabs from '@/components/TopTabs.vue'
 import { exportProjectFile, isBackend } from '@/db'
 import InfoTip from '@/components/common/InfoTip.vue'
+import { useViewClock } from '@/composables/keepAliveView'
 
 const router = useRouter()
 const series = useSeriesStore()
@@ -43,8 +44,8 @@ const backendReady = ref(false)
  * 数据源和运行页、右下角浮窗是**同一个** run store：不新开轮询，
  * 这里只借它已经维护好的推送 + 对账结果。
  */
-const now = ref(Date.now())
-let tickTimer: ReturnType<typeof setInterval> | null = null
+/** 秒级时钟：整页失活时自动停，回来再起 */
+const now = useViewClock()
 
 const agg = computed(() => aggregate(run.jobs))
 const activeJobs = computed(() => run.jobs.filter((j) => isActiveStatus(j.status)))
@@ -58,7 +59,7 @@ function clockOf(ts: number | null): string {
 }
 
 function openRun() {
-  void router.push('/run')
+  void router.push('/studio?view=comfy')
 }
 
 function openEpisode(id: string) {
@@ -75,13 +76,6 @@ onMounted(async () => {
   if (!storage.ready) return
   // 任务表也要读：这里要显示「谁在跑」，不能等用户切到运行页才去读
   await Promise.all([series.loadAll(), provider.load(), run.load()])
-  tickTimer = setInterval(() => {
-    now.value = Date.now()
-  }, 1000)
-})
-
-onUnmounted(() => {
-  if (tickTimer) clearInterval(tickTimer)
 })
 
 async function retryConnect() {
@@ -147,19 +141,19 @@ function episodeCount(s: { episodeIds?: string[] }): number {
         <TopTabs />
       </div>
       <div class="row">
-        <n-button quaternary @click="showStorage = true">
+        <n-button @click="showStorage = true">
           存储
           <span class="tag-chip" :class="isBackend() ? 'info' : 'mute'" style="margin-left: 6px">
             {{ isBackend() ? '后端目录' : '浏览器' }}
           </span>
         </n-button>
-        <n-button quaternary @click="showProvider = true">
+        <n-button @click="showProvider = true">
           模型设置
           <span class="tag-chip" :class="provider.ready ? 'info' : 'err'" style="margin-left: 6px">
             {{ provider.ready ? '已连接' : '未配置' }}
           </span>
         </n-button>
-        <n-button quaternary @click="showImport = true">导入项目</n-button>
+        <n-button @click="showImport = true">导入项目</n-button>
         <n-button type="primary" @click="showCreate = true">新建项目</n-button>
       </div>
     </div>
@@ -185,7 +179,7 @@ function episodeCount(s: { episodeIds?: string[] }): number {
             <span class="tag-chip run-chip">{{ agg.count }} 个任务</span>
             <span v-if="agg.known" class="muted run-pct">{{ agg.percent }}%</span>
           </div>
-          <n-button size="tiny" quaternary @click="openRun">打开运行台</n-button>
+          <n-button size="small" @click="openRun">打开运行台</n-button>
         </div>
         <div class="run-list">
           <RunJobRow

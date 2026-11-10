@@ -80,6 +80,12 @@
   --m-slate-line: #dfe4ec;
   --m-slate-ink: #3d4757;
 
+  /* 白模预演：青，和①拆解的蓝、③组合的绿分得开 */
+  --m-cyan: #147f8c;
+  --m-cyan-soft: #ecf7f8;
+  --m-cyan-line: #cbe6e9;
+  --m-cyan-ink: #0f5a63;
+
   /* ---------- 圆角 / 阴影 ---------- */
   --r-xs: 4px;
   --r-sm: 6px;
@@ -210,6 +216,11 @@ body {
   --stage: var(--m-teal);
   --stage-soft: var(--m-teal-soft);
   --stage-ink: var(--m-teal-ink);
+}
+[data-stage='previs'] {
+  --stage: var(--m-cyan);
+  --stage-soft: var(--m-cyan-soft);
+  --stage-ink: var(--m-cyan-ink);
 }
 [data-stage='complete'] {
   --stage: var(--m-amber);
@@ -870,6 +881,10 @@ body {
  *
  * 这两页以前各写一份 .console-head / .rv-head，宽度、内距、字重各不相同，
  * 观感上像两个软件。统一到这里，改一处两页一起变。
+ *
+ * ★ 视图切换一律靠左：品牌 / 返回 → 一级导航 → 页内 pill，右侧只放动作按钮。
+ *   以前这里是 space-between，把 pill 推到右上角，而工作台阶段 tab 却在左下角，
+ *   同一个软件里两排 tab 分踞屏幕两头。左内距统一 18px，各页切换条对齐。
  * ================================================================== */
 
 .page-head {
@@ -877,7 +892,7 @@ body {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 16px;
   padding: 0 16px 0 18px;
   border-bottom: 1px solid var(--line);
@@ -902,6 +917,27 @@ body {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+/* ==================================================================
+ * 运行台子视图工具条（工作流控制台 / 运行 / 运行状态 三块共用）
+ *
+ * 2026-11-05 三页合一：一级 page-head（品牌 + 一级导航 + 三块 pill）统一由
+ * StudioView 提供，子视图只留自己那几个低频操作。高度和底色都退一档，
+ * 免得和一级导航叠成两条一样粗的横条、分不清哪层是换工作面。
+ *
+ * ★ 和 .page-head 同一条规则：筛选 / 切换从 18px 左内距起排，不推到右端。
+ * ================================================================== */
+.view-toolbar {
+  flex: 0 0 auto;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 0 16px 0 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
 }
 
 /* 连接状态灯：一个点 + 一句话，替代原来占一整个面板的连接卡片 */

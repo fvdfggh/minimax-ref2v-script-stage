@@ -159,6 +159,26 @@ describe('阶段门禁', () => {
     expect(generationBlockers('keyframes', input).length).toBeGreaterThan(0)
   })
 
+  it('主体被删掉：① 拆解不通过，点名拍号与字段，出图出片都被拦', () => {
+    const input = healthy()
+    // e3 不在登记表里了，片段仍绑着它（删主体时刻意不改绑定）
+    input.beats = [
+      beat({ id: 'b0', dialogue: '你好', speakerId: 'e2', entities: ['e1', 'e3'] })
+    ]
+    const gates = evaluateGates(input)
+
+    expect(gates.split.passed).toBe(false)
+    expect(gates.split.errors.join(' / ')).toContain('不在登记表里')
+    expect(gates.split.errors.join(' / ')).toContain('第 1 拍')
+    expect(gates.split.errors.join(' / ')).toContain('主体')
+
+    // 下游页面都拿得到这条上游问题
+    expect(blockersFor('assemble', input).map((g) => g.key)).toContain('split')
+    // 生成前必须补回主体或重新绑定
+    expect(generationBlockers('keyframes', input).some((m) => m.includes('不在登记表里'))).toBe(true)
+    expect(generationBlockers('video', input).some((m) => m.includes('不在登记表里'))).toBe(true)
+  })
+
   it('缺场景：细节填充不通过，组合被拦', () => {
     const input = healthy()
     input.beats = [beat({ id: 'b0', sceneId: undefined })]

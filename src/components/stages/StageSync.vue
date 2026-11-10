@@ -3,14 +3,27 @@ import { computed, ref } from 'vue'
 import { NButton, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
-import { useAssemblyStore } from '@/stores/assembly'
+import { useAssemblyStore, type SegmentView } from '@/stores/assembly'
 import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
 import FieldRow from '@/components/FieldRow.vue'
-import { useSyncItems } from '@/composables/useSyncItems'
-import { batchOf, changedText, type SyncAction, type SyncBatch, type SyncItem } from '@/domain/fieldSync'
-import type { ID } from '@/domain/types'
+import StageAdvice from '@/components/StageAdvice.vue'
 import InfoTip from '@/components/common/InfoTip.vue'
+import { useSyncItems } from '@/composables/useSyncItems'
+import { fieldLabel } from '@/domain/fieldLabels'
+import {
+  actionText,
+  changedText,
+  forceStep,
+  itemActionText,
+  planSyncRuns,
+  syncLedger,
+  type SyncAction,
+  type SyncItem,
+  type SyncKind,
+  type SyncRun
+} from '@/domain/fieldSync'
+import type { ID } from '@/domain/types'
 
 const project = useProjectStore()
 const registry = useRegistryStore()
@@ -25,15 +38,15 @@ const schema = computed(() => project.fieldSchema)
 // 清单与判定都在 domain/fieldSync，这里只拿结果
 const { views, items, stats } = useSyncItems()
 
-type FilterKey = 'all' | 'zh' | 'en' | 'src' | 'manual'
+type FilterKey = 'all' | SyncKind
 const filter = ref<FilterKey>('all')
 
-const counts = computed(() => ({
-  all: items.value.length,
-  zh: items.value.filter((i) => i.changed === 'zh' && !i.needsManual).length,
-  en: items.value.filter((i) => i.changed === 'en').length,
-  src: items.value.filter((i) => i.changed === 'src').length,
-  manual: items.value.filter((i) => i.needsManual).length
+const counts = computed<Record<FilterKey, number>>(() => ({
+  all: stats.value.total,
+  zh: stats.value.byChanged.zh,
+  en: stats.value.byChanged.en,
+  src: stats.value.byChanged.src,
+  conflict: stats.value.byChanged.conflict
 }))
 
 const filters: Array<{ key: FilterKey; label: string }> = [
@@ -41,19 +54,11 @@ const filters: Array<{ key: FilterKey; label: string }> = [
   { key: 'zh', label: '中文改了' },
   { key: 'en', label: '英文改了' },
   { key: 'src', label: '引用变了' },
-  { key: 'manual', label: '待人工' }
+  { key: 'conflict', label: '两份都改了' }
 ]
 
 const shown = computed(() =>
-  filter.value === 'all'
-    ? items.value
-    : items.value.filter((i) =>
-        filter.value === 'manual'
-          ? i.needsManual
-          : filter.value === 'zh'
-            ? i.changed === 'zh' && !i.needsManual
-            : i.changed === filter.value
-      )
+  filter.value === 'all' ? items.value : items.value.filter((i) => i.kind === filter.value)
 )
 
 /** 按段分组：一次请求处理一段，列表也按段看 */
@@ -72,13 +77,18 @@ const groups = computed(() => {
     .sort((a, b) => a.segNo - b.segNo)
 })
 
+const manualCount = computed(() => stats.value.manual)
+const autoCount = computed(() => stats.value.total - stats.value.manual)
+
 /* ------------------------------------------------------------------ *
  * 执行
  * ------------------------------------------------------------------ */
 
-const busy = ref<Record<string, boolean>>({})
-const runningAll = ref(false)
+const workingAll = ref(false)
+const busyIds = ref<Set<string>>(new Set())
 const progress = ref('')
+
+const busyAny = computed(() => workingAll.value || busyIds.value.size > 0)
 
 function segLabel(n: number): string {
   return `seg${String(n).padStart(2, '0')}`
@@ -99,10 +109,11 @@ async function writeSide(pid: ID, groupId: ID, fields: Record<string, string>, l
   const summary = fields.summary
   const rest: Record<string, string> = { ...fields }
   delete rest.summary
-  if (summary) await assembly.setSummary(pid, groupId, summary, lang)
-  if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, lang)
+  if (summary) await assembly.setSummary(pid, groupId, summary, lang, 'ai')
+  if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, lang, 'ai')
 }
 
+/** 只留模型确实给了内容的字段：空串不能当成"已对齐" */
 function pick(fields: Record<string, string>, keys: string[]): Record<string, string> {
   const out: Record<string, string> = {}
   for (const k of keys) if ((fields[k] ?? '').trim()) out[k] = fields[k]
@@ -110,173 +121,289 @@ function pick(fields: Record<string, string>, keys: string[]): Record<string, st
 }
 
 /**
- * 同步一段。
+ * 跑一步：一段、一个方向、若干字段。
  *
- * steps 来自清单：引用变了先重生成中文，再重译英文；
- * 只有中文变了就只翻译，只有英文变了就只回写中文。
- * 手动指定方向（待人工那一类）时只跑指定的一步。
+ * 返回真正写进去的字段名。空结果不写、也不算对齐 —— 模型漏掉的字段
+ * 必须留在清单里，不能让基线把它盖过去。
  */
-async function runOne(batch: SyncBatch, only?: SyncAction) {
+async function execRun(
+  pid: ID,
+  v: SegmentView,
+  run: SyncRun,
+  freshZh: Map<ID, Record<string, string>>
+): Promise<string[]> {
+  const index = views.value.findIndex((x) => x.group.id === run.groupId)
+
+  if (run.step === 'regen') {
+    progress.value = `${segLabel(run.segNo)} 按新引用重生成中文…`
+    const out = await pipeline.runSegmentFill(
+      {
+        schema: schema.value,
+        groupBeats: v.beats,
+        entities: registry.entities,
+        seamFromPrev: v.seam,
+        nextSeam: v.nextSeam,
+        existing: { ...v.fields },
+        segmentIndex: index,
+        segmentTotal: views.value.length,
+        frames: v.frames,
+        language: 'zh'
+      },
+      settings.value
+    )
+    const picked = pick(out, run.keys)
+    const keys = Object.keys(picked)
+    if (!keys.length) return []
+    await writeSide(pid, run.groupId, picked, 'zh')
+    // 紧跟着的 translate 必须用新中文，不能再看旧快照
+    freshZh.set(run.groupId, { ...v.fields, ...picked })
+
+    /*
+     * 只有整段的模型字段都重做过，才能把这段标成"按当前内容生成"。
+     * 只补了一格就整段放行，其余字段的过期提示会被一起抹掉。
+     */
+    const contentKeys = schema.value
+      .filter((f) => f.source === 'llm' && (v.fields[f.key] ?? '').trim())
+      .map((f) => f.key)
+    if (contentKeys.every((k) => keys.includes(k))) {
+      await assembly.markGenerated(pid, run.groupId, v.beats, registry.entities, v.frames)
+    }
+    return keys
+  }
+
+  if (run.step === 'translate') {
+    progress.value = `${segLabel(run.segNo)} 重译英文…`
+    const out = await pipeline.runLocalizeOne(
+      {
+        id: run.groupId,
+        schema: schema.value,
+        beats: v.beats,
+        entities: registry.entities,
+        fields: { ...(freshZh.get(run.groupId) ?? v.fields) },
+        index,
+        total: views.value.length,
+        frames: v.frames,
+        direction: 'zh2en'
+      },
+      settings.value,
+      entityNameMap()
+    )
+    const picked = pick(out, run.keys)
+    const keys = Object.keys(picked)
+    if (!keys.length) return []
+    await writeSide(pid, run.groupId, picked, 'en')
+    return keys
+  }
+
+  progress.value = `${segLabel(run.segNo)} 按英文回写中文…`
+  const out = await pipeline.runLocalizeOne(
+    {
+      id: run.groupId,
+      schema: schema.value,
+      beats: v.beats,
+      entities: registry.entities,
+      fields: { ...v.fieldsEn },
+      index,
+      total: views.value.length,
+      frames: v.frames,
+      direction: 'en2zh'
+    },
+    settings.value,
+    entityNameMap()
+  )
+  const picked = pick(out, run.keys)
+  const keys = Object.keys(picked)
+  if (!keys.length) return []
+  await writeSide(pid, run.groupId, picked, 'zh')
+  return keys
+}
+
+/**
+ * 执行一份计划。
+ *
+ * 一项的所有步骤都写成功，才记「对齐」：重生成成功、重译失败时，
+ * 基线不能把 zh-newer 抹成 both。
+ */
+async function execRuns(runs: SyncRun[]): Promise<{ done: number; total: number; failed: number }> {
+  const pid = project.currentId
+  if (!pid || !runs.length) return { done: 0, total: 0, failed: 0 }
+
+  const ledger = syncLedger(runs)
+  const freshZh = new Map<ID, Record<string, string>>()
+  let failed = 0
+
+  for (const run of runs) {
+    const v = views.value.find((x) => x.group.id === run.groupId)
+    if (!v) {
+      failed++
+      continue
+    }
+    try {
+      const keys = await execRun(pid, v, run, freshZh)
+      ledger.complete(run, keys)
+    } catch (e) {
+      failed++
+      message.error(`${segLabel(run.segNo)} ${actionText(run.step)}失败：${(e as Error).message}`, {
+        duration: 6000
+      })
+    }
+  }
+  progress.value = ''
+
+  // 一项的所有步骤都写成功，才记「对齐」
+  for (const [gid, keys] of ledger.settled()) {
+    const v = views.value.find((x) => x.group.id === gid)
+    if (v) await assembly.markSynced(pid, gid, v.hash, keys)
+  }
+
+  const { done, total } = ledger.stats()
+  return { done, total, failed }
+}
+
+/**
+ * 跑一组清单项；`all` 只影响按钮的 loading 归属。
+ *
+ * 返回是否真的发出了请求 —— 没配置供应商时不该再补一句"另有 N 项待你决定"，
+ * 那会让人以为刚才那轮已经处理完了自动项。
+ */
+async function runPlan(list: SyncItem[], all = false): Promise<boolean> {
+  if (busyAny.value) return false
+  const auto = list.filter((i) => !i.needsManual)
+  if (!auto.length) {
+    message.info('这些项方向不唯一，先按行选一个方向')
+    return false
+  }
+  if (!provider.ready) {
+    message.warning('请先在模型设置里配置好供应商')
+    return false
+  }
+
+  if (all) workingAll.value = true
+  else busyIds.value = new Set(auto.map((i) => i.id))
+  try {
+    const res = await execRuns(planSyncRuns(auto))
+    const rest = res.total - res.done
+    if (!res.done && !res.failed) {
+      message.warning('模型没有返回可用内容，清单没有变化')
+    } else if (res.failed) {
+      message.warning(`已完成 ${res.done} 项，${rest} 项没做完（${res.failed} 次请求失败）`)
+    } else if (rest) {
+      message.success(`已对齐 ${res.done} 项，${rest} 项还没写完`)
+    } else {
+      message.success(`已对齐 ${res.done} 项`)
+    }
+    return true
+  } finally {
+    workingAll.value = false
+    busyIds.value = new Set()
+    progress.value = ''
+  }
+}
+
+/** 一键自动对齐：只跑不需要人定方向的部分 */
+async function syncAll() {
+  const auto = items.value.filter((i) => !i.needsManual)
+  if (!auto.length) {
+    message.info('没有可自动对齐的项：都要先选方向')
+    return
+  }
+  if (!(await runPlan(auto, true))) return
+  const rest = manualCount.value
+  if (rest) message.info(`另有 ${rest} 项待你决定`)
+}
+
+/** 单行：默认方向，或用户指定的那一步 */
+function act(item: SyncItem, step?: SyncAction) {
+  void runPlan([step ? forceStep(item, step) : item])
+}
+
+/** 保留差异：记下此刻的三方快照，之后不再提醒，直到内容或引用再变 */
+async function keep(item: SyncItem) {
+  const pid = project.currentId
+  const v = views.value.find((x) => x.group.id === item.groupId)
+  if (!pid || !v) return
+  await assembly.markKept(pid, item.groupId, v.hash, [item.fieldKey])
+  message.success('已记下：这一项不再要求两份一致')
+}
+
+/** 重新校验：清掉对齐/保留记录，按写入时间重新判一遍（不改内容） */
+async function recheck() {
   const pid = project.currentId
   if (!pid) return
-  const v = views.value.find((x) => x.group.id === batch.groupId)
-  if (!v) return
+  const changed = await assembly.recheckSync(pid)
+  message.info(changed ? '已清掉对齐记录，按写入时间重新判定' : '本来就没有对齐记录，无需重置')
+}
+
+const autoOf = (list: SyncItem[]) => list.filter((i) => !i.needsManual)
+
+/** 段头按钮：只处理能自动的部分 */
+function groupAction(list: SyncItem[]): string {
+  const n = autoOf(list).length
+  return n ? `对齐本段 ${n} 项` : '先给每项选方向'
+}
+
+function groupHint(list: SyncItem[]): string {
+  const auto = autoOf(list).length
+  const manual = list.length - auto
+  if (!auto) return `${manual} 项要你定方向`
+  return manual ? `${auto} 项可自动 · ${manual} 项待定` : `${auto} 项可自动对齐`
+}
+
+/* ------------------------------------------------------------------ *
+ * 行内对照
+ * ------------------------------------------------------------------ */
+
+const expanded = ref<Set<string>>(new Set())
+
+function toggleExpand(id: string) {
+  const next = new Set(expanded.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expanded.value = next
+}
+
+/* ------------------------------------------------------------------ *
+ * 上游素材变了、字段还没生成的段
+ * ------------------------------------------------------------------ */
+
+const staleEmpty = computed(() => {
+  const listed = new Set(items.value.map((i) => i.groupId))
+  return views.value
+    .map((v, i) => ({ v, segNo: i + 1 }))
+    .filter(({ v }) => v.stale && !listed.has(v.group.id))
+})
+
+/** 这些段没有"两份对不上"，只有"还没生成"——按新素材整段做一次 */
+async function generateStaleEmpty() {
   if (!provider.ready) {
     message.warning('请先在模型设置里配置好供应商')
     return
   }
+  const targets = staleEmpty.value
+  if (!targets.length || busyAny.value) return
 
-  const steps = only ? [only] : batch.steps
-  busy.value = { ...busy.value, [batch.groupId]: true }
-  try {
-    const index = views.value.findIndex((x) => x.group.id === v.group.id)
-
-    if (steps.includes('regen')) {
-      progress.value = `${segLabel(batch.segNo)} 按新引用重生成中文…`
-      const out = await pipeline.runSegmentFill(
-        {
-          schema: schema.value,
-          groupBeats: v.beats,
-          entities: registry.entities,
-          seamFromPrev: v.seam,
-          nextSeam: v.nextSeam,
-          existing: { ...v.fields },
-          segmentIndex: index,
-          segmentTotal: views.value.length,
-          frames: v.frames,
-          language: 'zh'
-        },
-        settings.value
-      )
-      await writeSide(pid, v.group.id, out, 'zh')
-      await assembly.markGenerated(pid, v.group.id, v.beats, registry.entities, v.frames)
+  const list: SyncItem[] = []
+  for (const { v, segNo } of targets) {
+    for (const f of schema.value) {
+      if (f.source !== 'llm') continue
+      list.push({
+        id: `${v.group.id}:${f.key}`,
+        groupId: v.group.id,
+        segNo,
+        fieldKey: f.key,
+        label: fieldLabel(f),
+        kind: 'src',
+        steps: ['regen', 'translate'],
+        reason: '按新素材生成',
+        needsManual: false,
+        zh: '',
+        en: '',
+        canKeep: false
+      })
     }
-
-    if (steps.includes('translate')) {
-      progress.value = `${segLabel(batch.segNo)} 重译英文…`
-      const out = await pipeline.runLocalizeOne(
-        {
-          id: v.group.id,
-          schema: schema.value,
-          beats: v.beats,
-          entities: registry.entities,
-          fields: { ...v.fields },
-          index,
-          total: views.value.length,
-          frames: v.frames,
-          direction: 'zh2en'
-        },
-        settings.value,
-        entityNameMap()
-      )
-      await writeSide(pid, v.group.id, pick(out, batch.keys), 'en')
-    }
-
-    if (steps.includes('backtranslate')) {
-      progress.value = `${segLabel(batch.segNo)} 按英文回写中文…`
-      const out = await pipeline.runLocalizeOne(
-        {
-          id: v.group.id,
-          schema: schema.value,
-          beats: v.beats,
-          entities: registry.entities,
-          fields: { ...v.fieldsEn },
-          index,
-          total: views.value.length,
-          frames: v.frames,
-          direction: 'en2zh'
-        },
-        settings.value,
-        entityNameMap()
-      )
-      await writeSide(pid, v.group.id, pick(out, batch.keys), 'zh')
-    }
-
-    // 记下「这一段这几项此刻已经对齐」，之后谁再改都能立刻看出来
-    await assembly.markSynced(pid, v.group.id, v.hash, batch.keys)
-  } finally {
-    const next = { ...busy.value }
-    delete next[batch.groupId]
-    busy.value = next
-    progress.value = ''
   }
+  await runPlan(list, true)
 }
-
-/** 单段同步：整段的全部待同步项一起处理 */
-async function syncGroup(groupId: ID, only?: SyncAction) {
-  const batch = batchOf(items.value).find((b) => b.groupId === groupId)
-  if (!batch) {
-    // 待人工的段没有自动步骤：按用户选的方向临时造一个批次
-    const own = items.value.filter((i) => i.groupId === groupId)
-    if (!own.length) return
-    await runOne(
-      {
-        groupId,
-        segNo: own[0].segNo,
-        keys: own.map((i) => i.fieldKey),
-        steps: only ? [only] : [],
-        items: own
-      },
-      only
-    )
-    return
-  }
-  try {
-    await runOne(batch, only)
-    message.success(`${segLabel(batch.segNo)} 已同步`)
-  } catch (e) {
-    message.error(`${segLabel(batch.segNo)} 同步失败：${(e as Error).message}`, { duration: 6000 })
-  }
-}
-
-/** 一键同步：按段串行跑，失败不停，最后统一报数 */
-async function syncAll() {
-  if (runningAll.value) return
-  const batches = batchOf(items.value)
-  if (!batches.length) {
-    message.info('没有需要自动同步的内容')
-    return
-  }
-  runningAll.value = true
-  let ok = 0
-  let fail = 0
-  try {
-    for (const b of batches) {
-      try {
-        await runOne(b)
-        ok++
-      } catch {
-        fail++
-      }
-    }
-  } finally {
-    runningAll.value = false
-    progress.value = ''
-  }
-  if (fail) message.warning(`同步完成：成功 ${ok} 段，失败 ${fail} 段`)
-  else message.success(`同步完成：${ok} 段已对齐`)
-}
-
-/** 这一段点一下会发生什么：只翻译 / 只回写 / 重做 */
-function groupAction(list: SyncItem[]): string {
-  if (list.some((i) => i.needsManual)) return '先定方向'
-  const steps = new Set(list.flatMap((i) => i.steps))
-  if (steps.has('regen')) return '按新引用重做'
-  if (steps.size === 1) return steps.has('translate') ? '重译英文' : '回写中文'
-  return '同步这一段'
-}
-
-/** 段头那句方向说明；待人工时直说要人定 */
-function groupHint(list: SyncItem[]): string {
-  if (list.some((i) => i.needsManual)) return '两份都改过，需选一个方向'
-  const steps = new Set(list.flatMap((i) => i.steps))
-  if (steps.has('regen')) return '中文重生成后重译英文'
-  if (steps.size === 1) return steps.has('translate') ? '英文对齐中文' : '中文对齐英文'
-  return '中英互相补齐'
-}
-
-const manualCount = computed(() => stats.value.manual)
-const busyAny = computed(() => runningAll.value || Object.keys(busy.value).length > 0)
 </script>
 
 <template>
@@ -289,18 +416,19 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
       <span v-if="manualCount" class="sy-fact err">{{ manualCount }} 项要你定</span>
       <span class="sy-spacer" />
       <span v-if="progress" class="sy-progress">{{ progress }}</span>
-      <n-button size="small" :disabled="!items.length || busyAny" :loading="runningAll" @click="syncAll">
-        全部同步（{{ stats.total }}）
+      <n-button size="small" :disabled="busyAny" @click="recheck">重新校验</n-button>
+      <n-button size="small" :disabled="!autoCount || busyAny" :loading="workingAll" @click="syncAll">
+        自动对齐{{ autoCount ? `（${autoCount}）` : '' }}
       </n-button>
     </div>
 
     <!-- 一行说清这一页在做什么：不让用户猜"同步"是复制还是重写 -->
     <p class="sy-note">
-      中英各存一份，把落后的一份按改过的那份重做
+      中文是工作稿，英文是终稿；一格里只改落后的一份
       <InfoTip
         size="sm"
-        :width="360"
-        text="哪一份刚被改过，另一份就落后了 —— 这里重做的就是落后那份。&#10;引用（片段或主体）改过时两份都算旧稿，一起重做。"
+        :width="420"
+        text="每一项只给一个方向：中文改了就重译英文，英文改了就回写中文，两样都改了就把选择权交给你。&#10;引用（片段或主体）改过时两份都算旧稿：按新引用重做会先重生成中文、再用新中文重译。&#10;「保留差异」记下此刻的三份指纹，之后不再提醒；任何一侧或引用再变，它会重新回到清单。"
       />
     </p>
 
@@ -317,9 +445,20 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
       </button>
     </div>
 
+    <!-- 上游素材变了、字段还没生成的段：需要"生成"而非"同步" -->
+    <div v-if="staleEmpty.length" class="sy-stale-bar">
+      <span class="sy-stale-icon">⚠</span>
+      <span class="sy-stale-text">
+        {{ staleEmpty.length }} 段的上游素材（片段 / 主体）已改动，字段尚未生成
+      </span>
+      <n-button size="tiny" :loading="workingAll" :disabled="busyAny" @click="generateStaleEmpty">
+        按新素材生成
+      </n-button>
+    </div>
+
     <div class="sy-body">
       <!-- 空状态：说明"没有"和"还没做"是两回事 -->
-      <div v-if="!items.length" class="sy-empty">
+      <div v-if="!items.length && !staleEmpty.length" class="sy-empty">
         <b>两份内容是对齐的</b>
         <span>中文、英文、以及它们引用的片段与主体，都没有不一致的地方。</span>
       </div>
@@ -333,9 +472,9 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
             <span class="sy-spacer" />
             <n-button
               size="tiny"
-              :loading="busy[g.groupId]"
-              :disabled="busyAny"
-              @click="syncGroup(g.groupId)"
+              :disabled="!autoOf(g.items).length || busyAny"
+              :loading="busyIds.size > 0 && autoOf(g.items).some((i) => busyIds.has(i.id))"
+              @click="runPlan(g.items)"
             >
               {{ groupAction(g.items) }}
             </n-button>
@@ -349,31 +488,87 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
             :field-key="it.fieldKey"
             :tone="it.needsManual ? 'warn' : 'plain'"
           >
-            <span class="it-tag" :class="`k-${it.changed}`">{{ changedText(it) }}</span>
-            <span class="it-why">{{ it.reason }}</span>
+            <div class="it-main">
+              <span class="it-tag" :class="`k-${it.kind}`">{{ changedText(it) }}</span>
+              <span class="it-why">{{ it.reason }}</span>
+            </div>
 
-            <!--
-              只有「待人工」的行才需要单独按钮：两份都改过，方向得人来定。
-              其余行不重复给按钮 —— 同一段三项一起处理就够了，三个「回写中文」
-              并排只会让人以为要一个个点。
-            -->
-            <template v-if="it.needsManual">
-              <button class="it-act" @click="syncGroup(g.groupId, 'translate')">以中文为准</button>
-              <button class="it-act" @click="syncGroup(g.groupId, 'backtranslate')">以英文为准</button>
-            </template>
+            <!-- 两份并排：光看"谁落后"没用，得先看见两边到底差在哪 -->
+            <div
+              class="it-pair"
+              :class="{ open: expanded.has(it.id) }"
+              title="点一下展开 / 收起全文"
+              @click="toggleExpand(it.id)"
+            >
+              <div class="it-side">
+                <em>中</em>
+                <span class="it-text">{{ it.zh || '（空）' }}</span>
+              </div>
+              <div class="it-side">
+                <em>英</em>
+                <span class="it-text">{{ it.en || '（空）' }}</span>
+              </div>
+            </div>
+
+            <div class="it-acts">
+              <!-- 待人工：两份都改过，方向只能人来定 -->
+              <template v-if="it.kind === 'conflict'">
+                <n-button size="tiny" :disabled="busyAny" @click="act(it, 'translate')">
+                  以中文为准
+                </n-button>
+                <n-button size="tiny" :disabled="busyAny" @click="act(it, 'backtranslate')">
+                  以英文为准
+                </n-button>
+              </template>
+
+              <n-button
+                v-else
+                size="tiny"
+                :disabled="busyAny"
+                :loading="busyIds.has(it.id)"
+                @click="act(it)"
+              >
+                {{ itemActionText(it) }}
+              </n-button>
+
+              <!-- 引用变了：默认整段重做，但也允许只重译或干脆维持现状 -->
+              <n-button
+                v-if="it.kind === 'src' && it.zh"
+                size="tiny"
+                :disabled="busyAny"
+                :loading="busyIds.has(it.id)"
+                @click="act(it, 'translate')"
+              >
+                只重译英文
+              </n-button>
+
+              <n-button v-if="it.canKeep" size="tiny" :disabled="busyAny" @click="keep(it)">
+                保留差异
+              </n-button>
+            </div>
           </FieldRow>
         </section>
 
         <p v-if="manualCount" class="sy-foot">
-          标「待人工」的字段两侧都被改过，方向得你来定
+          标「两份都改了」的项没有唯一的变化点；自动选哪边都会丢掉一边的改动，所以只把方向摆出来
           <InfoTip
             size="sm"
-            :width="340"
-            text="自动同步无论选哪边都会丢掉一边的改动，所以这里只把两个方向摆出来，按你的判断点。"
+            :width="360"
+            text="定完方向之后，它就和普通项一样进入自动对齐；下一轮「自动对齐」会一起处理。"
           />
         </p>
       </template>
     </div>
+
+    <!-- 同步页只改段字段，且补丁自带 lang：写中文还是英文由每条意见自己说 -->
+    <StageAdvice
+      stage="sync"
+      :presets="[
+        '英文还是旧直译，按改过的中文重译一遍',
+        '有几段只有英文有内容，帮我回写中文',
+        '中文和英文说的不是同一件事，帮我判断以哪边为准'
+      ]"
+    />
   </div>
 </template>
 
@@ -469,6 +664,29 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
   cursor: default;
 }
 
+.sy-stale-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 20px;
+  padding: 8px 12px;
+  border: 1px solid var(--warn, #b8860b);
+  border-radius: 6px;
+  background: var(--warn-soft, rgba(184, 134, 11, 0.08));
+  font-size: 12px;
+  color: var(--text);
+}
+
+.sy-stale-icon {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.sy-stale-text {
+  flex: 1;
+  line-height: 1.5;
+}
+
 .sy-body {
   padding: 0 20px;
 }
@@ -515,8 +733,12 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
   color: var(--muted);
 }
 
-/* 一条同步项：徽章上是字段名，条内左边「改了什么」，右边是方向按钮 */
+/* 一条同步项：徽章上是字段名，条内先「改了什么」，再两份对照，最后是方向 */
 .item {
+  padding: 4px 0;
+}
+
+.it-main {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
@@ -540,14 +762,10 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
   background: var(--warn-soft, rgba(184, 134, 11, 0.12));
 }
 
-.k-src {
+.k-src,
+.k-conflict {
   color: var(--err);
   background: var(--err-soft);
-}
-
-.it-align {
-  font-size: 12px;
-  color: var(--text);
 }
 
 .it-why {
@@ -555,23 +773,55 @@ const busyAny = computed(() => runningAll.value || Object.keys(busy.value).lengt
   color: var(--muted);
 }
 
-.it-act {
-  border: none;
-  background: none;
-  padding: 0;
-  font-size: 12px;
-  color: var(--accent);
+.it-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 12px;
+  margin: 4px 0 2px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--panel-2, rgba(0, 0, 0, 0.025));
   cursor: pointer;
 }
 
-.it-act:hover {
-  text-decoration: underline;
+.it-side {
+  display: flex;
+  gap: 5px;
+  min-width: 0;
 }
 
-.it-act:disabled {
+.it-side em {
+  flex: 0 0 auto;
+  font-style: normal;
+  font-size: 10.5px;
   color: var(--muted);
-  cursor: default;
-  text-decoration: none;
+  line-height: 18px;
+}
+
+.it-text {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.it-pair.open .it-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.it-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .sy-foot {

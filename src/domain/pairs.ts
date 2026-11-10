@@ -4,6 +4,7 @@ import type {
   FieldPair,
   FieldPairMap,
   FieldSide,
+  FieldSideBy,
   FieldSync,
   ID,
   Lang
@@ -55,30 +56,56 @@ export function hashOfSource(srcHash: string | undefined): string {
  * `srcHash` 是这一段**当前**的内容指纹。给了它，才能判断引用有没有变过：
  * 上游改了一个片段、改了某个主体的外观，这一段的两份稿子就都过期了 ——
  * 而且这个变化跟"哪一侧更新"无关，两侧都得重做。
+ *
+ * 判定顺序是硬规则（冲突 > 引用 > 单侧）：
+ *   1. 两侧相对基线都改过 → conflict。此时已经说不清该听谁的，引用变没变
+ *      都不改变结论 —— 先让人定方向，再谈重做。
+ *   2. 引用改了 → src-newer，两份都成了旧稿。
+ *   3. 只有一侧改了 → zh-newer / en-newer。
+ *
+ * `segmentStale` 只对**没有基线**的老记录起作用：没有"上次对齐"可比，
+ * 时间戳又说不清引用变没变，整段过期就是唯一的线索。
  */
-export function syncOf(pair: FieldPair | undefined, srcHash?: string): FieldSync {
+export function syncOf(
+  pair: FieldPair | undefined,
+  srcHash?: string,
+  segmentStale = false
+): FieldSync {
   const zh = valueOfSide(pair, 'zh')
   const en = valueOfSide(pair, 'en')
   if (!zh && !en) return 'empty'
 
   const base = pair?.synced
   const src = hashOfSource(srcHash)
-  if (base && src && src !== base.src) return 'src-newer'
 
-  if (!zh && en) return 'en-only'
-  if (zh && !en) return 'zh-only'
+  // 人工保留过的差异：三方都没变就维持「已知不同」，不再提醒
+  const keep = pair?.ignored
+  if (
+    keep &&
+    hashOfSide(pair?.zh) === keep.zh &&
+    hashOfSide(pair?.en) === keep.en &&
+    (!src || src === keep.src)
+  ) {
+    return 'kept'
+  }
 
   if (base) {
     const zhChanged = hashOfSide(pair?.zh) !== base.zh
     const enChanged = hashOfSide(pair?.en) !== base.en
-    // 两侧都被改过：没有"变化点"，不能自动对齐任何一边，必须人来定
     if (zhChanged && enChanged) return 'conflict'
+    if (src && src !== base.src) return 'src-newer'
     if (zhChanged) return 'zh-newer'
     if (enChanged) return 'en-newer'
     return 'both'
   }
 
-  // 没有基线（老数据 / 手工写入）：只能退回时间戳
+  // 没有基线：引用变了就只能整份重做，不能再按时间戳挑一侧
+  if (segmentStale && (zh || en)) return 'src-newer'
+
+  if (!zh && en) return 'en-only'
+  if (zh && !en) return 'zh-only'
+
+  // 老数据（早期记录 / 手工写入）：只能退回时间戳
   const zAt = pair?.zh?.at ?? 0
   const eAt = pair?.en?.at ?? 0
   if (zAt > eAt) return 'zh-newer'
@@ -137,7 +164,22 @@ export function migrateLegacyPairs(
   return out
 }
 
-/** 写入一份内容，返回新的 pair（不改原对象） */
-export function withSide(pair: FieldPair | undefined, lang: Lang, value: string, at: number): FieldPair {
-  return { ...(pair ?? {}), [lang]: { v: value, at, h: contentHash(value) } }
+/**
+ * 写入一份内容，返回新的 pair（不改原对象）。
+ *
+ * `by` 不传表示调用方不知道来源（程序同步 / 早期数据）：沿用这一侧原有的
+ * 标记，否则一次自动重排就会把"人工手改"的身份抹掉。
+ */
+export function withSide(
+  pair: FieldPair | undefined,
+  lang: Lang,
+  value: string,
+  at: number,
+  by?: FieldSideBy
+): FieldPair {
+  const prev = sideOf(pair, lang)
+  const side: FieldSide = { v: value, at, h: contentHash(value) }
+  const mark = by ?? prev?.by
+  if (mark) side.by = mark
+  return { ...(pair ?? {}), [lang]: side }
 }

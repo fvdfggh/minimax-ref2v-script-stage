@@ -12,6 +12,7 @@ import { useProjectStore } from './project'
 import { useRegistryStore } from './registry'
 import { useBeatStore } from './beats'
 import { useAssemblyStore, type SegmentView } from './assembly'
+import { useOutputsStore } from './outputs'
 
 const S: ProjectSettings = { ...DEFAULT_SETTINGS }
 
@@ -425,6 +426,44 @@ describe('stores 端到端（真实 IndexedDB 语义）', () => {
     expect(views[0].frames % 17).toBe(0)
   })
 
+  it('对齐下段是段级人工标记：落库、三态可辨，且不改帧长家族', async () => {
+    const { p, beats, registry } = await seed()
+    const assembly = useAssemblyStore()
+    const project = useProjectStore()
+    await assembly.load(p.id)
+    await assembly.createAssembly(p.id, '手工', 'manual', beats.beats, S, registry.entityById)
+    const asmId = assembly.current!.id
+    await assembly.setGroups(asmId, [{ id: 'g1', beatIds: beats.ordered.map((b) => b.id) }])
+
+    const build = () =>
+      assembly.buildSegmentViews(
+        assembly.current!,
+        beats.beats,
+        S,
+        registry.entityById,
+        project.fieldSchema
+      )
+
+    const before = build()[0]
+    // 老数据没这个字段 = 未手动设过，打包时仍沿用接缝自动判定
+    expect(before.alignToNext).toBeUndefined()
+
+    await assembly.setGroupAlignToNext(asmId, 'g1', true)
+    const on = build()[0]
+    expect(on.alignToNext).toBe(true)
+    // 焊接不改帧长：家族仍由 refPrev 定，副帧没被清（那是 setGroupRefPrev 才做的事）
+    expect(on.frames).toBe(before.frames)
+    expect(on.refPrev).toBe(before.refPrev)
+    expect(on.padTotal).toBe(before.padTotal)
+
+    await assembly.setGroupAlignToNext(asmId, 'g1', false)
+    const off = build()[0]
+    expect(off.alignToNext).toBe(false)
+    expect(off.frames).toBe(before.frames)
+    // 真的写进 Group 了，不是只改了内存里的视图
+    expect(assembly.current!.groups[0].alignToNext).toBe(false)
+  })
+
   it('副帧分布可手工调整，合计始终维持对齐', async () => {
     const { p, beats, registry } = await seed()
     const assembly = useAssemblyStore()
@@ -506,5 +545,79 @@ describe('stores 端到端（真实 IndexedDB 语义）', () => {
     expect(assembly.isFieldLocked(gid, 'detailed_description')).toBe(false)
     const unlocked = rebuild()[0].fields.detailed_description
     expect(unlocked).toContain('改过的标题B')
+  })
+
+  it('记下写入来源：手改与 AI 各记各的，清掉存稿后派生字段重新跟随分镜', async () => {
+    const { p, assembly, rebuild } = await setupSingleSegment()
+    const gid = rebuild()[0].group.id
+
+    await assembly.setField(p.id, gid, 'detailed_description', '手改中文', 'zh', 'user')
+    await assembly.setField(p.id, gid, 'detailed_description', 'ai english', 'en', 'ai')
+    expect(assembly.fieldSide(gid, 'detailed_description', 'zh')?.by).toBe('user')
+    expect(assembly.fieldSide(gid, 'detailed_description', 'en')?.by).toBe('ai')
+
+    // 模型写的摘要也标成 ai，不再被当成人工锁定
+    await assembly.setSummary(p.id, gid, 'AI 摘要', 'zh', 'ai')
+    expect(assembly.fieldSide(gid, 'summary', 'zh')?.by).toBe('ai')
+
+    // 清掉两侧存稿 → 派生字段回到引擎计算，摘要不受影响
+    await assembly.clearFields(p.id, gid, ['detailed_description'], 'zh')
+    await assembly.clearFields(p.id, gid, ['detailed_description'], 'en')
+    expect(assembly.fieldSide(gid, 'detailed_description', 'zh')).toBeUndefined()
+    expect(assembly.fieldSide(gid, 'detailed_description', 'en')).toBeUndefined()
+    expect(rebuild()[0].fields.detailed_description).toBeTruthy()
+    expect(rebuild()[0].fields.summary).toBe('AI 摘要')
+  })
+})
+
+describe('产物段表：帧长变化后同步（不重探缓存）', () => {
+  beforeEach(async () => {
+    await freshDb()
+    setActivePinia(createPinia())
+  })
+
+  /** 空地址让 load 在发探测请求之前早退，测试只关心段表计划字段 */
+  const ctx = {
+    baseUrl: '',
+    nodeId: '',
+    workflowName: '',
+    timelineSource: 'local' as const,
+    timeline: null,
+    fps: 24
+  }
+
+  it('帧长/引用关系变了只刷计划字段，成片状态原样保留', async () => {
+    const outputs = useOutputsStore()
+    await outputs.load(ctx, [
+      { frames: 136, beatCount: 2, refPrev: false },
+      { frames: 141, beatCount: 3, refPrev: true }
+    ])
+    expect(outputs.rows.map((r) => r.frames)).toEqual([136, 141])
+    // 假装探测到了一采成片
+    outputs.rows[0].first.hasClip = true
+
+    // 交付页切「引用上段」→ 帧长家族变了，段表要跟着走
+    outputs.syncPlan([
+      { frames: 119, beatCount: 2, refPrev: false },
+      { frames: 141, beatCount: 3, refPrev: false }
+    ])
+    expect(outputs.rows.map((r) => r.frames)).toEqual([119, 141])
+    expect(outputs.rows.map((r) => r.seconds)).toEqual([119 / 24, 141 / 24])
+    expect(outputs.rows[1].refPrev).toBe(false)
+    // 关键：不重发探测，缓存状态还在
+    expect(outputs.rows[0].first.hasClip).toBe(true)
+    expect(outputs.probed).toBe(false)
+    // 之后 reload 用的也是新计划，不会把旧帧数带回来
+    expect(outputs.lastPlan[0].frames).toBe(119)
+  })
+
+  it('段数变了不硬套：段位已错位，留给 refresh 重探', async () => {
+    const outputs = useOutputsStore()
+    await outputs.load(ctx, [
+      { frames: 136, beatCount: 2 },
+      { frames: 141, beatCount: 3 }
+    ])
+    outputs.syncPlan([{ frames: 200, beatCount: 5 }])
+    expect(outputs.rows.map((r) => r.frames)).toEqual([136, 141])
   })
 })

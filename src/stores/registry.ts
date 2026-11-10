@@ -52,6 +52,29 @@ export const useRegistryStore = defineStore('registry', () => {
   const entities = ref<Entity[]>([])
   const assets = ref<Asset[]>([])
   const loading = ref(false)
+
+  /**
+   * 素材「同名覆盖」的运行时版本号（按 asset id）。
+   *
+   * 重拼主体参考图 / 手工换图 / 关键帧重出，都是把新像素写回同一个
+   * `PictureN.png`、`kf_xxx.png`：磁盘上的文件变了，URL 却一个字没变。
+   * `<img :src>` 字符串完全相同时浏览器连请求都不会发，于是「拼了新图，
+   * 别处还是老脸」；出图时 fetch 这张参考图同样会拿到缓存里的旧像素，
+   * 重出也就白跑一遍。
+   *
+   * `assetUrl()` 统一挂 `?v=<rev>`（后端只按文件名读，忽略 query），
+   * 每次覆盖写成功后 +1。只 bump 这一张，别把全站图片都重新拉一遍。
+   * 这份版本号是运行时状态，刷新页面会丢；后端同时给素材响应
+   * `Cache-Control: no-store`，F5 之后也不会被启发式缓存钉住。
+   */
+  const assetRevisions = ref<Record<string, number>>({})
+
+  function bumpAssetRevision(id: ID) {
+    assetRevisions.value = {
+      ...assetRevisions.value,
+      [id]: (assetRevisions.value[id] ?? 0) + 1
+    }
+  }
   /**
    * 已经加载过素材的项目 id。
    *
@@ -147,6 +170,7 @@ export const useRegistryStore = defineStore('registry', () => {
       sx: null,
       pictureN: patch.pictureN ?? null,
       voiceDesc: patch.voiceDesc ?? null,
+      voiceOnly: patch.voiceOnly,
       textDesc: patch.textDesc ?? null,
       costumeDesc: patch.costumeDesc ?? null,
       note: patch.note,
@@ -182,6 +206,7 @@ export const useRegistryStore = defineStore('registry', () => {
         sx: null,
         pictureN: null,
         voiceDesc: item.kind === 'speaking' ? normalizeVoiceDesc(item.voiceDesc ?? '') : null,
+        voiceOnly: item.voiceOnly,
         textDesc: item.textDesc ?? null,
         costumeDesc: item.costumeDesc ?? null,
         note: item.note,
@@ -216,9 +241,12 @@ export const useRegistryStore = defineStore('registry', () => {
   async function updateEntity(id: ID, patch: Partial<Entity>) {
     const idx = entities.value.findIndex((e) => e.id === id)
     if (idx < 0) return
+    const merged = { ...entities.value[idx], ...patch }
+    // 只有声音 = 一定要说话；不再说话 = 不可能只有声音。在这里收口，别让 UI 各自记规则
+    if (merged.voiceOnly) merged.kind = 'speaking'
+    if (merged.kind === 'non_speaking') merged.voiceOnly = undefined
     const next = invalidateTranslations(entities.value[idx], {
-      ...entities.value[idx],
-      ...patch,
+      ...merged,
       updatedAt: now()
     })
     if (patch.kind === 'non_speaking') {
@@ -316,6 +344,8 @@ export const useRegistryStore = defineStore('registry', () => {
       createdAt: now()
     }
     await saveOne(db.assets, asset)
+    // 新素材也带一版：删了 P1 再建 P1 时文件名复用，不带版本号会命中旧缓存
+    bumpAssetRevision(asset.id)
     assets.value = [...assets.value, asset].sort((a, b) => a.pictureN - b.pictureN)
     return asset
   }
@@ -345,7 +375,12 @@ export const useRegistryStore = defineStore('registry', () => {
     }
     const ts = now()
     const type = blob.type || 'image/png'
-    const file = new File([blob], 'generated.png', { type })
+    /*
+     * 队列落库传进来的是 File，名字是后端那份产物的 `hub-<jobId>-<key>.png`。
+     * 保住它：既是「同一份产物只登记一次」的查重凭据，也让机器合成的素材
+     * 有个认得出来的来路。手工上传 / 其它调用传的是普通 Blob，仍用旧名字。
+     */
+    const file = blob instanceof File ? blob : new File([blob], 'generated.png', { type })
     const safeRef = (opts.refId ?? 'img').replace(/[^A-Za-z0-9_-]/g, '')
     const prefix = isPlate ? 'plate' : isSheet ? 'sheet' : 'scene'
     // 设定图一次会连着出好几张（组头 + 三视图）——只按毫秒做名字，同一毫秒内
@@ -369,6 +404,8 @@ export const useRegistryStore = defineStore('registry', () => {
       createdAt: ts
     }
     await saveOne(db.assets, asset)
+    // 新素材也带一版：删了 P1 再建 P1 时文件名复用，不带版本号会命中旧缓存
+    bumpAssetRevision(asset.id)
     assets.value = [...assets.value, asset].sort((a, b) => a.pictureN - b.pictureN)
     return asset
   }
@@ -569,6 +606,9 @@ export const useRegistryStore = defineStore('registry', () => {
     assets.value = copy
     try {
       await saveOne(db.assets, next)
+      // 只有像素真的被换掉才换 URL：desc / frameIdx 这类改动不该让图重拉，
+      // 而同名覆盖（重拼参考图、就地补图）必须换，否则别处还是旧图。
+      if ('blob' in patch && patch.blob) bumpAssetRevision(id)
     } catch (e) {
       const back = [...assets.value]
       const i = back.findIndex((a) => a.id === id)
@@ -893,6 +933,18 @@ export const useRegistryStore = defineStore('registry', () => {
       promptBrief?: string
       /** 出图时选用的参考图（素材 id）：下次重出还能照着同一批图 */
       refAssetIds?: ID[]
+      /**
+       * 来源标记：previs = 白模抽帧整批替换；refclip = 参考视频按时间片自动切的
+       * 片段，重新拆解时整批清掉；refmerged = ③ 把切片按视频段重新拼成的一条。
+       * 用户自己传的素材不带标记，不会被覆盖。
+       */
+      source?: 'previs' | 'refclip' | 'refmerged'
+      /** 归属视频段（仅 refmerged）：这类素材不是某一拍的，refId 只是落库锚点 */
+      segmentId?: ID
+      /** 合并指纹（仅 refmerged）：段结构 / 切片一变就判过期 */
+      refMergeSig?: string
+      /** 合并粒度（仅 refmerged）：segment 进导演包，full 只供预览下载 */
+      refMergeScope?: 'segment' | 'full'
     } = {}
   ): Promise<Asset> {
     const media = opts.media ?? mediaKindOf(file.name, file.type)
@@ -967,6 +1019,10 @@ export const useRegistryStore = defineStore('registry', () => {
       prompt: media === 'image' ? (opts.prompt ?? '') : undefined,
       promptBrief: opts.promptBrief,
       refAssetIds: opts.refAssetIds ?? [],
+      source: opts.source,
+      segmentId: opts.segmentId,
+      refMergeSig: opts.refMergeSig,
+      refMergeScope: opts.refMergeScope,
       createdAt: now()
     }
     await saveOne(db.assets, asset)
@@ -997,6 +1053,10 @@ export const useRegistryStore = defineStore('registry', () => {
       prompt?: string
       promptBrief?: string
       refAssetIds?: ID[]
+      /** 锚定强度 0~100；缺省 100（关键帧本来该钉住），白模抽帧会传一个软强度 */
+      strength?: number
+      /** 来源标记（白模抽帧）：重新导出时整批替换 */
+      source?: 'previs'
     } = {}
   ): Promise<Asset> {
     const place =
@@ -1018,7 +1078,9 @@ export const useRegistryStore = defineStore('registry', () => {
       plateRect: opts.plateRect,
       prompt: opts.prompt,
       promptBrief: opts.promptBrief,
-      refAssetIds: opts.refAssetIds
+      refAssetIds: opts.refAssetIds,
+      strength: opts.strength,
+      source: opts.source
     })
   }
 
@@ -1232,8 +1294,22 @@ export const useRegistryStore = defineStore('registry', () => {
   }
 
   function assetUrl(asset: Asset): string | null {
-    // 图片本体在数据目录里，统一走后端地址
-    return backendAssetUrl(asset.projectId, asset.fileName)
+    // 图片本体在数据目录里，统一走后端地址；带版本号躲开同名覆盖后的旧缓存
+    const base = backendAssetUrl(asset.projectId, asset.fileName)
+    const rev = assetRevisions.value[asset.id] ?? 0
+    return rev ? `${base}?v=${rev}` : base
+  }
+
+  /**
+   * 只拿到「项目 id + 文件名」时用的素材 URL（出图链路把参考图转 base64 就是这种）。
+   *
+   * 出图手里只有 `ImageRef { projectId, fileName }`，没有 asset id；但重拼主体
+   * 参考图是同名覆盖，它同样得拿到版本号，否则那边按文件名做的缓存会一直
+   * 把旧 base64 发给聚合模型服务。查不到素材（跨集 / 还没加载）就回退裸 URL。
+   */
+  function assetUrlForFile(projectId: ID, fileName: string): string {
+    const a = assets.value.find((x) => x.projectId === projectId && x.fileName === fileName)
+    return (a ? assetUrl(a) : null) ?? backendAssetUrl(projectId, fileName)
   }
 
   /**
@@ -1245,28 +1321,60 @@ export const useRegistryStore = defineStore('registry', () => {
    *
    * 补三类进包的素材：主体参考图（pictureN > 0）、段级关键帧、段级音视频。
    * 场景图不进包，按 URL 直接显示即可。
+   *
+   * 并发上限 4：一集里可能有几十个音频 + 若干段视频，一次全发出去既吃内存，
+   * 也会把浏览器连接池和后端线程占满，同页其它请求（段表、留档清单）只能排队。
+   * 重复调用是幂等的（已有 blob 的直接跳过），正在跑时共用同一个 Promise。
    */
+  const blobsHydrating = ref(false)
+  const blobsHydratedAt = ref(0)
+  /** 素材本体齐了没：导演包导出前的判据（也是「警告别误报」的判据） */
+  const blobsReady = computed(() => !blobsHydrating.value && blobsHydratedAt.value > 0)
+  let hydrating: Promise<number> | null = null
+
   async function hydrateAssetBlobs(): Promise<number> {
+    if (hydrating) return hydrating
+    hydrating = runHydrate().finally(() => {
+      hydrating = null
+    })
+    return hydrating
+  }
+
+  async function runHydrate(): Promise<number> {
     const pending = assets.value.filter(
       (a) =>
         !a.blob &&
         (a.pictureN > 0 || a.kind === 'keyframe' || a.kind === 'material')
     )
-    if (!pending.length) return 0
-    const loaded = await Promise.all(
-      pending.map(async (a) => {
-        try {
-          const resp = await fetch(backendAssetUrl(a.projectId, a.fileName))
-          if (!resp.ok) return null
-          return { id: a.id, blob: await resp.blob() }
-        } catch {
-          return null
+    if (!pending.length) {
+      blobsHydratedAt.value = Date.now()
+      return 0
+    }
+    blobsHydrating.value = true
+    const loaded: Array<{ id: ID; blob: Blob }> = []
+    try {
+      let cursor = 0
+      const worker = async () => {
+        for (;;) {
+          const i = cursor++
+          if (i >= pending.length) return
+          const a = pending[i]
+          try {
+            const resp = await fetch(backendAssetUrl(a.projectId, a.fileName))
+            if (resp.ok) loaded.push({ id: a.id, blob: await resp.blob() })
+          } catch {
+            // 单个失败不影响其它：缺哪张，导演包的 warnings 会指出来
+          }
         }
-      })
-    )
-    const byId = new Map(
-      loaded.filter((x): x is { id: ID; blob: Blob } => !!x).map((x) => [x.id, x.blob])
-    )
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(4, pending.length) }, () => worker())
+      )
+    } finally {
+      blobsHydrating.value = false
+      blobsHydratedAt.value = Date.now()
+    }
+    const byId = new Map(loaded.map((x) => [x.id, x.blob]))
     if (!byId.size) return 0
     assets.value = assets.value.map((a) => (byId.has(a.id) ? { ...a, blob: byId.get(a.id)! } : a))
     return byId.size
@@ -1377,7 +1485,9 @@ export const useRegistryStore = defineStore('registry', () => {
     sceneImageFor,
     plateFor,
     assetUrl,
+    assetUrlForFile,
     hydrateAssetBlobs,
+    blobsReady,
     ensureAudioDurations
   }
 })

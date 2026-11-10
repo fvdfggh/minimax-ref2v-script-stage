@@ -34,7 +34,9 @@ beforeEach(async () => {
   const p = useProviderStore()
   await p.load()
   await p.update(p.current!.id, {
-    baseUrl: 'http://127.0.0.1:9999/v1',
+    // 非回环地址：这份测试量的是提示词与清洗，直连那条腿由 fetch 桩接住。
+    // 回环地址现在一律走后端队列，见 provider.routing.spec.ts。
+    baseUrl: 'http://mock.local/v1',
     apiKey: 'sk-test',
     model: 'mock'
   })

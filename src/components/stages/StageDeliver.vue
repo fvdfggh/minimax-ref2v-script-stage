@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -17,7 +17,7 @@ import {
 import { useRouter } from 'vue-router'
 import FieldRow from '@/components/FieldRow.vue'
 import { fieldHint, fieldLabel } from '@/domain/fieldLabels'
-import { hasCjkOutsideD, langOf, type Lang } from '@/domain/lang'
+import { hasCjkOutsideD, type Lang } from '@/domain/lang'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
@@ -25,8 +25,10 @@ import { useAssemblyStore } from '@/stores/assembly'
 import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
 import { useGateStore } from '@/stores/gate'
-import SeamPanel from '@/components/SeamPanel.vue'
+import { useBusyStore } from '@/stores/busy'
 import SegmentOutput from '@/components/deliver/SegmentOutput.vue'
+import PromptRichText from '@/components/deliver/PromptRichText.vue'
+import AssetPreview from '@/components/AssetPreview.vue'
 import { useSegmentProducts } from '@/composables/useSegmentProducts'
 import { EXPORT_MODE_OPTIONS, EXPORT_SOURCE_OPTIONS, type ExportSource } from '@/domain/segmentOps'
 import { segProductHint } from '@/domain/productDisplay'
@@ -47,6 +49,7 @@ import { groupFields } from '@/domain/fieldGroups'
 import type { FixPatch } from '@/core/llm/prompts'
 import { deepClone } from '@/core/plain'
 import { composeSegmentText } from '@/domain/derive'
+import { hasPromptMarkup } from '@/domain/promptMarkup'
 import { isComposable } from '@/domain/beats'
 import { packSegmentOf } from '@/domain/packInput'
 import {
@@ -55,16 +58,19 @@ import {
   CANVAS_MULTIPLE,
   DEFAULT_OUTPUT_HEIGHT,
   DEFAULT_OUTPUT_WIDTH,
+  alignMiniMaxFrameCount,
   preferredDurationSecFromFrames,
   snapCanvas,
   type PackBuildInput
 } from '@/domain/pack'
 import { secondsFromFrames } from '@/domain/timing'
 import { formatPad } from '@/domain/frames'
-import type { Entity, FieldSchema, ID, ProjectSettings } from '@/domain/types'
+import type { Asset, Entity, FieldSchema, FieldSideBy, ID, ProjectSettings } from '@/domain/types'
 import type { SegmentView } from '@/stores/assembly'
 import InfoTip from '@/components/common/InfoTip.vue'
 import AiWrite from '@/components/common/AiWrite.vue'
+import NodeDialog from '@/components/workflow/NodeDialog.vue'
+import type { NodeSpec } from '@/domain/workflow'
 
 const props = defineProps<{
   /** 只在真正处于交付页时才去探产物缓存（组件是 v-show 常驻的） */
@@ -79,6 +85,7 @@ const assembly = useAssemblyStore()
 const pipeline = usePipelineStore()
 const provider = useProviderStore()
 const gate = useGateStore()
+const busy = useBusyStore()
 const message = useMessage()
 
 /**
@@ -91,11 +98,14 @@ const {
   rows: prodRows,
   loading: prodLoading,
   error: prodError,
+  configReady,
   firstCount: prodFirstCount,
   secondCount: prodSecondCount,
   staleCount: prodStaleCount,
   timelineSource,
   baseUrl,
+  servedBase,
+  servedFallback,
   workflowName,
   refresh: refreshProducts,
   picked,
@@ -145,6 +155,20 @@ const {
   schedulerOptions,
   runModelOptions,
   secondRunModelOptions,
+  modelRows,
+  activeModelPort,
+  unetCandidates,
+  loraCandidates,
+  accelCandidates,
+  setModelKnob,
+  boundTemplate,
+  templateOptions,
+  boundTemplateId,
+  selectTemplate,
+  saveAsTemplate,
+  sharedNodes,
+  setNodeParam,
+  resetNodeParams,
   submitTarget,
   submitLabels,
   submitSummary,
@@ -204,8 +228,79 @@ const {
   passTone,
   poster,
   jobPct,
+  booted,
   at
 } = useSegmentProducts(computed(() => props.active ?? true))
+
+/**
+ * 模型配置下拉的候选：当前值永远排在最前。
+ *
+ * 本机扫描和 object_info 都会变（换机器、删文件、节点升级），当前值哪怕已经
+ * 不在候选里也要留住 —— 否则控件显示空白，用户会以为"没配"而随手改掉。
+ */
+function withCurrent(cur: string, list: string[]): { label: string; value: string }[] {
+  const out: string[] = []
+  if (cur) out.push(cur)
+  for (const v of list) if (!out.includes(v)) out.push(v)
+  return out.map((v) => ({ label: v, value: v }))
+}
+
+/* ------------------------------ 模板：选择与另存 ------------------------------ */
+
+const showSaveTemplate = ref(false)
+const saveTemplateName = ref('')
+
+function openSaveTemplate() {
+  saveTemplateName.value = `${boundTemplate.value?.name ?? '当前配置'} 副本`
+  showSaveTemplate.value = true
+}
+
+/** 选模板：节点参数和统一运行参数整套生效，只绑定当前这一集 */
+function onSelectTemplate(id: string | null) {
+  if (!id) return
+  selectTemplate(id)
+  message.success('已套用模板：节点参数与统一运行参数一起生效')
+}
+
+/** 另存：当前集的节点参数 + 统一运行参数打包成一份新的全局模板 */
+function commitSaveTemplate() {
+  const name = saveTemplateName.value.trim()
+  if (!name) {
+    message.warning('先给模板起个名字')
+    return
+  }
+  if (!saveAsTemplate(name)) {
+    message.error('当前还没有可保存的运行配置')
+    return
+  }
+  showSaveTemplate.value = false
+  message.success(`已另存为模板「${name}」，全局可用`)
+}
+
+/* ------------------------------ 通用节点卡片 ------------------------------ */
+
+/**
+ * 第 5 块：不接在三条模型支路上的节点，点卡片开参数弹窗。
+ * 弹窗复用交付页的 NodeDialog，改的值写进这一集绑定的模板（和模型配置
+ * 同一份 values），所以改完不用再去控制台点一遍。
+ */
+const showNodeDialog = ref(false)
+const dialogNode = ref<NodeSpec | null>(null)
+
+function openSharedNode(n: NodeSpec) {
+  dialogNode.value = n
+  showNodeDialog.value = true
+}
+
+/** 这张卡片动过几个参数：和默认值比，改过的直接标在卡片脚上 */
+function changedCount(n: NodeSpec): number {
+  const values = boundTemplate.value?.values
+  if (!values) return 0
+  return n.params.filter((p) => {
+    const v = values[`${n.key}.${p.key}`]
+    return v !== undefined && v !== p.default
+  }).length
+}
 
 /* ------------------------------ 画布：像素密度 ------------------------------ */
 
@@ -283,13 +378,62 @@ function setSecondMegapixels(mp: number | null) {
 }
 
 const activeSegment = ref(0)
-/** 参考图本体是否已经补回内存（后端只回元数据，不回 blob） */
-const assetsReady = ref(false)
 
-onMounted(async () => {
-  await registry.hydrateAssetBlobs()
-  assetsReady.value = true
+/** 顶部标签只放得下 host:port，整条 URL 放 title 里 */
+function hostOf(url: string): string {
+  return String(url || '').replace(/^https?:\/\//, '').replace(/\/+$/, '')
+}
+
+/*
+ * 首屏只等「这一页该有的东西都到了」，不等 ComfyUI 的产物探测。
+ *
+ *   configReady —— 工作流 / 运行配置 / 缓存绑定读完了，字段和段表都是真的；
+ *   clips.loading —— 留档清单（一句话的事）。
+ *
+ * 产物探测（"这段到底出片了没"）按段扫对面的盘，实测 ~270–450ms/段，6 段
+ * 就 1.7s，以前还要连二采一起问，5 秒起步 —— 而它只决定产物区显示什么。
+ * 所以现在改用 `productsPending` 单独表达：页面上先按"探测中"画，只把
+ * 依赖探测结果的动作（导出类）disable 掉，而不是把整页锁死。
+ * 跑段（批量进流水线）不受影响 —— 段表和参数都来自本地组合，探测只回答
+ * "这段出片了没"，跑不跑与它无关。
+ */
+const fieldsReady = computed(() => configReady.value && !clips.loading)
+/** 首轮产物探测还没回来：依赖它的动作先别放行 */
+const productsPending = computed(() => !booted.value)
+
+watch(
+  [() => props.active ?? true, fieldsReady],
+  ([on, ready]) => {
+    // 只在真的站在这一页上才登记：组件是 v-show 常驻的，人在别的 tab 时
+    // 这些加载还没发生，那时候不该拦整个应用。
+    if (on && !ready) busy.begin('deliver-boot', '正在读取交付字段…')
+    else busy.end('deliver-boot')
+  },
+  { immediate: true }
+)
+// 字段还没齐就退出这一集：watch 随组件停掉，没人 end，遮罩会把项目列表也一起锁死
+onBeforeUnmount(() => {
+  busy.end('deliver-boot')
+  busy.end('pack-export')
 })
+
+/**
+ * 进这一页才开始补素材本体，且**不 await**。
+ *
+ * 补它是为了导演包（要 blob 才能把参考图塞进 zip），跟首屏无关；
+ * 后台慢慢下，用户看他的段表和参数，互不打扰。素材少的集基本秒完，
+ * 导出那一刻 `doExportPack()` 会再确保一次（幂等，已经有的直接跳过）。
+ */
+let hydratedOnce = false
+watch(
+  () => props.active ?? true,
+  (on) => {
+    if (!on || hydratedOnce) return
+    hydratedOnce = true
+    void registry.hydrateAssetBlobs()
+  },
+  { immediate: true }
+)
 const showSchema = ref(false)
 const showFix = ref(false)
 const schemaDraft = ref<FieldSchema[]>([])
@@ -312,6 +456,78 @@ const views = computed(() => {
 })
 
 const active = computed(() => views.value[activeSegment.value] ?? null)
+
+/* ------------------------------------------------------------------ *
+ * 段连接设置（左侧选择框）
+ *
+ * 「引用上段」决定帧长家族（17k / 5+17k），一改就要清副帧重新分摊；
+ * 「对齐下段」是导演节点 align_to_next 的接缝焊接，默认关 —— 首跑没有
+ * 下一段的首帧视频缓存，打开会让节点在 Phase 1 之前直接中止。
+ *
+ * 两个值都落在 Group 上（段级人工值），交付页改完 ③ 组合页读的是同一份。
+ * 帧长不在这里手工搬运：views 是派生，段头/左侧清单/导演包 timeline
+ * 全都从它现算，家族变了自然同步。
+ * ------------------------------------------------------------------ */
+
+/*
+ * 两个选项挂在**每一段**的选段框下面，不是"当前激活段"的独立面板。
+ * 所以下面所有 helper 一律按段下标取，绝不读 activeSegment —— 否则改第 5 段时
+ * 会把值写到正在编辑的那一段身上。
+ */
+type SegView = (typeof views.value)[number]
+const lastIndex = computed(() => views.value.length - 1)
+
+/**
+ * 导演包按「引用上段」选网格：引用 → 17k，不引用 → 5+17k。
+ * 两边同一套规则，所以引用上段少掉的 5 帧会原样带进 timeline，不再被加回来。
+ */
+function packFramesOf(v: SegView) {
+  return alignMiniMaxFrameCount(v.frames, v.refPrev)
+}
+function framesShifted(v: SegView) {
+  return packFramesOf(v) !== v.frames
+}
+function framesTitleOf(v: SegView) {
+  const base = `${v.frames} 帧 · ${v.refPrev ? '17k（引用上段）' : '5+17k（独立段）'} 家族`
+  return framesShifted(v)
+    ? `${base}；导演包按该网格重新对齐为 ${packFramesOf(v)} 帧`
+    : `${base}；导演包导出帧长一致`
+}
+
+/** 下一段是否已经出片：焊接要的是「下一段的首帧缓存」，首跑必然没有 */
+function nextProducedOf(i: number) {
+  const n = views.value[i + 1]
+  return !!n && (n.result?.state === 'ready' || n.result?.state === 'moved')
+}
+function alignRiskOf(v: SegView, i: number) {
+  return v.alignToNext === true && !nextProducedOf(i)
+}
+
+/**
+ * 没手动设过、但接缝自动判成顺接 —— 勾选框走 indeterminate（横线），
+ * 别让人误以为「没勾」就等于「不焊」。勾一次写 true、再取消写 false 才定死。
+ */
+function alignAutoOnOf(v: SegView) {
+  return v.alignToNext === undefined && v.nextSeam?.continuityToNext === true
+}
+
+async function changeRefPrev(i: number, value: boolean) {
+  const v = views.value[i]
+  if (!v || !current.value || i === 0) return
+  await assembly.setGroupRefPrev(current.value.id, v.group.id, value)
+  // setGroupRefPrev 会清掉 pad，让副帧按新家族重新分摊；views.frames 随之重算。
+  // 段头、左侧清单、导演包 timeline 都从 views 现算，这里不必再手工同步一遍。
+  message.info(
+    `seg${String(i + 1).padStart(2, '0')}：` +
+      (value ? '已改为引用上段（帧长吸附到 17k）' : '已改为不引用上段（帧长吸附到 5+17k）')
+  )
+}
+
+async function changeAlignToNext(i: number, value: boolean) {
+  const v = views.value[i]
+  if (!v || !current.value || i === lastIndex.value) return
+  await assembly.setGroupAlignToNext(current.value.id, v.group.id, value)
+}
 
 /**
  * 英文终稿已经就绪的段数（英文侧有任意内容就算翻过）。
@@ -646,6 +862,8 @@ const exportOtherCount = computed(() => {
 
 /** 一采覆盖情况（没探测到缓存时别显示成「0/4 段有一采」，那是假话） */
 const clipSummary = computed(() => {
+  // 首轮探测还在跑：既不能说"0 段有片"，也不必说"还没探测到"
+  if (productsPending.value) return `${views.value.length} 段 · 正在探测缓存…`
   if (!prodRows.value.length) return `${views.value.length} 段 · 还没探测到缓存`
   return `${prodFirstCount.value}/${prodRows.value.length} 段有一采`
 })
@@ -797,7 +1015,7 @@ function adoptLibValue(groupId: ID, key: string, lang: Lang) {
   drafts.value = next
 }
 
-async function commitField(groupId: ID, key: string, lang: Lang) {
+async function commitField(groupId: ID, key: string, lang: Lang, by: FieldSideBy = 'user') {
   const k = draftKey(groupId, key, lang)
   const d = drafts.value[k]
   if (!d) return
@@ -818,10 +1036,13 @@ async function commitField(groupId: ID, key: string, lang: Lang) {
    *
    * 原来是"写当前工作语言那一侧"—— 双栏之后这条规则会变成：在英文格里改，
    * 却把中文稿覆盖了，而且界面上看不出任何变化（改的是看不见的另一侧）。
+   *
+   * by 记下是谁写的：手打的写 user，「AI 写」走同一条提交路径但要写 ai ——
+   * 靠这个才能在字段头上区分"手改"和"AI 生成"，不再一律当成人工锁定。
    */
   const side = lang
-  if (key === 'summary') await assembly.setSummary(pid, groupId, d.value, side)
-  else await assembly.setField(pid, groupId, key, d.value, side)
+  if (key === 'summary') await assembly.setSummary(pid, groupId, d.value, side, by)
+  else await assembly.setField(pid, groupId, key, d.value, side, by)
 
   if (conflicted) {
     message.warning(
@@ -869,36 +1090,29 @@ onBeforeUnmount(() => {
   void commitAll()
 })
 
-/* ---------------- 锁定状态 ---------------- */
+/* ---------------- 存稿来源 ---------------- */
 
-const lockedSet = computed(() => {
+/**
+ * 这一侧有存稿时，是谁写进去的。
+ *
+ * 缺 `by` 的是早期版本或程序同步 —— 不能据此断言"人工锁定"：
+ * AI 生成的摘要曾经也被当成手改。
+ */
+function sideOrigin(
+  key: string,
+  lang: Lang
+): { label: string; cls: string; title: string } | null {
   const v = active.value
-  if (!v) return new Set<string>()
-  return new Set(assembly.lockedKeys(v.group.id))
-})
-
-async function unlockField(key: string) {
-  const v = active.value
-  if (!v || !project.currentId) return
-  if (key === 'summary') await assembly.clearSummary(project.currentId, v.group.id)
-  else await assembly.clearFields(project.currentId, v.group.id, [key])
-
-  // 「恢复自动」是对整个字段说的，两侧没提交的草稿都要丢掉
-  const next = { ...drafts.value }
-  delete next[draftKey(v.group.id, key, 'zh')]
-  delete next[draftKey(v.group.id, key, 'en')]
-  drafts.value = next
-  message.success(`${key} 已恢复自动生成`)
+  if (!v) return null
+  const side = assembly.fieldSide(v.group.id, key, lang)
+  if (!side?.v) return null
+  if (side.by === 'user') {
+    return { label: '手改', cls: 'warn', title: '这一侧是人工改的，引擎和 AI 都不会自动覆盖' }
+  }
+  if (side.by === 'ai') return { label: 'AI 写', cls: 'info', title: '这一侧是模型生成的' }
+  return { label: '已写入', cls: 'mute', title: '这一侧有存稿；早期版本写入的，没记下来源' }
 }
 
-async function unlockAll() {
-  const v = active.value
-  if (!v || !project.currentId) return
-  await assembly.clearFields(project.currentId, v.group.id, schema.value.map((f) => f.key))
-  await assembly.clearSummary(project.currentId, v.group.id)
-  drafts.value = {}
-  message.success('本段全部字段已恢复自动生成')
-}
 
 function rowsFor(groupId: ID, key: string, lang: Lang) {
   const text = draftOf(groupId, key, lang)
@@ -953,6 +1167,113 @@ function fieldTone(key: string): 'plain' | 'empty' | 'warn' {
   if (draftConflict(v.group.id, key, 'zh') || draftConflict(v.group.id, key, 'en')) return 'warn'
   return 'plain'
 }
+
+/* ---------------- 锚点渲染：<Picture N> 缩略图 + 说话人 ---------------- */
+
+/**
+ * 交付字段默认按锚点渲染：`<Picture N>` 画成小缩略图、台词行画成
+ * 「左边说话人头像 + 右边台词」。
+ *
+ * 只影响这一页的显示：提交给模型的仍是原文，点「原文」就切回 textarea 直接改字。
+ */
+const rawSides = ref<Set<string>>(new Set())
+const rawKey = (key: string, lang: Lang) => `${key}|${lang}`
+
+function isRawSide(key: string, lang: Lang) {
+  return rawSides.value.has(rawKey(key, lang))
+}
+
+/** 这一侧有锚点、且没被切到原文 → 用渲染视图 */
+function isRichSide(key: string, lang: Lang) {
+  return hasPromptMarkup(sideText(key, lang)) && !isRawSide(key, lang)
+}
+
+function toggleSideRaw(key: string, lang: Lang) {
+  const k = rawKey(key, lang)
+  if (rawSides.value.has(k)) rawSides.value.delete(k)
+  else rawSides.value.add(k)
+  // 切回原文时 textarea 是新挂上的：量一次高度，否则软折行会被 rows 裁掉
+  autosizeAll()
+}
+
+/** Picture N → 参考图（同一编号取第一张） */
+const picturesById = computed(() => {
+  const m = new Map<number, { url: string | null; name: string }>()
+  for (const a of registry.assets) {
+    if (a.pictureN > 0 && !m.has(a.pictureN)) {
+      m.set(a.pictureN, {
+        url: registry.assetUrl(a),
+        name: a.label || a.originalName || `P${a.pictureN}`
+      })
+    }
+  }
+  return m
+})
+
+/** Subject N → 说话人（头像取它自己的参考图） */
+const subjectsByN = computed(() => {
+  const m = new Map<number, { url: string | null; name: string }>()
+  for (const e of registry.entities) {
+    if (e.subjectN == null) continue
+    m.set(e.subjectN, {
+      name: e.name,
+      url: e.pictureN != null ? (picturesById.value.get(e.pictureN)?.url ?? null) : null
+    })
+  }
+  return m
+})
+
+/* ---------------- 缩略图 / 头像点击预览 ---------------- */
+
+/**
+ * 和素材库、细节填充共用一层 AssetPreview：Esc / 点遮罩就回到原处，
+ * 不用新开标签页（那会丢掉当前这一段和字段滚动位置）。
+ */
+const previewOpen = ref(false)
+const previewAsset = ref<Asset | null>(null)
+const previewHint = ref('')
+
+/** 按「当前缩略图显示的那个 url」反查 Asset，保证预览的正是被点中的那张 */
+function assetOfShownUrl(url: string | null | undefined): Asset | null {
+  if (!url) return null
+  // assetUrl 现在带 ?v= 破缓存；缩略图和这里可能差一拍版本号，按去掉 query
+  // 后的地址比，别让「参考图刚重拼完点预览」变成「还没绑定参考图」。
+  const bare = (u: string) => u.split('?')[0]
+  const target = bare(url)
+  return (
+    registry.assets.find((a) => {
+      const u = registry.assetUrl(a)
+      return u !== null && (u === url || bare(u) === target)
+    }) ?? null
+  )
+}
+
+function openRichPreview(p: { kind: 'picture' | 'subject'; n: number }) {
+  const shown =
+    p.kind === 'picture' ? picturesById.value.get(p.n) : subjectsByN.value.get(p.n)
+  const asset = assetOfShownUrl(shown?.url)
+  if (!asset) {
+    message.warning(
+      p.kind === 'picture' ? `P${p.n} 还没绑定参考图` : `S${p.n} 还没绑定参考图`
+    )
+    return
+  }
+  previewAsset.value = asset
+  previewHint.value = p.kind === 'picture' ? `交付字段 · P${p.n}` : `说话人 · S${p.n}`
+  previewOpen.value = true
+}
+
+/* 弹窗 teleport 到 body：切到别的阶段 / 整个工作台失活时收掉，别浮在人家的页面上 */
+watch(
+  () => props.active,
+  (now) => {
+    if (!now) previewOpen.value = false
+  }
+)
+onDeactivated(() => {
+  previewOpen.value = false
+})
+
 /* 切段、切窗口宽度都会让同一段文字折成不同行数 —— 都要重量 */
 watch([activeSegment, () => active?.value?.group.id], autosizeAll, { flush: 'post' })
 onMounted(() => {
@@ -968,10 +1289,10 @@ async function applyPatches(patches: FixPatch[]) {
   if (!v || !pid) return
 
   for (const p of patches) {
-    // 修复写回当前工作语言那一侧（和页面上显示的、门禁看的保持同一份）
-    const side = langOf(settings.value)
-    if (p.field === 'summary') await assembly.setSummary(pid, v.group.id, p.value, side)
-    else await assembly.setField(pid, v.group.id, p.field, p.value, side)
+    // 交付是英文优先：AI 修复写英文侧
+    const side: Lang = 'en'
+    if (p.field === 'summary') await assembly.setSummary(pid, v.group.id, p.value, side, 'ai')
+    else await assembly.setField(pid, v.group.id, p.field, p.value, side, 'ai')
   }
 
   // 清掉本段未提交的草稿，否则旧草稿会在失焦时把刚写入的值盖回去
@@ -1038,10 +1359,10 @@ async function fillSegments(targets: typeof views.value) {
     entities: registry.entities,
     seamFromPrev: v.seam,
     nextSeam: v.nextSeam,
-    // 上下文用交付口径那份：en 模式下让模型看到的是英文终稿，不是空的中文稿
+    // 上下文用交付口径那份：英文优先，让模型看到的是最全的那一份
     existing: {
       ...v.delivery,
-      summary: assembly.getSummary(v.group.id, langOf(settings.value)) || v.delivery.summary || ''
+      summary: assembly.getSummary(v.group.id, 'en') || v.delivery.summary || ''
     },
     frames: v.frames,
     index: views.value.findIndex((x) => x.group.id === v.group.id)
@@ -1055,12 +1376,14 @@ async function fillSegments(targets: typeof views.value) {
       const summary = fields.summary
       const rest: Record<string, string> = { ...fields }
       delete rest.summary
-      // 与单段生成同一条：写当前工作语言那一侧
-      const side = langOf(settings.value)
-      if (summary) await assembly.setSummary(project.currentId!, taskId, summary, side)
-      if (Object.keys(rest).length) await assembly.setFields(project.currentId!, taskId, rest, side)
+      // 交付补全生成的是英文，写英文侧
+      const side: Lang = 'en'
+      if (summary) await assembly.setSummary(project.currentId!, taskId, summary, side, 'ai')
+      if (Object.keys(rest).length)
+        await assembly.setFields(project.currentId!, taskId, rest, side, 'ai')
     },
-    2
+    2,
+    'en'
   )
 
   if (res.failed) message.warning(`成功 ${res.ok} 段，失败 ${res.failed} 段`)
@@ -1135,9 +1458,9 @@ async function genField(f: FieldSchema, brief = '', lang: Lang = 'en') {
     )
     const value = (fields[f.key] ?? '').trim()
     if (!value) throw new Error('模型没有返回这一项内容')
-    // 走草稿 → 提交：和手打一样落库，"采用新值 / 外部已更新"那套标记也跟着对
+    // 走草稿 → 提交：和手打一样落库，但来源记成 ai —— 字段头上要能区分出来
     onDraft(v.group.id, f.key, lang, value)
-    await commitField(v.group.id, f.key, lang)
+    await commitField(v.group.id, f.key, lang, 'ai')
     message.success(`${fieldLabel(f)} 已生成${lang === 'en' ? '（英文）' : ''}`)
   } catch (e) {
     message.error((e as Error).message || '生成失败', { duration: 8000 })
@@ -1154,6 +1477,15 @@ function copyText(text: string) {
 function exportJson() {
   return assembly.exportAssembly(views.value, schema.value, settings.value)
 }
+
+/**
+ * 预览框里那份 JSON。
+ *
+ * 模板里直接写 `:value="exportJson()"` 的话，**每一次重渲染**都会把整份交付包
+ * 重新序列化一遍（几十段 × 每段全字段），滚动、切换 tab 都会触发。
+ * computed 只在 views/schema/settings 真变时才重算。
+ */
+const exportJsonText = computed(() => exportJson())
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob)
@@ -1222,9 +1554,27 @@ const packInput = computed<PackBuildInput>(() => ({
     packSegmentOf(v, schema.value, registry.entityById, registry.assets, settings.value)
   ),
   assets: registry.assets,
+  /*
+   * 左侧「对齐下段」勾了任一段，才允许把段级 continuityToNext 写进包里（重抽专用）。
+   * 默认关：首跑没有下一段首帧缓存，写了节点会在 Phase 1 之前直接中止。
+   * 它与段间引导（引用上段 / continuityEnabled，由每段 refPrev 决定）互不影响。
+   * 三处构造 timeline 的地方（交付页 / 运行台 / 产物页兜底）口径必须一致。
+   */
+  weldSeams: views.value.some((v) => v.alignToNext === true),
   width: packWidth.value,
   height: packHeight.value
 }))
+
+/**
+ * 素材本体（参考图 / 关键帧 / 音视频）有没有补进内存。
+ *
+ * 它只服务「导演包」：pack 里 `if (!a.blob) continue`，缺 blob 的参考图会被
+ * 静默丢掉，所以打包前必须补、打包前的 warnings 也必须等补完再算（否则
+ * 会误报"没有上传任何素材"）。但它和首屏无关 —— 以前在 onMounted 里 await，
+ * 一集几十个素材全量下载完才放人进页面，纯属白等。
+ * 现在改成挂载后后台补 + 导出前再确保一次。
+ */
+const assetsReady = computed(() => registry.blobsReady)
 
 /** 导出前就把问题摆出来，别等导入端静默清空槽位才发现 */
 const packWarnings = computed(() => {
@@ -1267,7 +1617,10 @@ async function exportPack() {
 
 async function doExportPack() {
   packBusy.value = true
+  busy.begin('pack-export', '正在打导演包')
   try {
+    // 打包要的是素材本体：后台那次可能还没下完，这里再确保一次（幂等）
+    if (!registry.blobsReady) await registry.hydrateAssetBlobs()
     const w = snapCanvas(packWidth.value, DEFAULT_OUTPUT_WIDTH)
     const h = snapCanvas(packHeight.value, DEFAULT_OUTPUT_HEIGHT)
     packWidth.value = w
@@ -1281,6 +1634,7 @@ async function doExportPack() {
     message.error(`导演包导出失败：${err instanceof Error ? err.message : String(err)}`)
   } finally {
     packBusy.value = false
+    busy.end('pack-export')
   }
 }
 
@@ -1351,20 +1705,43 @@ function moveSchema(idx: number, dir: -1 | 1) {
         <n-tag v-if="stats.warns" size="small" type="warning" :bordered="false">
           {{ stats.warns }} 个警告
         </n-tag>
-        <n-tag v-if="prodRows.length" size="small" type="success" :bordered="false">
-          一采 {{ prodFirstCount }}/{{ prodRows.length }}
-        </n-tag>
-        <n-tag v-if="prodRows.length" size="small" type="info" :bordered="false">
-          二采 {{ prodSecondCount }}/{{ prodRows.length }}
-        </n-tag>
-        <n-tag v-if="prodStaleCount" size="small" type="warning" :bordered="false">
-          {{ prodStaleCount }} 段缓存在旧内容上
-        </n-tag>
+        <!--
+          探测没回来时不能说「一采 0/6 段」—— 那是把"还没问"说成"问过了没有"。
+          段表本身（帧数/秒数）来自本地组合，照常显示。
+        -->
+        <n-tag v-if="productsPending" size="small" :bordered="false">正在探测产物…</n-tag>
+        <template v-else>
+          <n-tag v-if="prodRows.length" size="small" type="success" :bordered="false">
+            一采 {{ prodFirstCount }}/{{ prodRows.length }}
+          </n-tag>
+          <!--
+            二采是**进了导出弹窗才现问**的（首屏不问，省掉两轮按段扫盘）。
+            没问过就别写「二采 0/6」—— 那读起来是"一段都没做"，而事实是"没问"。
+          -->
+          <n-tag v-if="prodRows.length && secondProbedAt" size="small" type="info" :bordered="false">
+            二采 {{ prodSecondCount }}/{{ prodRows.length }}
+          </n-tag>
+          <n-tag v-if="prodStaleCount" size="small" type="warning" :bordered="false">
+            {{ prodStaleCount }} 段缓存在旧内容上
+          </n-tag>
+          <!--
+            绑定那台没响应、换了另一台读同一份共享缓存：说清楚"是经谁读到的"，
+            否则用户会疑惑「这台明明关了，怎么还有片、还能导出」。
+          -->
+          <n-tag
+            v-if="servedFallback"
+            size="small"
+            type="warning"
+            :bordered="false"
+            :title="`${baseUrl} 没响应，产物是从 ${servedBase} 读到的（几台服务指向同一个 output，缓存是同一份）`"
+          >
+            经 {{ hostOf(servedBase) }} 读取
+          </n-tag>
+        </template>
       </div>
       <div class="row" style="gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto">
         <n-button
           size="small"
-          quaternary
           title="这一集的产物缓存目录：生成时自动绑定，剧集改名也不换目录"
           @click="openBind"
         >
@@ -1375,20 +1752,18 @@ function moveSchema(idx: number, dir: -1 | 1) {
         </n-button>
         <n-button
           size="small"
-          quaternary
           :loading="prodLoading"
           title="重新读一遍 ComfyUI 缓存：段号与缓存槽是否还对得上"
-          @click="refreshProducts"
+          @click="refreshProducts(true)"
         >
           重新探测
         </n-button>
-        <n-button size="small" quaternary :disabled="!films.length" @click="showFilm = true">
+        <n-button size="small" :disabled="!films.length" @click="showFilm = true">
           整片成片
           <span v-if="films.length" class="tag-chip" style="margin-left: 6px">{{ films.length }}</span>
         </n-button>
         <n-button
           size="small"
-          quaternary
           :title="
             clips.count
               ? `剧本台里存了 ${clips.count} 份成片（分段 + 整片），换台机器、清对面缓存都不影响`
@@ -1401,7 +1776,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             {{ clips.count }}
           </span>
         </n-button>
-        <n-button size="small" quaternary @click="openSchema">字段配置</n-button>
+        <n-button size="small" @click="openSchema">字段配置</n-button>
         <n-button
           size="small"
           type="warning"
@@ -1417,11 +1792,13 @@ function moveSchema(idx: number, dir: -1 | 1) {
         <n-button
           size="small"
           type="primary"
-          :disabled="!views.length"
+          :disabled="!views.length || productsPending"
           :title="
-            views.length
-              ? `打开导出弹窗：选类型（分段成片 / 导演包）与要导出的段，共 ${views.length} 段`
-              : '还没有可交付的段：先去「③ 组合与缝合」生成方案'
+            !views.length
+              ? '还没有可交付的段：先去「③ 组合与缝合」生成方案'
+              : productsPending
+                ? '正在探测产物：等这一段问完再导出（不然段表显示的全是「未渲染」）'
+                : `打开导出弹窗：选类型（分段成片 / 导演包）与要导出的段，共 ${views.length} 段`
           "
           @click="openExportDialog()"
         >
@@ -1434,6 +1811,18 @@ function moveSchema(idx: number, dir: -1 | 1) {
     <details v-if="views.length" class="pipe-bar">
       <summary class="pipe-head">
         <span class="pipe-title">统一运行参数</span>
+        <!-- 模板切换紧跟标题从左侧排；只有「展开 / 收起」留在最右 -->
+        <span class="pipe-tpl" @click.stop>
+          <n-select
+            size="tiny"
+            :value="boundTemplateId"
+            :options="templateOptions"
+            placeholder="选择模板"
+            style="width: 168px"
+            @update:value="(v: string | null) => onSelectTemplate(v)"
+          />
+          <n-button size="tiny" @click="openSaveTemplate">另存为模板</n-button>
+        </span>
         <span class="tag-chip pipe-chip" :class="{ ok: pipeReady }">{{ pipeSummary }}</span>
         <span class="muted pipe-hint">本集所有段共用一套 · 改完立即写回运行配置</span>
         <span class="pipe-toggle"></span>
@@ -1598,9 +1987,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
                     <n-input-number
                       size="small"
                       class="canvas-mp"
-                      :min="0.01"
+                      :min="0.1"
                       :max="16"
-                      :step="0.01"
+                      :step="0.1"
                       :value="mpValue"
                       @update:value="(v: number | null) => setPipeMegapixels(v)"
                     />
@@ -1632,7 +2021,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
               :text="
                 '跑不跑由底部三个运行按钮决定。\n\n' +
                 `种子是节点内置的固定值（${SECOND_SEED_FIXED}），不跟一采的随机种子。调度器不参与 —— 二采恒走显式 sigmas，σ 的形状就是那串 sigmas 本身（换采样器只换解法，不改 σ）。\n\n` +
-                `密度写在放大节点上，1.0 MP = 1024²（一采 ${pipe.width}×${pipe.height} → 二采 ${secondSize.width}×${secondSize.height}）；要精确 720p / 按倍率 / 指定尺寸，到工作流控制台改同一个放大节点。`
+                `密度写在放大节点上，1.0 MP = 1024²（一采 ${pipe.width}×${pipe.height} → 二采 ${secondSize.width}×${secondSize.height}）；要精确 720p / 按倍率 / 指定尺寸，到交付页改同一个放大节点。`
               "
             />
             <span class="mod-meta mono">
@@ -1704,7 +2093,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                       class="canvas-mp"
                       :min="0.1"
                       :max="16"
-                      :step="0.01"
+                      :step="0.1"
                       :value="secondMegapixelsShown"
                       @update:value="(v: number | null) => setSecondMegapixels(v)"
                     />
@@ -1803,10 +2192,136 @@ function moveSchema(idx: number, dir: -1 | 1) {
             </div>
           </div>
         </section>
+        <!-- 模型配置：主 / B / C 三条支路各自的模型文件、LoRA 与 Star7 加速类型 -->
+        <section class="mod mod-model">
+          <header class="mod-head">
+            <span class="mod-tag">4</span>
+            <span class="mod-title">模型配置</span>
+            <InfoTip
+              size="sm"
+              :width="460"
+              :text="
+                '三条支路是按导演节点的 model / model_b / model_c 连线反查出来的，不是按节点序号硬编码 —— 换一份工作流也对得上（实测导出图里主=1、模型 C=18、模型 B=22，按序号猜一定会串位）。\n\n' +
+                '这里改的值写进这一集绑定的工作流模板，和交付页里改的是同一份；提交时一起套到图上。\n' +
+                '本机没扫到模型清单时，下拉可以直接输入文件名。'
+              "
+            />
+            <span class="mod-meta mono">
+              {{
+                modelRows.length
+                  ? `${activeModelPort === 'model_b' ? '模型 B' : activeModelPort === 'model_c' ? '模型 C' : '主模型'} 在跑`
+                  : '未导入工作流'
+              }}
+            </span>
+          </header>
+          <div class="mod-body">
+            <div v-if="!modelRows.length" class="mod-note">
+              当前模板还没有 API 工作流基线。补齐 API 工作流基线后，这里会按导演节点的三条模型口自动列出主模型 / 模型 B / 模型 C。
+            </div>
+            <div v-else class="model-matrix">
+              <div class="mm-row mm-head">
+                <span class="mm-label"></span>
+                <span v-for="r in modelRows" :key="r.port" class="mm-col">
+                  {{ r.label }}
+                  <span v-if="r.port === activeModelPort" class="mm-live">当前</span>
+                </span>
+              </div>
+
+              <div class="mm-row">
+                <span class="mm-label">模型文件</span>
+                <n-select
+                  v-for="r in modelRows"
+                  :key="r.port + '-unet'"
+                  size="small"
+                  filterable
+                  tag
+                  :value="r.unet || null"
+                  :options="withCurrent(r.unet, unetCandidates)"
+                  :disabled="!r.present"
+                  :placeholder="r.present ? '选模型文件' : '这一路没有 loader 节点'"
+                  @update:value="(v: string) => setModelKnob(r.port, 'unet', v)"
+                />
+              </div>
+
+              <div class="mm-row">
+                <span class="mm-label">LoRA</span>
+                <n-select
+                  v-for="r in modelRows"
+                  :key="r.port + '-lora'"
+                  size="small"
+                  filterable
+                  tag
+                  :value="r.lora || null"
+                  :options="withCurrent(r.lora, loraCandidates)"
+                  :disabled="!r.loraKey"
+                  :placeholder="r.loraKey ? '选 LoRA' : '这一路没接 LoRA'"
+                  @update:value="(v: string) => setModelKnob(r.port, 'lora', v)"
+                />
+              </div>
+
+              <div class="mm-row">
+                <span class="mm-label">Star7 加速</span>
+                <n-select
+                  v-for="r in modelRows"
+                  :key="r.port + '-accel'"
+                  size="small"
+                  filterable
+                  :value="r.accel || null"
+                  :options="withCurrent(r.accel, accelCandidates)"
+                  :disabled="!r.chunkKey"
+                  :placeholder="r.chunkKey ? '选加速类型' : '这一路没有 Star7 分块节点'"
+                  @update:value="(v: string) => setModelKnob(r.port, 'accel', v)"
+                />
+              </div>
+            </div>
+            <p v-if="modelRows.length" class="mod-note">
+              模型文件换的是 loader 上的 unet_name；LoRA 只换文件，强度仍在交付页里调；Star7 加速类型按支路各存一份（sm75 与 sm80+ 的档位不通用）。
+            </p>
+          </div>
+        </section>
+
+        <!-- 通用节点：不接在三条模型支路上的节点，点卡片配参数 -->
+        <section class="mod mod-shared">
+          <header class="mod-head">
+            <span class="mod-tag">5</span>
+            <span class="mod-title">通用节点</span>
+            <InfoTip
+              size="sm"
+              :width="430"
+              :text="
+                '按导演节点的 model / model_b / model_c 连线反查，三条支路以外的节点归到这里：CLIP / VAE、采样、输出、预览等。\n' +
+                '点卡片改参数，值写进这一集绑定的工作流模板，和交付页里的「通用」组是同一份。\n' +
+                '放大节点不在这里 —— 它在「二采」里单独配。'
+              "
+            />
+            <span class="mod-meta mono">{{ sharedNodes.length }} 个节点</span>
+          </header>
+          <div class="mod-body">
+            <div v-if="!sharedNodes.length" class="mod-note">
+              当前模板还没有 API 工作流基线。补齐 API 工作流基线后，这里会列出通用节点的参数卡片。
+            </div>
+            <div v-else class="shared-grid">
+              <div
+                v-for="n in sharedNodes"
+                :key="n.key"
+                class="shared-card"
+                @click="openSharedNode(n)"
+              >
+                <div class="sc-title">{{ n.title }}</div>
+                <div class="sc-type mono">{{ n.type }}</div>
+                <div class="sc-foot">
+                  <span>{{ n.params.length }} 个参数</span>
+                  <span v-if="changedCount(n)" class="sc-changed">{{ changedCount(n) }} 项已改</span>
+                  <span v-else class="sc-edit">点击配置</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
 
       <div class="pipe-foot" style="display: flex; align-items: center; gap: 4px">
-        <span>模型文件 / LoRA / 加速在工作流控制台里配</span>
+        <span>输出 / 预览等通用节点在上面的卡片里配，和交付页是同一份</span>
         <InfoTip
           :width="420"
           :text="
@@ -1816,7 +2331,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             '导演台剩下那批冷门参数（global_prompt、各种开关）在运行页的「导演台其余参数」里。'
           "
         />
-        <n-button size="tiny" text type="primary" @click="router.push('/run')">运行页 →</n-button>
+        <n-button size="tiny" text type="primary" @click="router.push('/studio?view=comfy')">运行台 →</n-button>
       </div>
     </details>
 
@@ -1825,61 +2340,21 @@ function moveSchema(idx: number, dir: -1 | 1) {
     </div>
 
     <div v-else style="flex: 1; min-height: 0; display: flex">
-      <!-- 段列表 + 批量条（竖排：列表自己滚，批量条钉在底部） -->
+      <!-- 段列表 + 批量条（竖排：批量条钉在顶部，下面的列表自己滚） -->
       <div class="seg-rail">
-      <div class="seg-rail-list">
-        <div
-          v-for="(v, i) in views"
-          :key="v.group.id"
-          class="panel seg-item"
-          :class="{ on: activeSegment === i, picked: isPicked(i) }"
-          @click="activeSegment = i"
-        >
-          <!--
-            一行清单：段号 / 引用上段 / 状态 / 帧数全在同一行。
-            以前是「名字一行 + 胶囊一行」，7 段就要多花一倍的纵向空间，
-            一屏只放得下五六段；段号是等宽字，本来就窄，没必要各占一行。
-          -->
-          <n-checkbox
-            class="seg-cb"
-            :checked="isPicked(i)"
-            size="small"
-            @click.stop
-            @update:checked="togglePick(i)"
-          />
-          <span class="seg-no mono">seg{{ String(i + 1).padStart(2, '0') }}</span>
-          <span
-            v-if="i > 0 && linked[i]"
-            class="seg-ref"
-            :title="`引用上段：生成时用 seg${String(i).padStart(2, '0')} 的末帧当参考，两段同属一条链`"
-          >
-            ↳
-          </span>
-          <span class="seg-tags">
-            <span v-if="v.over" class="tag-chip err">超限</span>
-            <span
-              v-else-if="v.nextSeam?.kind === 'transition'"
-              class="tag-chip warn"
-            >
-              {{ v.nextSeam.blackFallback ? '黑屏' : '转场' }}
-            </span>
-            <span
-              v-if="v.issues.some((x) => x.level === 'error')"
-              class="tag-chip seg-errc"
-            >
-              {{ v.issues.filter((x) => x.level === 'error').length }} 错
-            </span>
-            <span class="tag-chip seg-prod" :class="productHint(i).tone">
-              {{ productHint(i).text }}
-            </span>
-          </span>
-          <span class="seg-frames mono">{{ v.frames }}f</span>
-        </div>
+      <!-- 列头：说明下面每段的两个勾选框是什么，语义只写一次 -->
+      <div class="seg-rail-head">
+        <span>段连接 · 引用上段 / 对齐下段</span>
+        <InfoTip
+          size="sm"
+          :width="360"
+          text="引用上段：用上一段末帧起画，帧长吸附到 17k 家族（比不引用少 5 帧）；导演包会同时写入段间引导（continuityEnabled / continuityFromPrev），让导演台按同一条 17k 网格接住，这 5 帧不会再被加回来。切换会清掉副帧重新分摊，段头与导出包同步重算。&#10;对齐下段：导演节点的接缝焊接（锥形重绘衔接），要求下一段已有首帧视频缓存；新时间线首跑必须关，否则节点会在 Phase 1 之前中止。它与段间引导是两套独立开关。&#10;横线＝没手动设过，沿用接缝自动判定；勾一次再取消才算明确关闭。焊接是全局开关，勾任一段即打开。"
+        />
       </div>
 
-      <!-- 批量条：统一参数 + 选段进流水线。参数是常驻的，不是"这一次的草稿" -->
-      <div v-if="prodRows.length" class="bulk-bar">
-        <div class="row" style="gap: 6px; flex-wrap: wrap">
+      <!-- 批量条：选段 + 三个运行按钮常驻顶部。参数是统一那套，不是"这一次的草稿" -->
+      <div class="bulk-bar">
+        <div v-if="prodRows.length" class="row" style="gap: 6px; flex-wrap: wrap">
           <n-checkbox
             :checked="allPicked"
             @update:checked="(val: boolean) => (val ? pickAll() : clearPick())"
@@ -1902,6 +2377,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
         </div>
         <div class="row" style="gap: 6px; flex-wrap: wrap">
           <n-button
+            v-if="prodRows.length && !productsPending"
             size="tiny"
             :title="
               picked.length
@@ -1927,6 +2403,118 @@ function moveSchema(idx: number, dir: -1 | 1) {
           </n-button>
         </div>
       </div>
+
+      <div class="seg-rail-list">
+        <div
+          v-for="(v, i) in views"
+          :key="v.group.id"
+          class="panel seg-item"
+          :class="{ on: activeSegment === i, picked: isPicked(i) }"
+          @click="activeSegment = i"
+        >
+          <!--
+            每段两行：上行是「选段 + 段号 + 状态 + 帧数」（保持单行紧凑），
+            下行就是这一段的「引用上段 / 对齐下段」，紧跟选段框。
+            两个选项不再收进"当前激活段"面板 —— 七八段排下来要能一眼扫全，
+            逐段点开面板等于把连接关系藏起来。
+          -->
+          <div class="seg-main">
+            <n-checkbox
+              class="seg-cb"
+              :checked="isPicked(i)"
+              size="small"
+              @click.stop
+              @update:checked="togglePick(i)"
+            />
+            <span class="seg-no mono">seg{{ String(i + 1).padStart(2, '0') }}</span>
+            <span
+              v-if="i > 0 && linked[i]"
+              class="seg-ref"
+              :title="`引用上段：生成时用 seg${String(i).padStart(2, '0')} 的末帧当参考，两段同属一条链`"
+            >
+              ↳
+            </span>
+            <span
+              v-if="v.alignToNext === true"
+              class="seg-align"
+              title="对齐下段：本段尾帧焊接到下一段首帧（导演节点接缝锥形重绘）"
+            >
+              ⇥
+            </span>
+            <span class="seg-tags">
+              <span v-if="v.over" class="tag-chip err">超限</span>
+              <span
+                v-else-if="v.nextSeam?.kind === 'transition'"
+                class="tag-chip warn"
+              >
+                {{ v.nextSeam.blackFallback ? '黑屏' : '转场' }}
+              </span>
+              <span
+                v-if="v.issues.some((x) => x.level === 'error')"
+                class="tag-chip seg-errc"
+              >
+                {{ v.issues.filter((x) => x.level === 'error').length }} 错
+              </span>
+              <span class="tag-chip seg-prod" :class="productHint(i).tone">
+                {{ productHint(i).text }}
+              </span>
+            </span>
+            <!-- 帧长跟着家族即时重算；17k 家族导出会被 H3 向上对齐，这里也标出来 -->
+            <span class="seg-frames mono" :title="framesTitleOf(v)">
+              {{ v.frames }}f<span
+                v-if="framesShifted(v)"
+                class="seg-frames-shift"
+              >→{{ packFramesOf(v) }}</span>
+            </span>
+          </div>
+
+          <!--
+            挂在这一段的选段框下面：所有段常驻展示，改哪段就写哪段。
+            两个连接选项竖排、各占一行并靠右对齐；帧长家族标签留在左侧，
+            不跟选项抢位置。
+          -->
+          <div class="seg-opts" @click.stop>
+            <span
+              class="seg-opt-fam"
+              :class="{ 'is-ref': v.refPrev }"
+              :title="framesTitleOf(v)"
+            >
+              {{ v.refPrev ? '17k' : '5+17k' }}
+            </span>
+            <div class="seg-opt-stack">
+              <n-checkbox
+                size="small"
+                :checked="v.refPrev"
+                :disabled="i === 0"
+                :title="i === 0 ? '首段没有上一段可引用' : '用上一段末帧起画，帧长落在 17k 家族'"
+                @update:checked="(val: boolean) => changeRefPrev(i, val)"
+              >
+                <span class="seg-opt-lb">引用上段</span>
+              </n-checkbox>
+              <n-checkbox
+                size="small"
+                :checked="v.alignToNext === true"
+                :indeterminate="alignAutoOnOf(v)"
+                :disabled="i === lastIndex"
+                :title="
+                  i === lastIndex
+                    ? '末段没有下一段可对齐'
+                    : alignAutoOnOf(v)
+                      ? '没手动设过：接缝自动判成顺接，焊接开启时会跟着对齐。勾一次再取消可明确关闭'
+                      : '把本段尾帧焊接到下一段首帧'
+                "
+                @update:checked="(val: boolean) => changeAlignToNext(i, val)"
+              >
+                <span class="seg-opt-lb">对齐下段</span>
+              </n-checkbox>
+            </div>
+          </div>
+          <div v-if="alignRiskOf(v, i)" class="seg-opt-warn">
+            下一段还没出片：首跑请关掉「对齐下段」
+          </div>
+        </div>
+      </div>
+
       </div>
 
       <!-- 字段编辑 -->
@@ -2044,32 +2632,16 @@ function moveSchema(idx: number, dir: -1 | 1) {
                 <span v-if="active.over" class="chip err">超限</span>
               </div>
               <div class="row" style="gap: 8px">
-                <n-button
-                  size="tiny"
-                  quaternary
-                  :disabled="lockedSet.size === 0"
-                  @click="unlockAll"
-                >
-                  全部恢复自动
-                </n-button>
-                <n-button size="tiny" :disabled="!provider.ready" @click="genSummary">
+                <n-button size="small" :disabled="!provider.ready" @click="genSummary">
                   AI 补全本段字段
                 </n-button>
                 <n-button
-                  size="tiny"
-                  quaternary
+                  size="small"
                   @click="copyText(composeSegmentText(schema, active.fields))"
                 >
                   复制全文
                 </n-button>
               </div>
-            </div>
-            <div v-if="active.seam" class="panel-body">
-              <SeamPanel
-                :seam="active.seam"
-                :index="activeSegment"
-                :entity-by-id="registry.entityById"
-              />
             </div>
           </div>
 
@@ -2079,8 +2651,8 @@ function moveSchema(idx: number, dir: -1 | 1) {
           <SegmentOutput
             id="dl-output"
             :row="activeProduct"
-            :loading="prodLoading"
-            :hint="prodHint"
+            :loading="prodLoading || productsPending"
+            :hint="productsPending ? '正在探测这一段的产物…' : prodHint"
             :result="active?.result ?? null"
             @run="openRun([activeSegment])"
             @export="openExportOne(activeSegment)"
@@ -2132,11 +2704,12 @@ function moveSchema(idx: number, dir: -1 | 1) {
                       <span class="dl-side-tag">中</span>
                       <span v-if="!sideText(f.key, 'zh').trim()" class="dl-side-flag err">空</span>
                       <span
-                        v-if="lockedSet.has(f.key)"
-                        class="dl-side-flag warn"
-                        title="已手改锁定，引擎不再自动派生这个字段"
+                        v-if="sideOrigin(f.key, 'zh')"
+                        class="dl-side-flag"
+                        :class="sideOrigin(f.key, 'zh')?.cls"
+                        :title="sideOrigin(f.key, 'zh')?.title"
                       >
-                        锁定
+                        {{ sideOrigin(f.key, 'zh')?.label }}
                       </span>
                       <span
                         v-if="draftConflict(active.group.id, f.key, 'zh')"
@@ -2153,16 +2726,29 @@ function moveSchema(idx: number, dir: -1 | 1) {
                       >
                         采用新值
                       </button>
-                      <button
-                        v-if="lockedSet.has(f.key)"
-                        class="dl-mini"
-                        @click="unlockField(f.key)"
-                      >
-                        恢复自动
-                      </button>
                       <button class="dl-mini" @click="copyText(sideText(f.key, 'zh'))">复制</button>
+                      <button
+                        v-if="hasPromptMarkup(sideText(f.key, 'zh'))"
+                        class="dl-mini"
+                        :title="
+                          isRawSide(f.key, 'zh')
+                            ? '回到缩略图 / 说话人视图（提交给模型的仍是原文）'
+                            : '看原文、直接改字；渲染只改这页的显示，提交内容不变'
+                        "
+                        @click="toggleSideRaw(f.key, 'zh')"
+                      >
+                        {{ isRawSide(f.key, 'zh') ? '渲染' : '原文' }}
+                      </button>
                     </div>
+                    <PromptRichText
+                      v-if="isRichSide(f.key, 'zh')"
+                      :text="sideText(f.key, 'zh')"
+                      :pictures="picturesById"
+                      :subjects="subjectsByN"
+                      @preview="openRichPreview"
+                    />
                     <textarea
+                      v-else
                       class="dl-field-input"
                       :rows="rowsFor(active.group.id, f.key, 'zh')"
                       :value="draftOf(active.group.id, f.key, 'zh')"
@@ -2179,6 +2765,14 @@ function moveSchema(idx: number, dir: -1 | 1) {
                       <span v-if="!sideText(f.key, 'en').trim()" class="dl-side-flag err">空</span>
                       <span class="dl-side-src" :class="SOURCE_CHIP[f.source] ?? 'mute'">
                         {{ SOURCE_LABEL[f.source] ?? f.source }}
+                      </span>
+                      <span
+                        v-if="sideOrigin(f.key, 'en')"
+                        class="dl-side-flag"
+                        :class="sideOrigin(f.key, 'en')?.cls"
+                        :title="sideOrigin(f.key, 'en')?.title"
+                      >
+                        {{ sideOrigin(f.key, 'en')?.label }}
                       </span>
                       <span class="dl-field-spacer" />
                       <AiWrite
@@ -2198,8 +2792,28 @@ function moveSchema(idx: number, dir: -1 | 1) {
                         @run="(brief: string) => genField(f, brief, 'en')"
                       />
                       <button class="dl-mini" @click="copyText(sideText(f.key, 'en'))">复制</button>
+                      <button
+                        v-if="hasPromptMarkup(sideText(f.key, 'en'))"
+                        class="dl-mini"
+                        :title="
+                          isRawSide(f.key, 'en')
+                            ? '回到缩略图 / 说话人视图（提交给模型的仍是原文）'
+                            : '看原文、直接改字；渲染只改这页的显示，提交内容不变'
+                        "
+                        @click="toggleSideRaw(f.key, 'en')"
+                      >
+                        {{ isRawSide(f.key, 'en') ? '渲染' : '原文' }}
+                      </button>
                     </div>
+                    <PromptRichText
+                      v-if="isRichSide(f.key, 'en')"
+                      :text="sideText(f.key, 'en')"
+                      :pictures="picturesById"
+                      :subjects="subjectsByN"
+                      @preview="openRichPreview"
+                    />
                     <textarea
+                      v-else
                       class="dl-field-input"
                       :rows="rowsFor(active.group.id, f.key, 'en')"
                       :value="draftOf(active.group.id, f.key, 'en')"
@@ -2689,7 +3303,11 @@ function moveSchema(idx: number, dir: -1 | 1) {
             <InfoTip :width="300" text="段号必须连续，导入端按顺序铺时间线 —— 这里的勾选只作用于「分段成片」。" />
           </div>
           <div v-else-if="exportSource === 'second'" class="dl-mini">
-            二采要先有一采 latent（本集 {{ secondPickableCount }}/{{ views.length }} 段可跑）
+            <!-- 二采是进这一屏才现问的：没问回来之前不能说"0/6 段可跑" -->
+            <template v-if="secondDetecting || !secondProbedAt">正在检测能跑二采的段…</template>
+            <template v-else>
+              二采要先有一采 latent（本集 {{ secondPickableCount }}/{{ views.length }} 段可跑）
+            </template>
             <InfoTip
               :width="360"
               :text="
@@ -2837,7 +3455,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           </div>
           <textarea
             readonly
-            :value="exportJson()"
+            :value="exportJsonText"
             class="ex-json"
           />
         </div>
@@ -2936,7 +3554,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
         >
           重出整片
         </n-button>
-        <n-button size="tiny" quaternary @click="router.push('/run')">去运行台</n-button>
+        <n-button size="tiny" quaternary @click="router.push('/studio?view=comfy')">去运行台</n-button>
       </div>
       <div v-if="!films.length" class="muted" style="font-size: 12.5px">
         还没有跑出过整片。去「运行」提交一次，或先在这里勾段「批量进流水线」。
@@ -3024,6 +3642,28 @@ function moveSchema(idx: number, dir: -1 | 1) {
       </div>
     </n-modal>
 
+    <n-modal v-model:show="showSaveTemplate" preset="card" title="另存为模板" style="max-width: 440px">
+      <p class="muted" style="margin: 0 0 10px; font-size: 12.5px; line-height: 1.6">
+        把当前这一集的节点参数（模型 / LoRA / 加速 / 通用节点）和统一运行参数一起存成一份新模板。
+        模板全局共享，其它集也能直接选用。
+      </p>
+      <n-input v-model:value="saveTemplateName" placeholder="模板名称" @keyup.enter="commitSaveTemplate" />
+      <template #footer>
+        <div style="display: flex; justify-content: flex-end; gap: 8px">
+          <n-button size="small" @click="showSaveTemplate = false">取消</n-button>
+          <n-button size="small" type="primary" @click="commitSaveTemplate">保存</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <NodeDialog
+      v-model:show="showNodeDialog"
+      :node="dialogNode"
+      :values="boundTemplate?.values ?? {}"
+      @change="setNodeParam"
+      @reset="resetNodeParams"
+    />
+
     <FixIssuesDialog
       v-model:show="showFix"
       :view="active"
@@ -3034,6 +3674,14 @@ function moveSchema(idx: number, dir: -1 | 1) {
       :entities="registry.entities"
       :global-issues="globalIssues"
       @apply="applyPatches"
+    />
+
+    <!-- 字段里的 <Picture N> 缩略图 / 说话人头像：点了在这里看大图 -->
+    <AssetPreview
+      v-model:show="previewOpen"
+      :asset="previewAsset"
+      :hint="previewHint"
+      :prompt="previewAsset?.genPrompt ?? ''"
     />
   </div>
 </template>
@@ -3297,6 +3945,12 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .dl-side-flag.warn {
   color: var(--warn-ink);
 }
+.dl-side-flag.info {
+  color: var(--accent-ink);
+}
+.dl-side-flag.mute {
+  color: var(--muted);
+}
 .dl-side-src {
   flex: none;
   font-size: 9.5px;
@@ -3413,15 +4067,27 @@ function moveSchema(idx: number, dir: -1 | 1) {
   line-height: 1.65;
 }
 /* 段列表：列表自己滚，批量条钉在底部（宽度固定，别被内容撑开）
-   206px：单行清单只要装得下「段号 + 一两个胶囊 + 帧数」，再宽就是空跑道 */
+   224px：每段要常驻两个带文字的勾选框，比原来的单行清单多留一点余量 */
 .seg-rail {
-  width: 206px;
-  flex: 0 0 206px;
+  width: 224px;
+  flex: 0 0 224px;
   min-height: 0;
   border-right: 1px solid var(--line);
   background: var(--panel);
   display: flex;
   flex-direction: column;
+}
+.seg-rail-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--line);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--label);
+  white-space: nowrap;
 }
 .seg-rail-list {
   flex: 1 1 auto;
@@ -3430,20 +4096,28 @@ function moveSchema(idx: number, dir: -1 | 1) {
   padding: 6px;
 }
 /*
- * 段条目退化成一行清单：不再是一张张带阴影的小卡片。
- * 交付页一屏要纵览七八段，卡片化的每段都撑出两层高度，扫一遍要滚三屏。
+ * 每段两行：上行是紧凑清单，下行是这一段的两个连接选项。
+ * 所有段都常驻展示，不随「当前激活段」切换 —— 连接关系要能一眼扫全。
  */
 .seg-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  min-width: 0;
+  padding: 5px 7px;
+  margin-bottom: 3px;
+  border-radius: 6px;
+  box-shadow: none;
+  cursor: pointer;
+  overflow: hidden;
+}
+/* 上行仍坚守一行：折行会让"紧凑"直接失效 */
+.seg-main {
   display: flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  padding: 4px 7px;
-  margin-bottom: 2px;
-  border-radius: 6px;
-  box-shadow: none;
-  cursor: pointer;
-  /* 一行就是一行：折行会让"紧凑"直接失效 */
   flex-wrap: nowrap;
   overflow: hidden;
 }
@@ -3479,6 +4153,13 @@ function moveSchema(idx: number, dir: -1 | 1) {
   margin-left: auto;
   font-size: 10.5px;
   color: var(--muted-2);
+  white-space: nowrap;
+}
+/* 万一帧长不在本段家族的网格上：紧跟帧数标出对齐目标值，完整说明挂 title */
+.seg-frames-shift {
+  margin-left: 2px;
+  color: var(--warn-ink);
+  font-size: 10px;
 }
 /* 状态胶囊一行排开，不折行；挤不下时先截断最右边的（段号/帧数永远看得见） */
 .seg-tags {
@@ -3524,6 +4205,70 @@ function moveSchema(idx: number, dir: -1 | 1) {
   line-height: 1;
   white-space: nowrap;
 }
+/* 对齐下段：与 ↳ 并列，冷色区分「焊接下一段」而不是「引用上一段」 */
+.seg-align {
+  flex: 0 0 auto;
+  padding: 1px 3px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* 下行：两个连接选项竖排、各占一行并靠右；家族 chip 留在左侧空位 */
+.seg-opts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  padding-left: 1px;
+}
+/* 竖排两行：align-items:flex-end 让 checkbox 右缘对齐，文字长短不一也不参差 */
+.seg-opt-stack {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  margin-left: auto;
+}
+.seg-opt-stack :deep(.n-checkbox) {
+  margin-right: 0;
+  height: 18px;
+}
+.seg-opt-lb {
+  font-size: 10.5px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.seg-opt-fam {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--label);
+  white-space: nowrap;
+}
+.seg-opt-fam.is-ref {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--warn-ink);
+}
+.seg-opt-warn {
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--err-ink);
+  background: var(--err-soft);
+  border-radius: 4px;
+  padding: 2px 5px;
+}
+
 /* 链：同一条引用链的段，勾选是联动的 */
 .seg-chain {
   background: var(--accent-soft);
@@ -3575,7 +4320,8 @@ function moveSchema(idx: number, dir: -1 | 1) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  border-top: 1px solid var(--line);
+  /* 钉在列表上方：分隔线画在底下，和列头/列表各自分开 */
+  border-bottom: 1px solid var(--line);
   padding: 8px 10px;
   background: var(--panel);
 }
@@ -3860,6 +4606,14 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .pipe-hint {
   font-size: 11px;
 }
+/* 模板下拉放在折叠头里：不展开也能整套切换配置。
+   和全站一样靠左起排，最右只留「展开 / 收起」指示器。 */
+.pipe-tpl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 4px;
+}
 .pipe-toggle {
   margin-left: auto;
   font-size: 11px;
@@ -3948,6 +4702,111 @@ function moveSchema(idx: number, dir: -1 | 1) {
   --mod-soft: var(--m-teal-soft);
   --mod-line: var(--ok-line);
   --mod-ink: var(--m-teal-ink);
+}
+/* 模型配置横跨两列：三条支路并排，方便按列对比 */
+.mod-model {
+  --mod: var(--m-amber);
+  --mod-soft: var(--m-amber-soft);
+  --mod-line: var(--m-amber-line);
+  --mod-ink: var(--m-amber-ink);
+  grid-column: 1 / -1;
+}
+/* 通用节点用中性灰，和上面四块彩色模块分开；卡片密度对齐交付页 */
+.mod-shared {
+  --mod: var(--muted);
+  --mod-soft: var(--panel-2);
+  --mod-line: var(--line);
+  --mod-ink: var(--text);
+  grid-column: 1 / -1;
+}
+.shared-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+}
+.shared-card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 8px 10px;
+  cursor: pointer;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.shared-card:hover {
+  border-color: var(--line-strong);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.08);
+}
+.sc-title {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-type {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.sc-edit {
+  color: var(--accent);
+}
+.sc-changed {
+  color: var(--warn);
+}
+.model-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mm-row {
+  display: grid;
+  grid-template-columns: 76px repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+}
+.mm-head .mm-col {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mod-ink);
+}
+.mm-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.mm-live {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--mod-soft);
+  border: 1px solid var(--mod-line);
+  color: var(--mod-ink);
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 600;
+}
+@media (max-width: 900px) {
+  .mm-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mm-head {
+    display: none;
+  }
 }
 .mod-head {
   display: flex;

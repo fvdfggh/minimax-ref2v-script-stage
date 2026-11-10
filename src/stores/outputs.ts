@@ -64,7 +64,22 @@ export interface SegmentProduct {
 }
 
 export interface ProductContext {
+  /**
+   * 这次实际用上的那台 ComfyUI（探测成功后回填成真正给出结果的那台）。
+   *
+   * 产物不在某台机器的私有目录里：latent、分段 mp4、连段 mp4 都落在
+   * ComfyUI 的 output 目录下（`minimax_director_opt_cache/<workflow>/node_<id>/`），
+   * 几台服务只要指向同一个 output，谁都能渲染、谁都能导出。所以这个字段
+   * 表达的是「用哪台算 / 读」，不是「产物归谁」。
+   */
   baseUrl: string
+  /**
+   * 同一份缓存还能从哪些服务读。
+   *
+   * 首选那台离线、或者没挂上共享盘时按顺序兜底 —— 绑定的地址只是「上次提交到
+   * 哪台」，不该成为读产物的唯一入口。
+   */
+  fallbacks?: string[]
   nodeId: string
   workflowName: string
   /** 这份 timeline 从哪来：绑定的远程缓存 / 提交时的 history / 本地按当前段重算 */
@@ -85,8 +100,85 @@ export interface SegmentPlanLite {
   refPrev?: boolean
 }
 
+/** `load()` 的可选项 */
+export interface LoadOptions {
+  /**
+   * 顺带探二采（`seg2_*` 有没有、能不能二采）。
+   *
+   * 默认 **false**：ComfyUI 那两个端点要按段扫盘，实测 ~270–450ms/段，
+   * 6 段就是 1.7s 一个；而且节点那边是同步阻塞的单事件循环，三个探测
+   * 并发发出也会排队 —— 首屏光这一项就要 5 秒以上。二采在交付页是
+   * 「点了才需要」的事，进页替用户问一遍纯属白等：真进二采（导出弹窗
+   * 切来源）时 `probeSecond()` 会现问一次。
+   */
+  second?: boolean
+}
+
+/**
+ * 在一组候选服务上跑同一个动作，第一台成功就返回。
+ *
+ * 导出、二次采样都是"读共享缓存 + 写共享 output"的动作，哪台执行都一样。
+ * 绑定那台关机时没必要让用户先去改绑定 —— 换一台做完就好。
+ * 业务错误（段号越界之类）也会被下一台重试一遍，最终抛出的仍是那条错误，
+ * 只是前面多带了几台地址，排查时反而更容易看出是"都不同意"还是"连不上"。
+ */
+async function tryOnServers<T>(
+  c: ProductContext,
+  fn: (base: string) => Promise<T>
+): Promise<{ base: string; value: T }> {
+  const candidates = [...new Set([c.baseUrl, ...(c.fallbacks ?? [])].filter(Boolean))]
+  const errors: string[] = []
+  for (const base of candidates) {
+    try {
+      return { base, value: await fn(base) }
+    } catch (err) {
+      errors.push(`${base}：${errText(err)}`)
+    }
+  }
+  throw new Error(errors.length ? errors.join('；') : '没有可用的 ComfyUI 地址')
+}
+
 function emptyPass(): PassOutput {
   return { hasClip: false, hasFrames: false, hasLatent: false, stale: false }
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+/** 同一份缓存能不能从这台读到（有片 / 有帧 / 有 latent 都算有内容） */
+function hasAnything(rows: SegmentExportRow[]): boolean {
+  return rows.some((r) => r.hasClip || r.hasFrames || r.hasLatent)
+}
+
+/**
+ * 按候选顺序问「这一段有没有片」，挑一台给出结果的。
+ *
+ * 为什么不是只问绑定的那台：缓存是共享的（几台 ComfyUI 指同一个 output），
+ * 绑定只说明当初提交到哪台。那台关机了、或者临时没挂上共享盘，产物并没有
+ * 消失 —— 换一台问照样能读到、照样能导出。
+ *
+ * 停的条件是「有内容」而不是「请求成功」：没挂共享盘的那台会返回一份
+ * 全 false 的正常响应，看起来像"一段都没出片"。信了它就等于把整集判死，
+ * 所以继续问下一台；全都全空才接受这个结论。
+ */
+async function probeFirstOf(
+  candidates: string[],
+  body: { node_id: string; workflow_name: string; timeline_data: string }
+): Promise<{ base: string; rows: SegmentExportRow[]; errors: string[] }> {
+  const errors: string[] = []
+  let firstOk: { base: string; rows: SegmentExportRow[] } | null = null
+  for (const base of candidates) {
+    try {
+      const rows = await comfySegmentExportStatus(base, body, 'first')
+      if (!firstOk) firstOk = { base, rows }
+      if (hasAnything(rows)) return { base, rows, errors }
+    } catch (err) {
+      errors.push(`${base}：${errText(err)}`)
+    }
+  }
+  if (firstOk) return { ...firstOk, errors }
+  return { base: '', rows: [], errors }
 }
 
 function fromExportRow(row: SegmentExportRow | undefined): PassOutput {
@@ -152,10 +244,14 @@ export const useOutputsStore = defineStore('outputs', () => {
   /**
    * 探一次。`plan` 是剧本台自己的段计划，长度决定显示几段。
    *
-   * 三个状态端点并发；任何一个失败都不该让整页空白 —— 失败的那一遍按
+   * 状态端点并发；任何一个失败都不该让整页空白 —— 失败的那一遍按
    * "没有" 处理，并把原因写进 `error`，其余照常显示。
    */
-  async function load(c: ProductContext, plan: SegmentPlanLite[]): Promise<void> {
+  async function load(
+    c: ProductContext,
+    plan: SegmentPlanLite[],
+    opts: LoadOptions = {}
+  ): Promise<void> {
     ctx.value = c
     probed.value = false
     error.value = ''
@@ -183,27 +279,48 @@ export const useOutputsStore = defineStore('outputs', () => {
       workflow_name: c.workflowName,
       timeline_data: JSON.stringify(c.timeline)
     }
+    const wantSecond = opts.second === true
+    // 首选在前，去重保序；空地址不参与（没配地址的配置项不该占一次请求）
+    const candidates = [...new Set([c.baseUrl, ...(c.fallbacks ?? [])].filter(Boolean))]
+
+    /*
+     * 一采先串行挑一台能读到缓存的：这一步同时决定了「这次用哪台」。
+     * 后面二采和取片 URL 都跟着它走 —— 不能一采问 A、二采问 B，两份状态
+     * 拼出来的行是假的。
+     */
+    const first = await probeFirstOf(candidates, body)
+    if (!first.base) {
+      error.value = first.errors.length
+        ? `一采状态没取到：${first.errors.join('；')}`
+        : '没有可用的 ComfyUI 地址：先到「运行」建一个运行配置。'
+      loading.value = false
+      return
+    }
+    const used = first.base
+    // 落库的上下文换成真正给出结果的那台：导出、取片、二次采样都靠它
+    ctx.value = { ...c, baseUrl: used }
+
     const errors: string[] = []
-    const [firstRes, secondRes, sampleRes] = await Promise.all([
-      comfySegmentExportStatus(c.baseUrl, body, 'first').catch((err: unknown) => {
-        errors.push(`一采状态：${err instanceof Error ? err.message : String(err)}`)
-        return [] as SegmentExportRow[]
-      }),
-      comfySegmentExportStatus(c.baseUrl, body, 'second').catch((err: unknown) => {
-        errors.push(`二采状态：${err instanceof Error ? err.message : String(err)}`)
-        return [] as SegmentExportRow[]
-      }),
-      comfySecondSampleStatus(c.baseUrl, body).catch((err: unknown) => {
-        errors.push(`二采可用性：${err instanceof Error ? err.message : String(err)}`)
-        return [] as SecondSampleRow[]
-      })
+    const [secondRes, sampleRes] = await Promise.all([
+      wantSecond
+        ? comfySegmentExportStatus(used, body, 'second').catch((err: unknown) => {
+            errors.push(`二采状态：${errText(err)}`)
+            return [] as SegmentExportRow[]
+          })
+        : Promise.resolve([] as SegmentExportRow[]),
+      wantSecond
+        ? comfySecondSampleStatus(used, body).catch((err: unknown) => {
+            errors.push(`二采可用性：${errText(err)}`)
+            return [] as SecondSampleRow[]
+          })
+        : Promise.resolve([] as SecondSampleRow[])
     ])
 
-    const byFirst = new Map(firstRes.map((r) => [Number(r.index), r]))
+    const byFirst = new Map(first.rows.map((r) => [Number(r.index), r]))
     const bySecond = new Map(secondRes.map((r) => [Number(r.index), r]))
     const bySample = new Map(sampleRes.map((r) => [Number(r.index), r]))
 
-    rows.value = blank(plan, c).map((row) => {
+    rows.value = blank(plan, { ...c, baseUrl: used }).map((row) => {
       const f = fromExportRow(byFirst.get(row.index))
       const s = fromExportRow(bySecond.get(row.index))
       const sample = bySample.get(row.index)
@@ -219,12 +336,20 @@ export const useOutputsStore = defineStore('outputs', () => {
         canSecondSample: canSecondSampleOf(f, sample)
       }
     })
-    // 三个都挂了才算彻底失败；部分失败仍然给用户看到的那部分
-    if (errors.length === 3) error.value = errors.join('；')
-    else if (errors.length) error.value = `部分状态没取到：${errors.join('；')}`
-    probed.value = errors.length < 3
-    // 整探也算把二采问到了：进二采时不必立刻再问一次
-    if (!errors.some((e) => e.startsWith('二采状态'))) secondProbedAt.value = Date.now()
+    /*
+     * 一采已经问到了，`probed` 就是真的。候选里前面那几台失败不算「部分状态
+     * 没取到」—— 那正是兜底生效：绑定那台关机了，换一台照样读到了同一份缓存。
+     * 只有二采/二采可用性没问回来才提示，而且这两项按现在的默认值本来就不问。
+     */
+    if (errors.length) error.value = `部分状态没取到：${errors.join('；')}`
+    probed.value = true
+    /*
+     * 「二采问回来了」只在真问过的那一次记。没问 ≠ 问回来是空 ——
+     * 记成问过会让导出弹窗跳过那次现检，界面上就是"这段没片"的假结论。
+     */
+    if (wantSecond && !errors.length) {
+      secondProbedAt.value = Date.now()
+    }
     loadedAt.value = Date.now()
     loading.value = false
   }
@@ -257,10 +382,18 @@ export const useOutputsStore = defineStore('outputs', () => {
         workflow_name: c.workflowName,
         timeline_data: JSON.stringify(c.timeline)
       }
-      const [secondRes, sampleRes] = await Promise.all([
-        comfySegmentExportStatus(c.baseUrl, body, 'second'),
-        comfySecondSampleStatus(c.baseUrl, body)
-      ])
+      const [secondRes, sampleRes] = await (async () => {
+        const hit = await tryOnServers(c, async (base) => {
+          const [s, sample] = await Promise.all([
+            comfySegmentExportStatus(base, body, 'second'),
+            comfySecondSampleStatus(base, body)
+          ])
+          return { s, sample }
+        })
+        // 兜底换了机器：后面的取片 URL 也得跟着换，否则播的是另一台的地址
+        if (hit.base !== c.baseUrl) ctx.value = { ...c, baseUrl: hit.base }
+        return [hit.value.s, hit.value.sample] as const
+      })()
       const bySecond = new Map(secondRes.map((r) => [Number(r.index), r]))
       const bySample = new Map(sampleRes.map((r) => [Number(r.index), r]))
       rows.value = rows.value.map((row) => {
@@ -310,15 +443,19 @@ export const useOutputsStore = defineStore('outputs', () => {
     exporting.value = true
     exportError.value = ''
     try {
-      const raw = await comfySegmentExport(c.baseUrl, {
-        node_id: c.nodeId,
-        workflow_name: c.workflowName,
-        timeline_data: JSON.stringify(c.timeline),
-        indices: [...indices].sort((a, b) => a - b),
-        mode,
-        source: source === 'second' ? '2nd' : '1st'
-      })
-      const result = parseExportResult(raw)
+      const hit = await tryOnServers(c, (base) =>
+        comfySegmentExport(base, {
+          node_id: c.nodeId,
+          workflow_name: c.workflowName,
+          timeline_data: JSON.stringify(c.timeline),
+          indices: [...indices].sort((a, b) => a - b),
+          mode,
+          source: source === 'second' ? '2nd' : '1st'
+        })
+      )
+      // 真正干活的那台记下来：导出成功后播放/续作都该找它
+      if (hit.base !== c.baseUrl) ctx.value = { ...c, baseUrl: hit.base }
+      const result = parseExportResult(hit.value)
       exportResult.value = result
       return result
     } catch (err) {
@@ -330,10 +467,42 @@ export const useOutputsStore = defineStore('outputs', () => {
     }
   }
 
+  /**
+   * 本地段的帧长 / 链关系变了：只把段表里的计划字段刷成新值，不重发探测。
+   *
+   * 缓存槽是按**段位**放的，帧长变化不改变「第 i 段有没有片」；但段表显示的
+   * 帧数 / 秒数 / 引用上段必须跟当前段一致 —— 交付页切了「引用上段」，
+   * 帧长从 17k 换到 5+17k，段表要是还挂着上次提交快照里的旧帧数，
+   * 跑片/导出时看到的秒数就和这一段对不上。
+   *
+   * 段数变了（拆/并段）不走这里：段位已经错位，必须重新 load 探测。
+   */
+  function syncPlan(plan: SegmentPlanLite[]): void {
+    if (!ctx.value || !rows.value.length || plan.length !== rows.value.length) return
+    const fps = ctx.value.fps
+    lastPlan.value = plan
+    rows.value = rows.value.map((row, i) => {
+      const p = plan[i]
+      return {
+        ...row,
+        label: p.label || row.label,
+        frames: p.frames,
+        seconds: p.seconds ?? (p.frames > 0 && fps > 0 ? p.frames / fps : 0),
+        beatCount: p.beatCount,
+        refPrev: i > 0 && !!p.refPrev
+      }
+    })
+  }
+
   /** 按上次的段表与上下文重探一次（导出后、或手动刷新） */
   async function reload(): Promise<void> {
     if (!ctx.value || !lastPlan.value.length) return
-    await load(ctx.value, lastPlan.value)
+    /*
+     * 上次已经问过二采的，重探时接着问：用户正在二采这条路上（导出弹窗、
+     * 勾二采段），这时候只回一采等于把二采状态清成"待检测"。
+     * 从没问过的（刚进页）仍然只问一采。
+     */
+    await load(ctx.value, lastPlan.value, { second: secondProbedAt.value > 0 })
   }
 
   function reset(): void {
@@ -371,6 +540,7 @@ export const useOutputsStore = defineStore('outputs', () => {
     staleCount,
     load,
     reload,
+    syncPlan,
     probeSecond,
     exportSegments,
     reset

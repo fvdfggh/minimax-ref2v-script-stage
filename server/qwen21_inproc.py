@@ -155,6 +155,8 @@ class Engine:
         self._vae_name = DEF_VAE
         self._lock = threading.RLock()
         self._last_use = time.time()
+        #: 是否正在跑一批出图。空闲看守看到它就必须让路 —— 见 run() 的说明
+        self._busy = False
         #: tiled 解码的块大小 / 重叠（像素）。tile 越小峰值显存越低、块间重叠开销越大。
         #: 实测（GPU3 = T10）960²：tile 256→7.02s、512→3.27s、1024→2.48s；
         #: 1280×720：512→4.37s、1024→2.60s、1536→2.38s。
@@ -233,11 +235,33 @@ class Engine:
 
     def unload_all(self, why: str = "") -> None:
         with self._lock:
+            # 出图三段流水线正攥着 CLIP / UNet / VAE 的引用，中途卸等于抽梯子
+            if self._busy:
+                return
             if self._clip is None and self._unet is None and self._vae is None:
                 return
             self._drop("clip", "unet", "vae")
             log(f"模型已卸载{('（' + why + '）') if why else ''}，"
                 f"可用 {self.mm.get_free_memory(self.mm.get_torch_device()) / 1048576:.0f} MiB")
+
+    def try_idle_unload(self, idle: float) -> None:
+        """空闲看守的唯一入口：判定和卸载都落在锁里，别跟 run() 抢。
+
+        以前判定写在看守线程里、`_last_use` 又只在 run 收工时刷新，于是
+        带参考图的长请求（TE 50s + 采样 50s）跑到一半就超了 90s 阈值，
+        看守把模型搬下卡：采样 OOM、解码拿到 CPU 权重。现在忙时直接跳过。
+        """
+        if idle <= 0 or self._busy:
+            # 快速路径：别让看守线程在 100s 的出图上排锁（进锁后还会再查一次）
+            return
+        with self._lock:
+            if self._busy:
+                return
+            if self._clip is None and self._unet is None and self._vae is None:
+                return
+            if time.time() - self._last_use <= idle:
+                return
+            self.unload_all(f"空闲 {idle:.0f}s")
 
     def free_mb(self) -> int:
         return self.mm.get_free_memory(self.mm.get_torch_device()) // 1048576
@@ -282,6 +306,17 @@ class Engine:
             失败要白扔几百毫秒还要清一次缓存；这里直接进 tiled。
         """
         vae = self._ensure_vae(self._vae_name)
+        # `VAEDecodeTiled` 走的是 `VAE.decode_tiled()`，它不像 `VAE.decode()`
+        # 那样先 `load_models_gpu([patcher])` 把权重请回卡上。VAE 一旦被卸载
+        # 或换页到 CPU，tiled 里的 conv 就成了「cuda half 的 latent × cpu half
+        # 的权重」，抛 Input type (torch.cuda.HalfTensor) and weight type
+        # (torch.HalfTensor) should be the same —— 两边其实都是 fp16，差的是设备。
+        # 解码前显式整装一次（VAE 只有 0.6 GB，此时 CLIP/UNet 已经下卡）。
+        patcher = getattr(vae, "patcher", None)
+        if patcher is not None:
+            self.mm.load_models_gpu([patcher], memory_required=0, force_full_load=True)
+        else:  # 老版 ComfyUI 没有 patcher，退回到手工搬
+            vae.first_stage_model.to(device=vae.device, dtype=vae.vae_dtype)
         (img,) = self.N.VAEDecodeTiled().decode(
             vae=vae, samples=sampled, tile_size=self.tile_size, overlap=self.tile_overlap
         )
@@ -291,6 +326,24 @@ class Engine:
     # ------------------------------------------------------------ 批量主流程
 
     def run(self, req: dict) -> dict:
+        """对外入口：整批出图与空闲卸载互斥（同一把 RLock）。
+
+        一次带参考图的请求能跑 100s+（TE 编码 50s、采样 50s），而空闲看守
+        每 5s 醒一次、90s 就卸模型。老实现只在收工时刷新 `_last_use`，于是
+        任务跑到一半模型就被搬下卡：采样先 OOM，解码再拿到 CPU 上的 VAE
+        权重，报 "Input type (torch.cuda.HalfTensor) and weight type
+        (torch.HalfTensor) should be the same"。忙时把看守挡在锁外即可。
+        """
+        with self._lock:
+            self._busy = True
+            self._last_use = time.time()
+            try:
+                return self._run(req)
+            finally:
+                self._busy = False
+                self._last_use = time.time()
+
+    def _run(self, req: dict) -> dict:
         """一个请求出一到多张图。
 
         顺序被显存锁死：全部 TE → 全部采样 → 全部解码，模型各装一次。
@@ -481,12 +534,8 @@ def serve() -> int:
     def idle_watch() -> None:
         """空闲就把模型请下卡。进程留着 —— 重新装 1.3s，重新起进程 22.5s。"""
         while not stop.wait(5.0):
-            if idle <= 0:
-                continue
             try:
-                if (eng._clip is not None or eng._unet is not None or eng._vae is not None) \
-                        and time.time() - eng._last_use > idle:
-                    eng.unload_all(f"空闲 {idle:.0f}s")
+                eng.try_idle_unload(idle)
             except Exception:  # noqa: BLE001
                 pass
 

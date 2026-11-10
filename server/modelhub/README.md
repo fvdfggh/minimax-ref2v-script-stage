@@ -175,7 +175,7 @@ CLIPLoader ─┘               └─► 屏障 ─► KSampler×N（DiT 在卡
 | 路径 | 转到 |
 |---|---|
 | `POST /v1/chat/completions` | `text.generate`（不支持 stream） |
-| `POST /v1/images/generations` | `image.generate`，回 `b64_json` |
+| `POST /v1/images/generations` | 带了图（`refs`/`images`）→ `image.edit`，没带 → `image.generate`；给 `items` 就是一次提交出多张。回 `b64_json` |
 | `POST /v1/audio/speech` | 有 `instructions` → `voice.design`，否则 `voice.synthesize` |
 
 ## 调用示例

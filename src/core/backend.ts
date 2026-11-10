@@ -14,13 +14,15 @@
  * ------------------------------------------------------------------ */
 
 import type { Assembly, Asset, Beat, Entity, Project, Provider } from '@/domain/types'
+import type { RunJob, RunWatchStatus } from '@/domain/runJob'
+import type { HubJob, HubSubmitBody, HubWatchStatus } from '@/domain/hubJob'
 
 export type BackendTable = 'projects' | 'entities' | 'beats' | 'assemblies' | 'assets' | 'providers'
 
 /** 会带 projectId 一起存的表 */
 const SCOPED: BackendTable[] = ['entities', 'beats', 'assemblies', 'assets']
 /** 存在项目 meta.json 里的 kv 前缀 */
-const META_PREFIXES = ['pairs', 'overrides', 'summaries', 'segmeta']
+const META_PREFIXES = ['pairs', 'overrides', 'summaries', 'segmeta', 'previs']
 
 /**
  * 后端地址。
@@ -236,23 +238,35 @@ export async function backendUploadAsset(
 }
 
 /**
- * 设定图拼接：组头 + 一张三视图 → 1376×768 的 16:9 PNG。
+ * 设定图拼接：组头 + 一张三视图 → 指定版式的 PNG。
  *
  * 只传**文件名**不传图：素材本来就在后端磁盘上，再 base64 传一遍是白搬
  * 几 MB。拼接规则（槽位、contain、补缝色）全在 `server/sheet.py` 一处，
  * 前端不重复实现 —— 两张图分别缩放的取整差一像素，接缝就会露出白线。
+ *
+ * `layout` 由 `sheetComposeLayout()` 算好传进来：成品宽高 + 头/三视图各自占哪个槽位
+ * （横向切 X、竖向切 Y），后端只负责按给的槽位等比贴。
  */
 export async function backendComposeSheet(
   projectId: string,
   head: string,
-  views: string[]
+  views: string[],
+  layout: SheetComposeLayout
 ): Promise<Blob> {
   return await apiBlob(
     'sheet/compose',
-    jsonInit('POST', { projectId, head, views }),
+    jsonInit('POST', { projectId, head, views, layout }),
     // 1376×768 的 LANCZOS 重采样 + PNG 编码，慢机器上要 1~3 s
     30000
   )
+}
+
+/** 拼接版式槽位：成品宽高 + 头/三视图各自占哪个 box（`[x, y, w, h]`） */
+export interface SheetComposeLayout {
+  width: number
+  height: number
+  head: [number, number, number, number]
+  view: [number, number, number, number]
 }
 
 /** 版式常量。只用于自检 —— 前端的权威值在 `domain/refSheet.ts` 里。 */
@@ -266,6 +280,20 @@ export interface SheetLayoutInfo {
 
 export async function backendSheetLayout(): Promise<SheetLayoutInfo> {
   return await api<SheetLayoutInfo>('sheet/layout')
+}
+
+/**
+ * 把已存盘的素材读回 Blob：刷新之后内存里的 File 没了，抽帧要靠它。
+ * 走 request() 而不是裸 fetch，才能带上会话 cookie 和统一的 401 处理；
+ * 视频可能几十 MB，超时给到 60s。
+ */
+export async function backendAssetBlob(projectId: string, fileName: string): Promise<Blob> {
+  const res = await request(
+    `projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(fileName)}`,
+    undefined,
+    60000
+  )
+  return await res.blob()
 }
 
 export async function backendDeleteAsset(projectId: string, fileName: string): Promise<void> {
@@ -325,15 +353,25 @@ export async function backendListClips(projectId: string): Promise<ArchivedClip[
  * 超时按**体积**给：整片几百兆在机械盘上要几十秒，8 秒的默认值必然超时，
  * 而超时后前端会以为失败、用户会再点一次，白搬两遍。这里给 10 分钟，
  * 并且后端是先写 `.part` 再改名 —— 中途断了不会留下半截文件冒充成片。
+ *
+ * `force` 给「用户显式点的留档 / 导出」用：后端默认对同一来源做幂等跳过
+ * （自动留档会反复扫历史任务），只有显式重留才绕过它。
  */
 export async function backendArchiveClips(
   projectId: string,
-  items: ClipSource[]
-): Promise<{ saved: ArchivedClip[]; failed: Array<{ key: string; reason: string }>; items: ArchivedClip[] }> {
-  if (!items.length) return { saved: [], failed: [], items: [] }
+  items: ClipSource[],
+  force = false
+): Promise<{
+  saved: ArchivedClip[]
+  failed: Array<{ key: string; reason: string }>
+  /** 后端判定「这份没变过」而跳过的 key；老版本后端没有这个字段 */
+  unchanged?: string[]
+  items: ArchivedClip[]
+}> {
+  if (!items.length) return { saved: [], failed: [], unchanged: [], items: [] }
   return await api(
     `projects/${encodeURIComponent(projectId)}/clips`,
-    jsonInit('POST', { items }),
+    jsonInit('POST', { items, force }),
     600000
   )
 }
@@ -785,4 +823,180 @@ export function createBackendDb(): BackendDb {
     assemblies: new HttpTable<Assembly>('assemblies'),
     providers: new HttpTable<Provider>('providers')
   }
+}
+
+/* --------------------------- 运行任务（后端看守） --------------------------- */
+
+/**
+ * 运行任务的**唯一**入口。
+ *
+ * 下单也走这里而不是浏览器直连 ComfyUI：ComfyUI 只把进度推给下单时那个
+ * `client_id`，浏览器下单就只能浏览器听 —— 页面一关，这一跑的产物再没人回收，
+ * 任务永远挂在「运行中」。交给后端，浏览器退化成读者。
+ */
+export interface RunSubmitBody {
+  baseUrl: string
+  /** 编译好的 API 工作流（模板 + 运行配置 + 时间线都已写进去） */
+  prompt: unknown
+  episodeId?: string
+  episodeName?: string
+  templateName?: string
+  configName?: string
+  workflowName?: string
+  directorNodeId?: string
+  onlySegments?: number[]
+  segmentTotal?: number
+  applied?: number
+  skipped?: string[]
+  /** 提交侧想留在日志里的话，逐条给文本 */
+  logs?: string[]
+}
+
+/** 后端给的产物 url 是相对路径；开发态（前端 5173 / 后端 8787）要补上后端地址 */
+function withJobBaseUrl(job: RunJob): RunJob {
+  if (!base) return job
+  for (const o of job.outputs ?? []) {
+    if (o.url?.startsWith('/')) o.url = `${base}${o.url}`
+  }
+  return job
+}
+
+export async function runListJobs(episodeId = ''): Promise<RunJob[]> {
+  const qs = episodeId ? `?episode=${encodeURIComponent(episodeId)}` : ''
+  const res = await api<{ jobs?: RunJob[] }>(`run/jobs${qs}`, undefined, 10000)
+  return (res.jobs ?? []).map(withJobBaseUrl)
+}
+
+export async function runSubmitJob(body: RunSubmitBody): Promise<RunJob> {
+  const job = await api<RunJob>('run/jobs', jsonInit('POST', body), 30000)
+  return withJobBaseUrl(job)
+}
+
+export async function runJobAction(id: string, action: 'interrupt' | 'refresh'): Promise<RunJob> {
+  const job = await api<RunJob>(
+    `run/jobs/${encodeURIComponent(id)}/${action}`,
+    jsonInit('POST', {}),
+    action === 'refresh' ? 30000 : 10000
+  )
+  return withJobBaseUrl(job)
+}
+
+export async function runForgetJob(id: string): Promise<void> {
+  await api(`run/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function runClearFinished(): Promise<number> {
+  const res = await api<{ removed?: number }>('run/clear-finished', jsonInit('POST', {}))
+  return Number(res.removed ?? 0)
+}
+
+export async function runWatchStatus(): Promise<RunWatchStatus | null> {
+  try {
+    return await api<RunWatchStatus>('run/watch', undefined, 6000)
+  } catch {
+    return null
+  }
+}
+
+/* --------------------------- 聚合模型队列（后端串行跑） --------------------------- */
+
+/**
+ * 出图 / 配音 / 写文本的唯一入口。
+ *
+ * 原来这三件事是浏览器直连 8790 的一个长请求：切页面、刷新、关标签就把请求
+ * 掐了 —— 卡上明明还在跑，结果却没人收，界面只能一直转「正在出图」。交给后端
+ * 之后浏览器只下单和读状态；一次只让一条占卡也是在这里保证的（单卡装卸权重
+ * 比采样还贵，并发提交只会互相挤下去）。
+ */
+function withHubBaseUrl(job: HubJob): HubJob {
+  if (!base) return job
+  for (const o of job.outputs ?? []) {
+    if (o.url?.startsWith('/')) o.url = `${base}${o.url}`
+  }
+  return job
+}
+
+export async function hubListJobs(episodeId = ''): Promise<HubJob[]> {
+  const qs = episodeId ? `?episode=${encodeURIComponent(episodeId)}` : ''
+  const res = await api<{ jobs?: HubJob[] }>(`hub/jobs${qs}`, undefined, 10000)
+  return (res.jobs ?? []).map(withHubBaseUrl)
+}
+
+export async function hubGetJob(id: string): Promise<HubJob | null> {
+  try {
+    return withHubBaseUrl(await api<HubJob>(`hub/jobs/${encodeURIComponent(id)}`, undefined, 10000))
+  } catch {
+    return null
+  }
+}
+
+export async function hubSubmit(body: HubSubmitBody): Promise<HubJob> {
+  // 参考图是几兆的 base64，下单这一发不能按首屏那 8 秒的超时算
+  const job = await api<HubJob>('hub/jobs', jsonInit('POST', body), 120000)
+  return withHubBaseUrl(job)
+}
+
+export async function hubCancelJob(id: string): Promise<HubJob> {
+  const job = await api<HubJob>(`hub/jobs/${encodeURIComponent(id)}/cancel`, jsonInit('POST', {}), 10000)
+  return withHubBaseUrl(job)
+}
+
+/** 产物已经登记成素材，回来打勾（同一张图不该进素材库两次） */
+/** 每成功登记一份产物就打一次勾；后端累计到整条完成才置 applied */
+export async function hubMarkApplied(
+  id: string,
+  files?: string[],
+  result?: boolean
+): Promise<void> {
+  await api(
+    `hub/jobs/${encodeURIComponent(id)}/applied`,
+    jsonInit('POST', { ...(files ? { files } : {}), ...(result ? { result: true } : {}) }),
+    10000
+  )
+}
+
+export async function hubForgetJob(id: string): Promise<void> {
+  await api(`hub/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function hubClearFinished(): Promise<number> {
+  const res = await api<{ removed?: number }>('hub/clear-finished', jsonInit('POST', {}))
+  return Number(res.removed ?? 0)
+}
+
+export async function hubWatchStatus(): Promise<HubWatchStatus | null> {
+  try {
+    return await api<HubWatchStatus>('hub/watch', undefined, 6000)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 本机聚合服务有哪些模型 —— 由后端去 GET `/models`。
+ *
+ * Key 随请求带上但不落盘：它可能只存在这一次会话里（sessionOnly），
+ * 后端查 providers.json 是查不到的；本地服务一般不校验，带上只是兼容。
+ */
+export async function hubListModels(baseUrl: string, apiKey: string): Promise<string[]> {
+  const res = await api<{ models?: string[] }>(
+    'llm/models',
+    jsonInit('POST', { baseUrl, apiKey }),
+    30000
+  )
+  return res.models ?? []
+}
+
+/**
+ * 取一份队列产物的字节。
+ *
+ * 只有两种时候真要取：界面上要放预览/试听，以及音频要测时长。
+ * 落库不再把字节传回后端 —— 文件本来就在项目素材目录里。
+ */
+export async function hubOutputBlob(url: string): Promise<Blob> {
+  if (!url) throw new Error('产物没有地址')
+  const full = /^https?:/i.test(url) ? url : `${base}${url}`
+  const res = await fetch(full, { credentials: 'include' })
+  if (!res.ok) throw new Error(`取不到产物：HTTP ${res.status}`)
+  return await res.blob()
 }

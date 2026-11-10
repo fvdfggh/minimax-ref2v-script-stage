@@ -1,12 +1,15 @@
 /**
- * 运行 store：运行配置的持久化 + 提交/进度/产物回收。
+ * 运行 store：运行配置的持久化 + 把这一跑交给后端 + 读后端任务表。
  *
  * 和控制台 store 的关系：控制台管"参数长什么样"，这里管"这一跑怎么发"。
  * 提交时两者合并 —— 先套模板（节点参数），再套运行配置（导演旋钮），
  * 顺序不能反：运行配置里有个 workflow_name，模板不会碰它。
  *
- * 进度走浏览器直连的 WebSocket（不受 CORS 限制），因此是推送而不是轮询。
- * 命令与产物回收走剧本台后端转发，避开本机代理与 multipart 的麻烦。
+ * **进度、产物、对账都不归这里管了**：下单、连 ComfyUI 的 /ws、收产物、
+ * 判失联，全在后端 `server/runwatch.py` 那条线程里。这里只把
+ * `GET /api/run/jobs` 读回来显示。于是关页面、刷新、换标签都不影响这一跑
+ * —— 以前浏览器一关，「executed → /history → 回收产物」这条唯一的路就断了，
+ * ComfyUI 明明出了片，剧本台却永远停在最后一眼。
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
@@ -15,27 +18,43 @@ import { now, uid } from '@/core/id'
 import { uniqueName, dedupeBatch } from '@/core/naming'
 import { deepClone } from '@/core/plain'
 import {
+  runClearFinished,
+  runForgetJob,
+  runJobAction,
+  runListJobs,
+  runSubmitJob,
+  runWatchStatus,
+  type RunSubmitBody
+} from '@/core/backend'
+import {
   comfyClearCache,
-  comfyHistory,
   comfyImportPack,
-  comfyInterrupt,
   comfyPing,
   comfyHasNodeType,
   comfyPromptApi,
   comfyPromptTimeline,
-  comfyQueue,
-  comfySubmitPrompt,
-  comfyViewUrl,
-  comfyWsUrl,
+  comfyQueueCounts,
   type ComfyStats
 } from '@/core/comfy'
 import {
+  emptyLive,
+  enabledServers as enabledOf,
+  groupJobsByServer,
+  makeServer,
+  normalizeServerUrl,
+  normalizeServers,
+  serverById,
+  serversFromConfigs,
+  resolveConfigBase,
+  type ComfyServer,
+  type ServerLive,
+  type ServerQueueRow
+} from '@/domain/comfyServer'
+import {
   applyRunConfigToApi,
   defaultRunConfig,
+  DEFAULT_COMFY_URL,
   directorNodeId,
-  DIRECTOR_PROGRESS_EVENT,
-  mergeProgress,
-  parseDirectorProgress,
   resolveWorkflowNameWithBound,
   runConfigFromApi,
   secondStageOf,
@@ -60,188 +79,26 @@ import {
   timelineSegmentCount
 } from '@/domain/segmentOps'
 import type { ApiWorkflow } from '@/domain/workflow'
+import { type RunJob, type RunWatchStatus } from '@/domain/runJob'
+import { isActiveStatus } from '@/domain/runStatus'
 import { useCacheBindStore } from '@/stores/cacheBind'
+
+export type { JobStatus, LogLine, RunJob, RunOutput, RunProgress } from '@/domain/runJob'
 
 const KV_CONFIGS = 'runConfigs'
 const KV_ACTIVE = 'runConfigActive'
 const KV_EPISODE_BIND = 'runConfigByEpisode'
-const KV_JOBS = 'runJobs'
+/** 服务清单：这台剧本台能用哪几台 ComfyUI */
+const KV_SERVERS = 'comfyServers'
+/** 上次「用哪台出片」，下次开运行台默认还是它 */
+const KV_TARGET_SERVER = 'comfyServerTarget'
 
-/** 只保留最近这么多任务：日志和产物 URL 全在内存里，攒多了没意义 */
-const JOB_KEEP = 30
-
-/** 每个任务"上次记进日志的阶段"，用来给高频进度事件去重（不进 kv） */
-const phaseKeys = new WeakMap<RunJob, string>()
-
-export type JobStatus =
-  | 'submitting'
-  | 'queued'
-  | 'running'
-  | 'done'
-  | 'error'
-  | 'interrupted'
-
-export interface RunProgress {
-  value: number
-  max: number
-  /** 第几段 / 共几段 */
-  segment: number
-  segmentTotal: number
-  /** 时间线里的段 id（seg03） */
-  timelineSegment: string
-  phase: string
-  phaseLabel: string
-  framesLabel: string
-  remainingSegments: number
-  /** 最后一次收到进度事件的时间。用来判断"是卡住了还是只是没上报" */
-  updatedAt: number
-}
-
-export interface LogLine {
-  t: number
-  level: 'info' | 'warn' | 'error'
-  text: string
-}
-
-export interface RunOutput {
-  kind: 'image' | 'video'
-  filename: string
-  subfolder: string
-  type: string
-  url: string
-  nodeId: string
-}
-
-export interface RunJob {
-  id: string
-  promptId: string
-  episodeId: string
-  episodeName: string
-  templateName: string
-  configName: string
-  baseUrl: string
-  workflowName: string
-  status: JobStatus
-  submittedAt: number
-  startedAt: number | null
-  endedAt: number | null
-  progress: RunProgress
-  logs: LogLine[]
-  outputs: RunOutput[]
-  error: string
-  /** 提交时套用的参数命中情况，事后排查"为什么没生效"要看它 */
-  applied: number
-  skipped: string[]
-  /**
-   * 提交时导演节点的图内 id。
-   * 导演的进度事件不带 prompt_id，只有 node_id，靠它才能把进度归到任务上。
-   */
-  directorNodeId: string
-  /** 这次只跑了哪几段（空 = 全跑） */
-  onlySegments?: number[]
-  /** 时间线里一共几段（部分运行时显示 "2/4 段" 用） */
-  segmentTotal?: number
-  /** 最后一次收到任何 ws 消息的时间 */
-  lastEventAt: number
-}
-
-function emptyProgress(): RunProgress {
-  return {
-    value: 0,
-    max: 0,
-    segment: 0,
-    segmentTotal: 0,
-    timelineSegment: '',
-    phase: '',
-    phaseLabel: '',
-    framesLabel: '',
-    remainingSegments: 0,
-    updatedAt: 0
-  }
-}
+/** 没有活跃任务时也读一次，间隔给宽：这一跑的死活是后端在管，这里只是显示 */
+const POLL_ACTIVE_MS = 2000
+const POLL_IDLE_MS = 20000
 
 function randomSeed(): number {
   return Math.floor(Math.random() * 0xffffffff)
-}
-
-/**
- * 能交给 `<video>` 播放的扩展名（含纯音频 —— video 元素播音频也正常，
- * 显示成控件条即可，总比当图片渲染成破图强）。
- *
- * 为什么必须按扩展名判、不能按 history 里的键名判：ComfyUI 的 `SaveVideo`
- * 把成片塞在 **`images`** 键下（历史行为，也兼容前端预览），VideoHelperSuite
- * 又把视频放在 `gifs` 下。按 `images → 图片` 判，mp4 就会被当图片渲染成
- * `<img src="....mp4">` —— 一片黑，正是"产物识别不到、根本不可播放"。
- */
-const VIDEO_EXT = new Set([
-  '.mp4',
-  '.webm',
-  '.mov',
-  '.mkv',
-  '.m4v',
-  '.avi',
-  '.flv',
-  '.wav',
-  '.mp3',
-  '.flac',
-  '.m4a',
-  '.ogg',
-  '.opus'
-])
-
-export function kindOfFile(filename: string): RunOutput['kind'] {
-  const dot = filename.lastIndexOf('.')
-  const ext = dot >= 0 ? filename.slice(dot).toLowerCase() : ''
-  return VIDEO_EXT.has(ext) ? 'video' : 'image'
-}
-
-/** 从任意一层里把形如 `{filename, subfolder, type}` 的条目捞出来 */
-function harvestFiles(value: unknown, depth = 0): Array<Record<string, unknown>> {
-  if (depth > 3 || !value) return []
-  if (Array.isArray(value)) return value.flatMap((v) => harvestFiles(v, depth + 1))
-  if (typeof value !== 'object') return []
-  const r = value as Record<string, unknown>
-  if (typeof r.filename === 'string' && r.filename) return [r]
-  return Object.values(r).flatMap((v) => harvestFiles(v, depth + 1))
-}
-
-/**
- * 从 history 的 outputs 里挑出能看的图/视频。
- *
- * 不再写死 `images / videos / gifs` 三个键：自定义节点把产出放在哪个键下
- * 全凭作者心情（`outputs` / `files` / `videos` / `0`……）。只要值里有一个带
- * `filename` 的对象就收，kind 由扩展名决定。
- */
-export function collectOutputs(
-  history: Record<string, { outputs?: Record<string, unknown> }> | undefined,
-  promptId: string,
-  baseUrl: string
-): RunOutput[] {
-  const out: RunOutput[] = []
-  const seen = new Set<string>()
-  const entry = history?.[promptId]
-  if (!entry?.outputs) return out
-  for (const [nodeId, nodeOut] of Object.entries(entry.outputs)) {
-    for (const r of harvestFiles(nodeOut)) {
-      const filename = String(r.filename ?? '')
-      if (!filename) continue
-      const subfolder = String(r.subfolder ?? '')
-      const type = String(r.type ?? 'output')
-      // 同一个文件既出现在 images 又出现在 animated 里是常态，去重按三者组合
-      const key = `${type}/${subfolder}/${filename}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push({
-        kind: kindOfFile(filename),
-        filename,
-        subfolder,
-        type,
-        url: comfyViewUrl(baseUrl, filename, subfolder, type),
-        nodeId
-      })
-    }
-  }
-  return out
 }
 
 export interface SubmitInput {
@@ -256,6 +113,14 @@ export interface SubmitInput {
   packBlob?: Blob | null
   packFilename?: string
   config?: RunConfig | null
+  /**
+   * 这一跑打到哪台机器（服务清单里的 id）。
+   *
+   * 只影响落点，不动参数：同一套配置可以在 A 机跑一次、在 B 机再跑一次。
+   * 不传就用配置自己的 `serverId`，再退回它自己的 `baseUrl` —— 交付页那条
+   * 链路自己解析过地址（绑定/上次任务/配置），不该被这里的默认值抢走。
+   */
+  serverId?: string | null
   /**
    * 只跑这几段（索引，0 起）。空/不传 = 全跑。
    *
@@ -277,21 +142,45 @@ export const useRunStore = defineStore('run', () => {
   /** ComfyUI 探活结果，配置页顶部那盏灯 */
   const online = ref<boolean | null>(null)
   const onlineDetail = ref('')
-  const stats = ref<ComfyStats | null>(null)
+  /** 每次探活顺手带回来的显卡明细，按地址存（配置页要列显卡名和显存） */
+  const statsByBase = ref<Record<string, ComfyStats | null>>({})
+  const stats = computed<ComfyStats | null>(() => statsByBase.value[probeBase.value] ?? null)
   const probing = ref(false)
+  /**
+   * 每台「看得见几张卡」。
+   *
+   * 必须按地址分开：几台机器的 `--cuda-device` 常常不一样（一台 1 卡、一台 4 卡），
+   * 拿 A 的卡数去校验要打到 B 的选卡，会得出「选了看不见的卡」这种假错误 ——
+   * 或者更糟：放过一个 B 上根本不存在的卡号。
+   */
+  const cardsByBase = ref<Record<string, number | null>>({})
+  /** 上一次探活探的是哪台（配置页那盏灯跟着它走） */
+  const probeBase = ref('')
   /** ComfyUI 能看见几张卡；连不上时为 null（此时不校验选卡范围，别误报） */
-  const visibleCards = ref<number | null>(null)
+  const visibleCards = computed<number | null>(() => {
+    const key = normalizeServerUrl(probeBase.value)
+    if (!key) return null
+    return cardsByBase.value[key] ?? null
+  })
 
-  /** ws 只连一次，按 clientId 复用 */
-  const clientId = ref<string>(`scriptstage-${uid('c')}`)
-  let socket: WebSocket | null = null
-  /** 断线重连的开关与状态 */
-  let wantSocket = false
-  let lastBase = ''
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  let reconnectTries = 0
-  /** 兜底轮询：ws 掉了对账还能把状态拉回来 */
-  let watchTimer: ReturnType<typeof setInterval> | null = null
+  /** 服务清单：地址的权威。运行配置只是指向这里的某一条 */
+  const servers = ref<ComfyServer[]>([])
+  /** 这一跑打算用哪台（运行时选择，不改配置） */
+  const targetServerId = ref<string | null>(null)
+  /** 每台的探活快照，键是归一化地址 */
+  const live = ref<Record<string, ServerLive>>({})
+  const probingAll = ref(false)
+
+  /** 后端看守的自述：连了哪几台、client_id 是什么、最后一次错在哪 */
+  const watch = ref<RunWatchStatus | null>(null)
+  /** 读后端任务表本身的失败（后端没起 / 旧版没有 /api/run）—— 和 ComfyUI 探活是两件事 */
+  const watchError = ref('')
+
+  /** 轮询句柄；只在有活跃任务时读得勤 */
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let polling = false
+  /** 上一次读到的「任务 id → 状态」，用来认出"这条刚刚结束"，好去刷缓存绑定 */
+  let lastSeenStatus = new Map<string, string>()
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -299,7 +188,7 @@ export const useRunStore = defineStore('run', () => {
     () => configs.value.find((c) => c.id === activeId.value) ?? configs.value[0] ?? null
   )
 
-  const running = computed(() => jobs.value.filter((j) => j.status === 'running' || j.status === 'queued'))
+  const running = computed(() => jobs.value.filter((j) => isActiveStatus(j.status)))
   const hasActive = computed(() => running.value.length > 0)
 
   /* ------------------------------ 载入 ------------------------------ */
@@ -323,31 +212,37 @@ export const useRunStore = defineStore('run', () => {
       activeId.value =
         act && configs.value.some((c) => c.id === act) ? act : (configs.value[0]?.id ?? null)
       episodeBind.value = await kvGet<Record<string, string>>(KV_EPISODE_BIND, {})
-      jobs.value = await kvGet<RunJob[]>(KV_JOBS, [])
-      // 存量任务里的 kind 是按旧规则（键名）判的，mp4 被记成了 image ⇒ 渲染成
-      // `<img>` 一片黑。这里按扩展名就地纠正一次，老任务不用重跑也能播放。
-      for (const j of jobs.value) {
-        for (const o of j.outputs ?? []) {
-          const k = kindOfFile(o.filename)
-          if (k !== o.kind) o.kind = k
-        }
-      }
-      if (!configs.value.length) {
+      const freshWorkspace = !configs.value.length
+      if (freshWorkspace) {
         const c: RunConfig = { ...defaultRunConfig(), id: uid('runc') }
         configs.value = [c]
         activeId.value = c.id
-        await flush()
       }
+      /*
+       * 服务清单：老数据里「一台机器」就长成「一套配置」，所以第一次读的时候
+       * 把配置里出现过的地址都收进来，一台都不会漏。清单本身是独立的 kv，
+       * 收进来之后配置怎么改都不影响它。
+       */
+      const stored = normalizeServers(await kvGet<unknown>(KV_SERVERS, []))
+      const migrated = serversFromConfigs(stored, configs.value)
+      const finalServers = migrated.servers.length
+        ? migrated.servers
+        : [makeServer(DEFAULT_COMFY_URL, { name: '本机 ComfyUI' })]
+      const tgt = await kvGet<string | null>(KV_TARGET_SERVER, null)
+      const nextTarget =
+        tgt && finalServers.some((s) => s.id === tgt) ? tgt : (finalServers[0]?.id ?? null)
+      // 只有清单真的变了才写盘：每次进页都写一遍等于白花几次整键写入
+      const changed =
+        nextTarget !== tgt || JSON.stringify(stored) !== JSON.stringify(finalServers)
+      servers.value = finalServers
+      targetServerId.value = nextTarget
+      if (changed || freshWorkspace) await flush()
       loaded.value = true
       // 存量重名整理（历史上一口气攒过六个「e2e 双卡」）。只加序号，不动配置内容。
       tidyNames()
-      // 从 kv 恢复的任务可能早就跑完或已经失联（典型是刷新过页面）
-      if (activeJobs().length) {
-        const base = activeJobs()[0].baseUrl
-        if (base) ensureSocket(base)
-        startWatch()
-        void reconcile()
-      }
+      // 任务表读后端的：这一跑可能是在另一个标签、甚至页面关掉之后跑完的
+      await pollJobs()
+      startWatch()
     })()
     try {
       await loading
@@ -362,7 +257,8 @@ export const useRunStore = defineStore('run', () => {
       await kvSet(KV_CONFIGS, configs.value)
       await kvSet(KV_ACTIVE, activeId.value)
       await kvSet(KV_EPISODE_BIND, episodeBind.value)
-      await kvSet(KV_JOBS, jobs.value.slice(0, JOB_KEEP))
+      await kvSet(KV_SERVERS, servers.value)
+      await kvSet(KV_TARGET_SERVER, targetServerId.value)
     } finally {
       saving.value = false
     }
@@ -479,244 +375,249 @@ export const useRunStore = defineStore('run', () => {
     return configs.value.find((c) => c.id === cid) ?? null
   }
 
+  /**
+   * 套用全局模板里的「统一运行参数」。
+   *
+   * 模板是全局共享的，运行配置是按集改的 —— 不能直接把模板值写进这一集
+   * 当前那条配置（会把别的集的配置一起改掉）。所以一份模板对应一条自己的
+   * 配置，切模板时复用它并绑定到当前集，跨集选择也不会互相污染。
+   */
+  function applyTemplateConfig(
+    episodeId: string,
+    templateId: string,
+    templateName: string,
+    cfg: Record<string, unknown> | null | undefined
+  ) {
+    if (!cfg || !episodeId) return
+    let c = configs.value.find((x) => x.templateId === templateId)
+    if (!c) {
+      c = {
+        ...defaultRunConfig(),
+        id: uid('runc'),
+        name: uniqueName(`${templateName} · 模板`, configs.value.map((x) => x.name)),
+        templateId,
+        createdAt: now(),
+        updatedAt: now()
+      }
+      configs.value = [...configs.value, c]
+    }
+    Object.assign(c, cfg, { updatedAt: now() })
+    activeId.value = c.id
+    bindEpisode(episodeId, c.id)
+    void flush()
+  }
+
+  /* ---------------------------- 服务清单 ---------------------------- */
+
+  /** 清单里能用来出片的那些（停用的不列进「用哪台跑」） */
+  const usableServers = computed(() => enabledOf(servers.value))
+
+  const targetServer = computed(() => serverById(servers.value, targetServerId.value))
+
+  /** 这一台现在什么样。没探过返回一份空壳，调用方不必判空 */
+  function liveOf(base: string): ServerLive {
+    const key = normalizeServerUrl(base)
+    return (key && live.value[key]) || emptyLive()
+  }
+
+  /** 目标机器的地址（没选/停用了就退回第一台可用的） */
+  const targetBase = computed(
+    () => targetServer.value?.baseUrl || usableServers.value[0]?.baseUrl || ''
+  )
+
+  function cardsFor(base: string): number | null {
+    const key = normalizeServerUrl(base)
+    if (!key) return null
+    return cardsByBase.value[key] ?? null
+  }
+
+  /**
+   * 把一条配置落到某台机器上。
+   *
+   * 换机器不该动参数，所以这里只覆盖 `baseUrl` 与 `serverId` 两个字段 ——
+   * 其余旋钮（卡数、步数、模型）原样保留，用户选的是「哪里跑」而不是「怎么跑」。
+   */
+  function configOnServer(cfg: RunConfig, serverId: string | null | undefined): RunConfig {
+    const s = serverById(servers.value, serverId)
+    if (!s) return cfg
+    return { ...cfg, baseUrl: s.baseUrl, serverId: s.id }
+  }
+
+  function selectTarget(id: string | null) {
+    targetServerId.value = id
+    void flush()
+  }
+
+  function addServer(baseUrl: string, opts: { name?: string; note?: string } = {}): ComfyServer {
+    const s = makeServer(baseUrl, { ...opts, taken: servers.value.map((x) => x.name) })
+    servers.value = [...servers.value, s]
+    void flush()
+    return s
+  }
+
+  function patchServer(id: string, changes: Partial<ComfyServer>) {
+    const s = servers.value.find((x) => x.id === id)
+    if (!s) return
+    const next: ComfyServer = { ...s, ...changes, updatedAt: now() }
+    next.baseUrl = normalizeServerUrl(next.baseUrl)
+    servers.value = servers.value.map((x) => (x.id === id ? next : x))
+    // 地址改了就作废这台旧的探活结果：那是上一个地址的数据
+    if (next.baseUrl !== s.baseUrl) {
+      const bag = { ...live.value }
+      delete bag[normalizeServerUrl(s.baseUrl)]
+      live.value = bag
+      const cards = { ...cardsByBase.value }
+      delete cards[normalizeServerUrl(s.baseUrl)]
+      cardsByBase.value = cards
+    }
+    void flush()
+  }
+
+  /**
+   * 移出一台。
+   *
+   * 正在这台跑的任务不该跟着清单一起消失 —— 它们还在 ComfyUI 上跑着，
+   * 任务表由后端维护，删服务不影响它。这里只把「有没有任务挂在上面」的
+   * 实情回给调用方，让界面自己决定要不要拦一下。
+   */
+  function removeServer(id: string): number {
+    const s = serverById(servers.value, id)
+    if (!s) return 0
+    const busy = jobs.value.filter(
+      (j) => isActiveStatus(j.status) && normalizeServerUrl(j.baseUrl) === normalizeServerUrl(s.baseUrl)
+    ).length
+    servers.value = servers.value.filter((x) => x.id !== id)
+    if (targetServerId.value === id) targetServerId.value = servers.value[0]?.id ?? null
+    // 指向这台的配置回落成自己的 baseUrl（服务没了，清单不再是权威）
+    configs.value = configs.value.map((c) =>
+      c.serverId === id ? { ...c, serverId: undefined, baseUrl: s.baseUrl } : c
+    )
+    void flush()
+    return busy
+  }
+
   /* ------------------------------ 探活 ------------------------------ */
 
-  async function probe(base = active.value?.baseUrl ?? '') {
+  /**
+   * 探一台：在线状态 + 显卡 + ComfyUI 自己的队列长度。
+   *
+   * 三个请求各自的失败互不牵连 —— 队列读不出来不该让「在线」变成「离线」，
+   * 那两件事完全不同（一个说明机器活着但接口老，一个是根本连不上）。
+   */
+  async function probeServer(base: string): Promise<ServerLive> {
+    const key = normalizeServerUrl(base)
+    if (!key) return emptyLive()
+    const [ping, queue] = await Promise.all([
+      comfyPing(key),
+      comfyQueueCounts(key).catch(() => null)
+    ])
+    const devs = (ping.stats as ComfyStats | null)?.devices
+    const gpuNames = Array.isArray(devs) ? devs.map((d) => d.name) : []
+    const vramTotal = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_total || 0), 0) : 0
+    const vramFree = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_free || 0), 0) : 0
+    const cards = Array.isArray(devs) && devs.length ? devs.length : null
+    const snapshot: ServerLive = {
+      ok: ping.ok,
+      at: Date.now(),
+      detail: ping.detail || (queue ? '' : '队列读不到（节点可能不是标准 ComfyUI）'),
+      cards,
+      gpuNames,
+      vramFree,
+      vramTotal,
+      queueRunning: queue?.running ?? 0,
+      queuePending: queue?.pending ?? 0
+    }
+    live.value = { ...live.value, [key]: snapshot }
+    cardsByBase.value = { ...cardsByBase.value, [key]: cards }
+    statsByBase.value = { ...statsByBase.value, [key]: ping.stats ?? null }
+    return snapshot
+  }
+
+  /** 探一台，并把配置页那盏灯切到它上面 */
+  async function probe(base = resolveConfigBase(active.value, servers.value)) {
     probing.value = true
+    probeBase.value = normalizeServerUrl(base)
     try {
-      const res = await comfyPing(base)
-      online.value = res.ok
-      onlineDetail.value = res.detail
-      stats.value = res.stats ?? null
-      // 可见卡数：system_stats 里 devices 有几条，ComfyUI 就看得见几张（= --cuda-device）
-      const devs = (res.stats as { devices?: unknown[] } | null | undefined)?.devices
-      visibleCards.value = Array.isArray(devs) && devs.length ? devs.length : null
-      return res.ok
+      const snap = await probeServer(base)
+      online.value = snap.ok
+      onlineDetail.value = snap.detail
+      return snap.ok
     } finally {
       probing.value = false
     }
   }
 
-  /* ------------------------------ WebSocket ------------------------------ */
-
-  function log(job: RunJob | undefined, level: LogLine['level'], text: string) {
-    if (!job) return
-    job.logs.push({ t: now(), level, text })
-    if (job.logs.length > 300) job.logs.splice(0, job.logs.length - 300)
+  /** 全员探活：并发，谁也不等谁 */
+  async function probeAll(): Promise<void> {
+    if (probingAll.value) return
+    probingAll.value = true
+    try {
+      await Promise.all(servers.value.map((s) => probeServer(s.baseUrl).catch(() => emptyLive())))
+    } finally {
+      probingAll.value = false
+    }
   }
 
-  /** 还活着的（未结束的）任务 */
-  function activeJobs(): RunJob[] {
-    return jobs.value.filter(
-      (j) => j.status === 'running' || j.status === 'queued' || j.status === 'submitting'
-    )
+  /* ------------------------------ 每台各自的队列 ------------------------------ */
+
+  /** 按机器把任务分堆：跑几条、排几条、最近什么时候收工 */
+  const serverQueues = computed<ServerQueueRow[]>(() =>
+    groupJobsByServer(jobs.value, servers.value)
+  )
+
+  /** 这一台上有几条我们自己的任务在跑/在排 */
+  function queueOf(base: string): ServerQueueRow | null {
+    const key = normalizeServerUrl(base)
+    return serverQueues.value.find((r) => normalizeServerUrl(r.baseUrl) === key) ?? null
   }
+
+
+  /* ------------------------------ 读后端任务表 ------------------------------ */
 
   /**
-   * 一条 ws 消息属于哪个任务。
+   * 读一次后端任务表。
    *
-   * 标准事件（executing / progress / executed）带 prompt_id，直接对。
-   * 导演节点的自定义进度事件**只有 node_id**，所以退化到 node_id；
-   * 最后兜底：如果当前就一个活着的任务，那必然是它的。
+   * 覆盖式赋值（不是合并）：后端是权威，它说有什么任务就是什么任务。
+   * 提交那一刻本地先插一条，下一次读会被后端同一条（同 id）顶掉。
    */
-  function resolveJob(data: Record<string, unknown>): RunJob | undefined {
-    const pid = String(data.prompt_id ?? '')
-    if (pid) {
-      const byPrompt = jobs.value.find((j) => j.promptId === pid)
-      if (byPrompt) return byPrompt
-    }
-    const nodeId = String(data.node_id ?? data.node ?? '')
-    if (nodeId) {
-      const byNode = activeJobs().find((j) => j.directorNodeId && j.directorNodeId === nodeId)
-      if (byNode) return byNode
-    }
-    const act = activeJobs()
-    return act.length === 1 ? act[0] : undefined
-  }
-
-  function markEvent(job: RunJob | undefined) {
-    if (job) job.lastEventAt = now()
-  }
-
-  /** 断线后退避重连：ComfyUI 重启、页面休眠都会把 ws 掐掉 */
-  function scheduleReconnect() {
-    if (!wantSocket || !lastBase) return
-    if (reconnectTimer) return
-    const delay = Math.min(30000, 1500 * 2 ** Math.min(5, reconnectTries))
-    reconnectTries += 1
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null
-      if (wantSocket) ensureSocket(lastBase)
-    }, delay)
-  }
-
-  function ensureSocket(baseUrl: string) {
-    wantSocket = true
-    lastBase = baseUrl
-    if (socket && socket.readyState <= WebSocket.OPEN) return socket
-    const url = comfyWsUrl(baseUrl, clientId.value)
+  async function pollJobs(): Promise<void> {
+    if (polling) return
+    polling = true
     try {
-      socket = new WebSocket(url)
-    } catch (err) {
-      onlineDetail.value = `WebSocket 建连失败：${err instanceof Error ? err.message : String(err)}`
-      scheduleReconnect()
-      return null
-    }
-    socket.onopen = () => {
-      reconnectTries = 0
-      online.value = true
-      // 连上就对一次账：补上断线期间错过的完成/报错
-      void reconcile()
-    }
-    socket.onmessage = (ev) => {
-      let msg: { type?: string; data?: Record<string, unknown> }
-      try {
-        msg = JSON.parse(String(ev.data))
-      } catch {
-        return
+      const list = await runListJobs()
+      const st = await runWatchStatus()
+      jobs.value = list
+      watch.value = st
+      watchError.value = ''
+      // 观测到"活着 → 结束"的迁移才刷绑定：每次轮询都刷一遍等于白跑一次 /history
+      for (const j of list) {
+        const prev = lastSeenStatus.get(j.id)
+        if (prev && isActiveStatus(prev) && !isActiveStatus(j.status)) void bindAfterDone(j)
       }
-      const data = msg.data ?? {}
-      const job = resolveJob(data)
-      markEvent(job)
-      applyWsMessage(msg.type ?? '', data, job)
+      lastSeenStatus = new Map(list.map((j) => [j.id, j.status]))
+    } catch (err) {
+      // 后端没起 / 正在重启 / 还是旧版没有 /api/run：保留上一次读到的样子，
+      // 别把界面刷成空白，但要把"读不到"这件事本身留个可见的把柄。
+      watchError.value = err instanceof Error ? err.message : String(err)
+    } finally {
+      polling = false
     }
-    socket.onclose = () => {
-      if (socket) socket = null
-      scheduleReconnect()
-    }
-    socket.onerror = () => {
-      // 不弹错：ComfyUI 没起时提交那一步已经会报，这里静默即可
-    }
-    return socket
+    scheduleNext()
   }
 
-  /** ComfyUI 的进度事件字段在不同版本上名字略有出入，全部按可选读 */
-  function applyWsMessage(type: string, data: Record<string, unknown>, job: RunJob | undefined) {
-    if (type === 'execution_start') {
-      if (job) {
-        job.status = 'running'
-        job.startedAt = now()
-        log(job, 'info', '开始执行')
-      }
-      return
-    }
-    if (type === 'executing' && job) {
-      const node = String(data.node ?? '')
-      if (node) log(job, 'info', `执行节点 ${node}`)
-      return
-    }
-    /**
-     * 导演节点的自定义进度。
-     *
-     * 它不叫 progress 也不带 prompt_id —— 只认标准事件的话，导演跑起来
-     * 进度条会一直是 0%，看起来就像卡死了，实际在正常出片。
-     */
-    if (type === DIRECTOR_PROGRESS_EVENT) {
-      const patch = parseDirectorProgress(data)
-      if (!job || !patch) return
-      const p = job.progress
-      // 4 段并发各报各的口径，按百分比单调合并（细节见 mergeProgress 注释）
-      const merged = mergeProgress(p, patch)
-      p.value = merged.value
-      p.max = merged.max
-      // 段号同理：并发下会来回跳，取推进到的最大段
-      if (patch.segment) p.segment = Math.max(p.segment, patch.segment)
-      p.segmentTotal = patch.segmentTotal || p.segmentTotal
-      p.timelineSegment = patch.timelineSegment || p.timelineSegment
-      p.phase = patch.phase || p.phase
-      p.phaseLabel = patch.phaseLabel || p.phaseLabel
-      p.framesLabel = patch.framesLabel || p.framesLabel
-      if (patch.remainingSegments) {
-        p.remainingSegments = p.remainingSegments
-          ? Math.min(p.remainingSegments, patch.remainingSegments)
-          : patch.remainingSegments
-      }
-      p.updatedAt = now()
-      if (job.status === 'queued') {
-        job.status = 'running'
-        if (!job.startedAt) job.startedAt = now()
-      }
-      // 同一个阶段内的每一帧都上报，只在阶段/段变化时记一条，免得日志刷爆
-      const key = `${patch.phase}|${patch.segment}|${patch.timelineSegment}`
-      if (phaseKeys.get(job) !== key) {
-        phaseKeys.set(job, key)
-        const label = p.phaseLabel || p.phase || '进度'
-        log(
-          job,
-          'info',
-          `${label}${p.segment ? ` · 第 ${p.segment}/${p.segmentTotal || '?'} 段` : ''}${
-            p.framesLabel ? ` · ${p.framesLabel}` : ''
-          }`
-        )
-      }
-      return
-    }
-    if (type === 'progress') {
-      if (!job) return
-      const p = job.progress
-      p.value = Number(data.value ?? data.overall_value ?? p.value) || p.value
-      p.max = Number(data.max ?? data.overall_max ?? p.max) || p.max
-      p.segment = Number(data.segment ?? p.segment) || p.segment
-      p.segmentTotal = Number(data.segment_total ?? p.segmentTotal) || p.segmentTotal
-      p.timelineSegment = String(data.timeline_segment ?? p.timelineSegment)
-      p.phase = String(data.phase ?? p.phase)
-      p.phaseLabel = String(data.phase_label ?? p.phaseLabel)
-      p.framesLabel = String(data.frames_label ?? p.framesLabel)
-      p.remainingSegments = Number(data.remaining_segments ?? p.remainingSegments) || p.remainingSegments
-      p.updatedAt = now()
-      const label = p.phaseLabel || p.phase
-      if (label) log(job, 'info', `${label}${p.segment ? ` · 第 ${p.segment}/${p.segmentTotal || '?'} 段` : ''}`)
-      return
-    }
-    if (type === 'execution_error') {
-      if (!job) return
-      job.status = 'error'
-      job.endedAt = now()
-      job.error = String(data.exception_message ?? data.error ?? '节点执行出错')
-      log(job, 'error', job.error)
-      void flush()
-      return
-    }
-    if (type === 'execution_interrupted' || type === 'interrupt') {
-      if (!job) return
-      job.status = 'interrupted'
-      job.endedAt = now()
-      log(job, 'warn', '已中断')
-      void flush()
-      return
-    }
-    if (type === 'executed' || type === 'execution_success') {
-      if (!job) return
-      void finish(job)
-      return
-    }
+  /** 有活着的任务读得勤，全静了就慢下来 —— 反正是后端在盯，这里只是显示 */
+  function scheduleNext() {
+    if (pollTimer) clearTimeout(pollTimer)
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      void pollJobs()
+    }, hasActive.value ? POLL_ACTIVE_MS : POLL_IDLE_MS)
   }
 
-  /** 收尾：拉 history 拿产物。executed 事件太早，history 才是权威。 */
-  async function finish(job: RunJob) {
-    if (job.status === 'done') return
-    try {
-      const res = await comfyHistory(job.baseUrl, job.promptId)
-      const found = res.json?.[job.promptId]
-      if (found) {
-        job.outputs = collectOutputs(res.json, job.promptId, job.baseUrl)
-        job.status = 'done'
-        log(job, 'info', `完成，回收 ${job.outputs.length} 个产物`)
-        // 跑完了才是"真正可用的缓存"：把绑定刷成这一份（提交时可能先绑了一条
-        // 后来被中断的，promptId 与时间线要落到真正成功的那次上）
-        void bindAfterDone(job)
-      } else {
-        // history 还没落盘（常见），稍后再试一次
-        setTimeout(() => void finish(job), 1500)
-        return
-      }
-    } catch (err) {
-      job.error = err instanceof Error ? err.message : String(err)
-      log(job, 'warn', `取回产物失败：${job.error}`)
-      job.status = 'done'
-    }
-    job.endedAt = now()
-    void flush()
+  /** 开始轮询。多次调用没事：已经有下一次在排就直接返回 */
+  function startWatch() {
+    if (pollTimer) return
+    void pollJobs()
   }
 
   /**
@@ -748,90 +649,16 @@ export const useRunStore = defineStore('run', () => {
     }
   }
 
-  /* ------------------------------ 兜底对账 ------------------------------ */
-
-  /** ComfyUI 队列项形如 `[序号, prompt_id, prompt, extra, outputs]` */
-  function extractQueueIds(q: unknown): string[] {
-    const out: string[] = []
-    const lists = q as { queue_running?: unknown[]; queue_pending?: unknown[] } | undefined
-    for (const list of [lists?.queue_running, lists?.queue_pending]) {
-      if (!Array.isArray(list)) continue
-      for (const item of list) {
-        if (Array.isArray(item) && item.length > 1 && typeof item[1] === 'string') {
-          out.push(item[1])
-        }
-      }
-    }
-    return out
-  }
-
-  /**
-   * 拿 ComfyUI 的 queue / history 校正本地任务状态。
-   *
-   * 为什么必须有这一步：ws 是"推"，断了就永远停在最后一眼。页面刷新、
-   * ComfyUI 重启、笔记本睡一觉醒来，本地都会是一个"运行中 · 0%"的僵尸任务。
-   * 对账是"拉"，只要 ComfyUI 还活着就能把状态拉回来。
-   */
-  async function reconcile() {
-    const act = activeJobs()
-    if (!act.length) return
-    const base = act[0].baseUrl
-    let queueOk = false
-    let queueIds: string[] = []
-    try {
-      const q = await comfyQueue(base)
-      queueOk = q.ok
-      queueIds = extractQueueIds(q.json)
-    } catch {
-      queueOk = false
-    }
-
-    for (const job of act) {
-      try {
-        const res = await comfyHistory(job.baseUrl, job.promptId)
-        if (res.json?.[job.promptId]) {
-          await finish(job)
-          continue
-        }
-      } catch {
-        /* 转发抖动，下一轮再试 */
-      }
-      if (!queueOk) continue
-      const inQueue = queueIds.includes(job.promptId)
-      if (inQueue) continue
-      // 两分钟没有任何消息、队列里也没有、history 里也没有 —— 它真的不在了
-      const since = Math.max(job.lastEventAt || 0, job.submittedAt)
-      if (now() - since < 120000) continue
-      job.status = 'error'
-      job.endedAt = now()
-      job.error =
-        'ComfyUI 上已经查不到这个任务了（进程重启、被清队列或执行中崩溃）。' +
-        '它不会再自己跑完，需重新提交。'
-      log(job, 'error', job.error)
-      void flush()
-    }
-  }
-
-  /** 有活跃任务时每 7 秒对一次账，没有就空转 */
-  function startWatch() {
-    if (watchTimer) return
-    watchTimer = setInterval(() => {
-      void reconcile()
-    }, 7000)
-  }
-
-  function stopWatch() {
-    if (watchTimer) {
-      clearInterval(watchTimer)
-      watchTimer = null
-    }
-  }
-
   /* ------------------------------ 提交 ------------------------------ */
 
   async function submit(input: SubmitInput): Promise<RunJob> {
-    const cfg = input.config ?? active.value
-    if (!cfg) throw new Error('没有运行配置')
+    const picked = input.config ?? active.value
+    if (!picked) throw new Error('没有运行配置')
+    /*
+     * 落点：界面上选的那台 > 配置自己指向的那台 > 配置里写死的地址。
+     * 这一步只换 baseUrl，参数一个字不动 —— 同一套配置可以在几台机器上各跑一次。
+     */
+    const cfg = configOnServer(picked, input.serverId ?? picked.serverId)
 
     /**
      * 这一集的缓存目录：**绑定了就钉死**。
@@ -856,7 +683,9 @@ export const useRunStore = defineStore('run', () => {
       hasDirector,
       hasUpscaleNode: hasUpscale,
       episodeName: input.episodeName,
-      visibleCards: visibleCards.value ?? undefined
+      // 按**要打的那台**的卡数校验：几台机器可见卡数常常不同，拿别人的卡数
+      // 校验出来的结论（放过或拦住）都是错的
+      visibleCards: cardsFor(cfgEff.baseUrl) ?? undefined
     })
     if (problems.length) throw new Error(problems.join(' '))
 
@@ -942,60 +771,39 @@ export const useRunStore = defineStore('run', () => {
       }
     }
 
-    // 4) 提交
-    ensureSocket(cfgEff.baseUrl)
-    const res = await comfySubmitPrompt(cfgEff.baseUrl, {
-      prompt: submitApi,
-      client_id: clientId.value
-    })
-    if (!res.ok) {
-      const errText =
-        typeof res.json?.error === 'string'
-          ? res.json.error
-          : res.text || `HTTP ${res.status}`
-      throw new Error(`ComfyUI 拒绝了这个任务：${errText}`)
-    }
-    const promptId = String(res.json?.prompt_id ?? '')
-    if (!promptId) throw new Error('ComfyUI 没有返回 prompt_id')
+    /**
+     * 4) 下单：交给后端。
+     *
+     * 不是"顺手绕一下"，是**必须**绕：ComfyUI 只把进度推给下单时的 client_id。
+     * 浏览器下单就只有浏览器听得见，页面一关这条任务再没人收（产物也永远取不回来）。
+     * 后端下单、后端听，任务表落在 run-jobs.json 里，关掉标签这一跑照样走完。
+     */
+    const skipped = [...withTemplate.skipped, ...runRes.skipped]
+    const noteLines = [
+      `已提交 · 模板「${input.templateName}」· 配置「${cfg.name}」`,
+      `参数命中 ${withTemplate.applied + runRes.applied} 项，缓存目录 ${runRes.workflowName}`,
+      uint8Note,
+      onlySegments.length
+        ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
+        : '',
+      skipped.length ? `${skipped.length} 个参数没找到落点：${skipped.slice(0, 6).join('、')}` : ''
+    ].filter(Boolean)
 
-    const job: RunJob = {
-      id: uid('job'),
-      promptId,
+    const job = await runSubmitJob({
+      baseUrl: cfgEff.baseUrl,
+      prompt: submitApi,
       episodeId: input.episodeId,
       episodeName: input.episodeName,
       templateName: input.templateName,
       configName: cfgEff.name,
-      baseUrl: cfgEff.baseUrl,
       workflowName: runRes.workflowName,
-      status: 'queued',
-      submittedAt: now(),
-      startedAt: null,
-      endedAt: null,
-      progress: emptyProgress(),
-      logs: [
-        { t: now(), level: 'info', text: `已提交 · 模板「${input.templateName}」· 配置「${cfg.name}」` },
-        {
-          t: now(),
-          level: 'info',
-          text: `参数命中 ${withTemplate.applied + runRes.applied} 项，缓存目录 ${runRes.workflowName}`
-        }
-      ],
-      outputs: [],
-      error: '',
-      applied: withTemplate.applied + runRes.applied,
-      skipped: [...withTemplate.skipped, ...runRes.skipped],
       directorNodeId: nodeId ?? '',
       onlySegments,
       segmentTotal,
-      lastEventAt: now()
-    }
-    if (uint8Note) log(job, 'info', uint8Note)
-    if (onlySegments.length) {
-      log(job, 'info', `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`)
-    }
-    if (job.skipped.length) {
-      log(job, 'warn', `${job.skipped.length} 个参数没找到落点：${job.skipped.slice(0, 6).join('、')}`)
-    }
+      applied: withTemplate.applied + runRes.applied,
+      skipped,
+      logs: noteLines
+    })
     /**
      * 4.5) **生成即绑定**。
      *
@@ -1008,14 +816,15 @@ export const useRunStore = defineStore('run', () => {
         baseUrl: cfgEff.baseUrl,
         workflowName: runRes.workflowName,
         nodeId,
-        promptId,
+        promptId: job.promptId,
         segmentTotal,
         timeline
       })
     }
-    jobs.value = [job, ...jobs.value].slice(0, JOB_KEEP)
+    // 先本地插一条让界面立刻有反应；下一次轮询会被后端同 id 的那条顶掉
+    jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
+    lastSeenStatus.set(job.id, job.status)
     startWatch()
-    void flush()
     return job
   }
 
@@ -1148,77 +957,43 @@ export const useRunStore = defineStore('run', () => {
         .api as unknown as Record<string, unknown>
     }
 
-    ensureSocket(source.baseUrl)
-    const res = await comfySubmitPrompt(source.baseUrl, {
+    const job = await runSubmitJob({
+      baseUrl: source.baseUrl,
       prompt: patched,
-      client_id: clientId.value
-    })
-    if (!res.ok) {
-      const errText =
-        typeof res.json?.error === 'string' ? res.json.error : res.text || `HTTP ${res.status}`
-      throw new Error(`ComfyUI 拒绝了这个任务：${errText}`)
-    }
-    const promptId = String(res.json?.prompt_id ?? '')
-    if (!promptId) throw new Error('ComfyUI 没有返回 prompt_id')
-
-    const job: RunJob = {
-      id: uid('job'),
-      promptId,
       episodeId: source.episodeId,
       episodeName: source.episodeName,
       templateName: source.templateName,
       configName: source.configName,
-      baseUrl: source.baseUrl,
-      workflowName: source.workflowName,
-      status: 'queued',
-      submittedAt: now(),
-      startedAt: null,
-      endedAt: null,
-      progress: emptyProgress(),
-      logs: [
-        { t: now(), level: 'info', text: `沿用 ${source.promptId.slice(0, 8)} 的配方重跑` },
-        {
-          t: now(),
-          level: 'info',
-          text: onlySegments.length
-            ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
-            : `全部 ${segmentTotal} 段`
-        },
-        ...(Object.keys(appliedParams).length
-          ? [
-              {
-                t: now(),
-                level: 'info' as const,
-                text: `本次改参数：${Object.entries(appliedParams)
-                  .map(([k, v]) => `${k}=${String(v)}`)
-                  .join(' · ')}`
-              }
-            ]
-          : [])
-      ],
-      outputs: [],
-      error: '',
-      applied: 0,
-      skipped: [],
+      workflowName: dirName,
       directorNodeId: nodeId,
       onlySegments,
       segmentTotal,
-      lastEventAt: now()
-    }
+      logs: [
+        `沿用 ${source.promptId.slice(0, 8)} 的配方重跑`,
+        onlySegments.length
+          ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
+          : `全部 ${segmentTotal} 段`,
+        Object.keys(appliedParams).length
+          ? `本次改参数：${Object.entries(appliedParams)
+              .map(([k, v]) => `${k}=${String(v)}`)
+              .join(' · ')}`
+          : ''
+      ].filter(Boolean)
+    })
     // 重跑同样是一次生成：目录/时间线可能比上次更准（例如段被改过），跟着更新
     if (source.episodeId) {
       cacheBind.autoBind(source.episodeId, {
         baseUrl: source.baseUrl,
         workflowName: dirName,
         nodeId,
-        promptId,
+        promptId: job.promptId,
         segmentTotal,
         timeline: tl
       })
     }
-    jobs.value = [job, ...jobs.value].slice(0, JOB_KEEP)
+    jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
+    lastSeenStatus.set(job.id, job.status)
     startWatch()
-    void flush()
     return job
   }
 
@@ -1238,48 +1013,27 @@ export const useRunStore = defineStore('run', () => {
   }
 
   async function interrupt(jobId: string) {
-    const job = jobs.value.find((j) => j.id === jobId)
-    if (!job) return
-    await comfyInterrupt(job.baseUrl)
-    job.status = 'interrupted'
-    job.endedAt = now()
-    log(job, 'warn', '已请求中断')
-    void flush()
+    const job = await runJobAction(jobId, 'interrupt')
+    jobs.value = jobs.value.map((j) => (j.id === job.id ? job : j))
   }
 
   async function refresh(jobId: string) {
-    const job = jobs.value.find((j) => j.id === jobId)
-    if (!job) return
-    const res = await comfyHistory(job.baseUrl, job.promptId)
-    if (res.json?.[job.promptId]) {
-      job.outputs = collectOutputs(res.json, job.promptId, job.baseUrl)
-      job.status = 'done'
-      job.endedAt = now()
-      log(job, 'info', `重新取回 ${job.outputs.length} 个产物`)
-      void flush()
-    }
+    // 让后端去拉 history：它连着的正是那条任务，产物也是它收的
+    const job = await runJobAction(jobId, 'refresh')
+    jobs.value = jobs.value.map((j) => (j.id === job.id ? job : j))
+    void pollJobs()
   }
 
   function clearFinished() {
-    jobs.value = jobs.value.filter((j) => j.status === 'running' || j.status === 'queued')
-    void flush()
+    jobs.value = jobs.value.filter((j) => isActiveStatus(j.status))
+    void runClearFinished()
   }
 
-  function disconnect() {
-    stopWatch()
-    wantSocket = false
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
-    if (socket) {
-      try {
-        socket.close()
-      } catch {
-        /* 已经关了 */
-      }
-      socket = null
-    }
+  /** 从列表里去掉一条（不碰 ComfyUI，队列里该跑还跑） */
+  async function forget(jobId: string) {
+    jobs.value = jobs.value.filter((j) => j.id !== jobId)
+    lastSeenStatus.delete(jobId)
+    await runForgetJob(jobId)
   }
 
   return {
@@ -1297,7 +1051,27 @@ export const useRunStore = defineStore('run', () => {
     stats,
     visibleCards,
     probing,
-    clientId,
+    // 服务清单（一台 ComfyUI = 一条队列）
+    servers,
+    usableServers,
+    targetServerId,
+    targetServer,
+    targetBase,
+    live,
+    liveOf,
+    probingAll,
+    cardsFor,
+    configOnServer,
+    selectTarget,
+    addServer,
+    patchServer,
+    removeServer,
+    probeServer,
+    probeAll,
+    serverQueues,
+    queueOf,
+    watch,
+    watchError,
     load,
     flush,
     select,
@@ -1310,17 +1084,15 @@ export const useRunStore = defineStore('run', () => {
     syncFromApi,
     bindEpisode,
     configForEpisode,
+    applyTemplateConfig,
     probe,
     submit,
     resubmit,
     sourceInputs,
     interrupt,
     refresh,
+    forget,
     clearFinished,
-    connect: ensureSocket,
-    reconnect: reconcile,
-    startWatch,
-    stopWatch,
-    disconnect
+    pollJobs
   }
 })

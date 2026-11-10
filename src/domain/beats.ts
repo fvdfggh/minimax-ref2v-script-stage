@@ -1,7 +1,9 @@
 import { uid, now } from '@/core/id'
 import { beatFrames, countHanzi, dialogueFrames } from './timing'
+import { missingRefsOfBeat, SUBJECT_REF_LABEL, type IdLookup } from './subjectRefs'
 import type { Beat, BeatKind, Entity, ID, ProjectSettings } from './types'
-import { AUTO_KINDS, DEFAULT_SETTINGS } from './types'
+import { AUTO_KINDS, DEFAULT_SETTINGS, isVoiceOnly } from './types'
+import { voiceModeOf } from './voiceMode'
 
 /* ------------------------------------------------------------------ *
  * Beat = 一个镜头，可拆分
@@ -32,6 +34,7 @@ export function newBeat(
     dialogue: patch.dialogue,
     entities: patch.entities ?? [],
     speakerId: patch.speakerId,
+    voiceMode: patch.voiceMode,
     focusEntityId: patch.focusEntityId,
     transitionIn: patch.transitionIn || undefined,
     direction: patch.direction,
@@ -41,6 +44,7 @@ export function newBeat(
     sceneId: patch.sceneId || undefined,
     derivedFrom: patch.derivedFrom,
     splitIndex: patch.splitIndex,
+    storyBlockId: patch.storyBlockId,
     locked: patch.locked ?? false,
     enriched: patch.enriched ?? false,
     note: patch.note,
@@ -325,6 +329,7 @@ export function normalizeBeat(beat: Beat): Beat {
     sceneId: beat.sceneId || undefined,
     derivedFrom: beat.derivedFrom ?? undefined,
     splitIndex: typeof beat.splitIndex === 'number' ? beat.splitIndex : undefined,
+    voiceSkipped: beat.voiceSkipped || undefined,
     dialogue: beat.dialogue ?? undefined,
     direction: beat.direction ?? undefined,
     visualDesc: beat.visualDesc ?? undefined,
@@ -337,10 +342,21 @@ export function normalizeBeat(beat: Beat): Beat {
   }
   // 非台词片段不允许保留说话人
   if (next.kind !== 'dialogue') next.speakerId = undefined
+  // 台词方式只在台词段有意义；spoken 是缺省，不落库
+  next.voiceMode = voiceModeOf(next)
+  if (next.voiceMode === 'spoken') delete next.voiceMode
   // 场景由 sceneId 单独承载，不能同时混在主体列表里
   if (next.sceneId) next.entities = next.entities.filter((id) => id !== next.sceneId)
-  // 说话人必须有绑定，否则会被判定为脏数据
-  if (next.speakerId && !next.entities.includes(next.speakerId)) {
+  /*
+   * 说话人必须有绑定，否则会被判定为脏数据。
+   * 画外音例外：它本来就可以是画面外的人，不能强行把人塞进这一拍的主体里，
+   * 否则镜头主体、关键帧和 Only X is in frame 都会跟着跑偏。
+   */
+  if (
+    next.speakerId &&
+    next.voiceMode !== 'voiceover' &&
+    !next.entities.includes(next.speakerId)
+  ) {
     next.entities = [...next.entities, next.speakerId]
   }
   // 聚焦主体必须来自"其他主体"或场景
@@ -376,11 +392,32 @@ export function allEntityIdsOf(beat: Beat): ID[] {
  * 一个 Beat 的"镜头主体"——用于缝合判定与 Only X is in frame
  * 优先级：说话人 > 聚焦主体 > 唯一其他主体 > 第一个其他主体 > 场景
  * 纯场景镜（没有角色）会退回场景，这样缝合判定仍然有主体可用。
+ *
+ * 传了 entityById 时跳过「只有声音」的主体：旁白不出现在画面里，
+ * 不能因为它说了台词就把镜头判给它。
  */
-export function resolveSubjectId(beat: Beat): ID | null {
-  if (beat.kind === 'dialogue' && beat.speakerId) return beat.speakerId
-  if (beat.focusEntityId) return beat.focusEntityId
-  const list = entityIdsOf(beat)
+export function resolveSubjectId(
+  beat: Beat,
+  entityById?: Map<ID, Entity>
+): ID | null {
+  const voiceOnly = (id: ID | null | undefined): boolean =>
+    !!id && isVoiceOnly(entityById?.get(id) ?? {})
+  // 画外音且说话人不在这一拍的主体里：声音归他，但镜头不给他
+  const offScreenSpeaker =
+    beat.kind === 'dialogue' &&
+    voiceModeOf(beat) === 'voiceover' &&
+    !!beat.speakerId &&
+    !entityIdsOf(beat).includes(beat.speakerId)
+  if (
+    beat.kind === 'dialogue' &&
+    beat.speakerId &&
+    !voiceOnly(beat.speakerId) &&
+    !offScreenSpeaker
+  ) {
+    return beat.speakerId
+  }
+  if (beat.focusEntityId && !voiceOnly(beat.focusEntityId)) return beat.focusEntityId
+  const list = entityIdsOf(beat).filter((id) => !voiceOnly(id))
   if (list.length >= 1) return list[0]
   return sceneIdOf(beat)
 }
@@ -444,11 +481,21 @@ export function isComposable(beat: Beat): boolean {
   return true
 }
 
-/** 未就绪的原因，用于卡片上的提示 */
-export function beatIssueLabel(beat: Beat): string | null {
+/**
+ * 未就绪的原因，用于卡片上的提示。
+ *
+ * 传了登记表（Map / Set 都行）时，还会看绑定 id 是否还在表里 —— 删主体时刻意
+ * 不动片段绑定，卡片必须自己把「少了一个图块」说成「引用了已删除的主体」，
+ * 否则这一拍看起来只是主体没绑，用户不知道该去补。
+ */
+export function beatIssueLabel(beat: Beat, entityById?: IdLookup): string | null {
   if (AUTO_KINDS.includes(beat.kind)) return null
   if (!sceneIdOf(beat)) return '未指定场景'
   if (beat.kind === 'dialogue' && !beat.speakerId) return '台词未指定说话人'
+  if (entityById) {
+    const gap = missingRefsOfBeat(beat, entityById)[0]
+    if (gap) return `${SUBJECT_REF_LABEL[gap.field]}已不在登记表`
+  }
   return null
 }
 
@@ -497,9 +544,14 @@ export function hasSceneChange(beats: Beat[]): boolean {
   return scenes.length > 1
 }
 
-/** 一批 Beat 中，首个说话人（用于预备镜头判定） */
-export function firstSpeakerId(beats: Beat[]): ID | null {
-  for (const b of beats) if (b.kind === 'dialogue' && b.speakerId) return b.speakerId
+/** 一批 Beat 中，首个**画面里**的说话人（用于预备镜头判定）；旁白、画外音不算 */
+export function firstSpeakerId(beats: Beat[], entityById?: Map<ID, Entity>): ID | null {
+  for (const b of beats) {
+    if (b.kind !== 'dialogue' || !b.speakerId) continue
+    if (voiceModeOf(b) === 'voiceover') continue
+    if (entityById && isVoiceOnly(entityById.get(b.speakerId) ?? {})) continue
+    return b.speakerId
+  }
   return null
 }
 

@@ -30,7 +30,7 @@ import {
   staleDiffOf,
   type SourceDiff
 } from '@/domain/cascade'
-import { deliveryFields, langOf, promptFields } from '@/domain/lang'
+import { promptFields } from '@/domain/lang'
 import { baselineOf, migrateLegacyPairs, syncOf, withSide } from '@/domain/pairs'
 import {
   reconcileWithGaps,
@@ -47,6 +47,8 @@ import type {
   FieldPair,
   FieldPairMap,
   FieldSchema,
+  FieldSide,
+  FieldSideBy,
   FieldSync,
   FrozenSeam,
   Group,
@@ -95,6 +97,11 @@ export interface SegmentView {
   /* ---------------- 帧长度补正 ---------------- */
   /** 是否引用上一段 */
   refPrev: boolean
+  /**
+   * 是否对齐下段（导演节点接缝焊接）。
+   * undefined = 未手动设过，打包时沿用接缝自动判定；true/false = 人工覆盖。
+   */
+  alignToNext?: boolean
   /** 片段自身占用（不含副帧） */
   rawFrames: number
   /** 补正后的目标帧数 */
@@ -250,9 +257,16 @@ export const useAssemblyStore = defineStore('assembly', () => {
     return out
   }
 
-  function writeSide(_projectId: ID, groupId: ID, key: string, value: string, lang: Lang) {
+  function writeSide(
+    _projectId: ID,
+    groupId: ID,
+    key: string,
+    value: string,
+    lang: Lang,
+    by?: FieldSideBy
+  ) {
     const bag = fieldPairs.value[groupId] ?? {}
-    const pair = withSide(bag[key], lang, value, now())
+    const pair = withSide(bag[key], lang, value, now(), by)
     fieldPairs.value = { ...fieldPairs.value, [groupId]: { ...bag, [key]: pair } }
   }
 
@@ -604,50 +618,6 @@ export const useAssemblyStore = defineStore('assembly', () => {
   }
 
   /**
-   * 记「这一段出片了」。
-   * `by` 说明是谁确认的：字段生成 / 产物探测 / 人工。
-   */
-  async function sealGroup(assemblyId: ID, view: SegmentView, by: SegmentLock['by']): Promise<void> {
-    const asm = assemblies.value.find((a) => a.id === assemblyId)
-    if (!asm) return
-    const slot = slotOf(asm, view.group.id)
-    if (slot < 0) return
-    const frozen: FrozenSeam = view.seamFrozen && view.lock
-      ? view.lock.frozen
-      : {
-          tail: view.nextSeam?.blackFallback
-            ? 'black'
-            : view.nextSeam?.needsTailCut
-              ? 'cut'
-              : 'none',
-          tailCutTargetId: view.nextSeam?.needsTailCut
-            ? (view.nextSeam.tailCutTargetId ?? null)
-            : null,
-          preshoot: view.beats.some((b) => b.kind === 'preshoot'),
-          continuityToNext: view.nextSeam?.continuityToNext ?? false,
-          continuityFromPrev: view.seam?.continuityFromPrev ?? false
-        }
-    const groups = asm.groups.map((g) => {
-      if (g.id !== view.group.id) return g
-      const next: Group = {
-        ...g,
-        lock: {
-          hash: view.renderHash,
-          slot,
-          frames: view.frames,
-          beatIds: view.beats.map((b) => b.id),
-          at: now(),
-          by,
-          frozen
-        }
-      }
-      delete next.voided
-      return next
-    })
-    await setGroups(assemblyId, groups)
-  }
-
-  /**
    * 产物探测回来之后对账：有片段且有片（且节点没说是旧渲染）的段，记成已出片。
    *
    * 以节点为准：它按内容指纹存缓存，说"没过期"就是这段内容确实有片。
@@ -806,6 +776,21 @@ export const useAssemblyStore = defineStore('assembly', () => {
     await setGroups(assemblyId, groups)
   }
 
+  /**
+   * 切换「对齐下段」（导演节点接缝焊接）。
+   *
+   * 和 refPrev 不同：它不改帧长家族，所以**不动 pad** —— 这里只是把一个
+   * 段级标记写进 Group，真正生效是在打包时（weldSeams / continuityToNext）。
+   */
+  async function setGroupAlignToNext(assemblyId: ID, groupId: ID, alignToNext: boolean) {
+    const asm = assemblies.value.find((a) => a.id === assemblyId)
+    if (!asm) return
+    const groups = asm.groups.map((g) =>
+      g.id === groupId ? { ...g, alignToNext } : g
+    )
+    await setGroups(assemblyId, groups)
+  }
+
   /** 写入副帧（从此成为手工值，不再自动分摊）。允许负数表示压缩 */
   async function setGroupPad(assemblyId: ID, groupId: ID, pad: Record<ID, number>) {
     const asm = assemblies.value.find((a) => a.id === assemblyId)
@@ -837,7 +822,41 @@ export const useAssemblyStore = defineStore('assembly', () => {
 
   /* --------------------------- 段视图派生 --------------------------- */
 
+  /**
+   * 上一份输入 → 上一次的结果。
+   *
+   * 门禁、建议、合成、本地化、交付、运行面板、同步、产物区这 8 处各自包了一层
+   * computed，喂进去的是**同一份**输入。一次改动就是 8 遍全片重建：每一段都要
+   * 跑接缝合成分、配音帧长拟合、过期指纹比对，长片时这是明显的卡顿来源。
+   *
+   * 只缓存一份（最近一次），因为实际调用永远是这 8 个同参调用挨在一起；
+   * 命中条件是"参数引用全等" —— 本 store 的更新一律换引用（不可变），
+   * 所以引用没变就等于内容没变。参数是新建对象时（测试、临时构造）自然不命中。
+   */
+  let viewsMemo: { args: unknown[]; views: SegmentView[] } | null = null
+
   function buildSegmentViews(
+    assembly: Assembly,
+    beats: Beat[],
+    settings: ProjectSettings,
+    entityById: Map<ID, Entity>,
+    schema: FieldSchema[],
+    assets: Asset[] = []
+  ): SegmentView[] {
+    const args = [assembly, beats, settings, entityById, schema, assets]
+    if (
+      viewsMemo &&
+      viewsMemo.args.length === args.length &&
+      viewsMemo.args.every((a, i) => a === args[i])
+    ) {
+      return viewsMemo.views
+    }
+    const views = _buildSegmentViews(assembly, beats, settings, entityById, schema, assets)
+    viewsMemo = { args, views }
+    return views
+  }
+
+  function _buildSegmentViews(
     assembly: Assembly,
     beats: Beat[],
     settings: ProjectSettings,
@@ -962,8 +981,10 @@ export const useAssemblyStore = defineStore('assembly', () => {
         pad
       })
 
-      // 校验看的也是「要交付的那份」：en 模式校验英文终稿，zh 模式校验中文工作稿
-      const delivery = deliveryFields(derivedZh, derivedEn, langOf(settings))
+      // 交付口径：逐字段「英文优先、缺则补中文」，不再跟 workLanguage 开关。
+      // 本地化之前的阶段产中文底稿；本地化之后英文侧有内容就优先用英文，
+      // 没翻的字段保留中文 —— 提示词永远是"最全的那一份"。
+      const delivery = promptFields(derivedZh, derivedEn)
       const issues = validateSegment(
         {
           beats: material.beats,
@@ -1026,8 +1047,9 @@ export const useAssemblyStore = defineStore('assembly', () => {
       for (const f of schema) {
         const pair = pairBag[f.key]
         fieldSync[f.key] = pair
-          ? // 带上段指纹：上游片段/实体改过时，两侧一起变成 src-newer
-            syncOf(pair, hash)
+          ? // 带上段指纹：上游片段/实体改过时，两侧一起变成 src-newer；
+            // 老记录没有基线，整段过期就是唯一线索
+            syncOf(pair, hash, stale)
           : (derivedZh[f.key] ?? '').trim() || (derivedEn[f.key] ?? '').trim()
             ? 'both'
             : 'empty'
@@ -1066,6 +1088,7 @@ export const useAssemblyStore = defineStore('assembly', () => {
         fieldSync,
         issues,
         refPrev,
+        alignToNext: x.group.alignToNext,
         rawFrames: material.frames,
         targetFrames: fit.target,
         pad,
@@ -1118,8 +1141,15 @@ export const useAssemblyStore = defineStore('assembly', () => {
    * lang 默认 'zh'：④ 的手改和重生成写的都是中文工作稿；
    * ⑤ 本地化必须显式传 'en'，否则会再次把中文覆盖掉 —— 这正是之前的老毛病。
    */
-  async function setField(projectId: ID, groupId: ID, key: string, value: string, lang: Lang = 'zh') {
-    writeSide(projectId, groupId, key, value, lang)
+  async function setField(
+    projectId: ID,
+    groupId: ID,
+    key: string,
+    value: string,
+    lang: Lang = 'zh',
+    by?: FieldSideBy
+  ) {
+    writeSide(projectId, groupId, key, value, lang, by)
     await persistOverrides(projectId)
   }
 
@@ -1127,18 +1157,25 @@ export const useAssemblyStore = defineStore('assembly', () => {
     projectId: ID,
     groupId: ID,
     values: Record<string, string>,
-    lang: Lang = 'zh'
+    lang: Lang = 'zh',
+    by?: FieldSideBy
   ) {
-    for (const [k, v] of Object.entries(values)) writeSide(projectId, groupId, k, v, lang)
+    for (const [k, v] of Object.entries(values)) writeSide(projectId, groupId, k, v, lang, by)
     await persistOverrides(projectId)
   }
 
-  async function setSummary(projectId: ID, groupId: ID, value: string, lang: Lang = 'zh') {
-    writeSide(projectId, groupId, 'summary', value, lang)
+  async function setSummary(
+    projectId: ID,
+    groupId: ID,
+    value: string,
+    lang: Lang = 'zh',
+    by?: FieldSideBy
+  ) {
+    writeSide(projectId, groupId, 'summary', value, lang, by)
     await persistOverrides(projectId)
   }
 
-  /** 清除某些字段的人工锁定，恢复自动派生（只清指定语言那一侧） */
+  /** 清除某些字段的存稿，恢复自动派生（只清指定语言那一侧） */
   async function clearFields(
     projectId: ID,
     groupId: ID,
@@ -1174,12 +1211,63 @@ export const useAssemblyStore = defineStore('assembly', () => {
     for (const k of targets) {
       const pair = bag[k]
       if (!pair) continue
-      bag[k] = { ...pair, synced: baselineOf(pair, srcHash, at) }
+      // 真对齐了，"保留差异"的旧记录就该作废，免得它盖住新的基线
+      const next: FieldPair = { ...pair, synced: baselineOf(pair, srcHash, at) }
+      delete next.ignored
+      bag[k] = next
       touched = true
     }
     if (!touched) return
     fieldPairs.value = { ...fieldPairs.value, [groupId]: bag }
     await persistOverrides(projectId)
+  }
+
+  /**
+   * 人工确认「两份就该不一样」。
+   *
+   * 记的是同一副三方指纹，所以之后任何一侧或引用再变，都会重新进入待判定 ——
+   * 这是"保留差异"，不是"永久静音"。
+   */
+  async function markKept(projectId: ID, groupId: ID, srcHash: string, keys: string[]) {
+    const bag = { ...(fieldPairs.value[groupId] ?? {}) }
+    const at = now()
+    let touched = false
+    for (const k of keys) {
+      const pair = bag[k]
+      if (!pair) continue
+      bag[k] = { ...pair, ignored: baselineOf(pair, srcHash, at) }
+      touched = true
+    }
+    if (!touched) return
+    fieldPairs.value = { ...fieldPairs.value, [groupId]: bag }
+    await persistOverrides(projectId)
+  }
+
+  /**
+   * 重新校验：清掉所有「已对齐 / 保留差异」的记录，按写入时间重新判一遍。
+   *
+   * 基线是判定的唯一凭据，一旦被老数据或异常写入弄脏，界面上就会一直
+   * 报一些对不上的东西。与其让用户逐项点，不如提供一个"忘了之前结论、
+   * 拿内容重新比"的出口 —— 它不动内容，只清快照。
+   */
+  async function recheckSync(projectId: ID) {
+    const next: FieldPairMap = {}
+    let touched = false
+    for (const [gid, bag] of Object.entries(fieldPairs.value)) {
+      const out: Record<string, FieldPair> = {}
+      for (const [k, pair] of Object.entries(bag)) {
+        const clean: FieldPair = {}
+        if (pair.zh) clean.zh = pair.zh
+        if (pair.en) clean.en = pair.en
+        if (pair.synced || pair.ignored) touched = true
+        out[k] = clean
+      }
+      next[gid] = out
+    }
+    if (!touched) return false
+    fieldPairs.value = next
+    await persistOverrides(projectId)
+    return true
   }
 
   /** 单独清除 summary（指定语言那一侧） */
@@ -1191,7 +1279,12 @@ export const useAssemblyStore = defineStore('assembly', () => {
     return bagOf(groupId, lang).summary ?? ''
   }
 
-  /** 某个字段是否被人工改动锁定（锁定后引擎不再自动派生） */
+  /** 取某一侧存稿的原文（含写入来源），没有就是 undefined */
+  function fieldSide(groupId: ID, key: string, lang: Lang = 'zh'): FieldSide | undefined {
+    return fieldPairs.value[groupId]?.[key]?.[lang]
+  }
+
+  /** 某个字段这一侧有没有存稿（有存稿就会盖住引擎派生，不论手改还是 AI 写） */
   function isFieldLocked(groupId: ID, key: string, lang: Lang = 'zh'): boolean {
     return !!fieldPairs.value[groupId]?.[key]?.[lang]?.v
   }
@@ -1280,21 +1373,24 @@ export const useAssemblyStore = defineStore('assembly', () => {
     voidGroup,
     clearVoid,
     releaseSeam,
-    sealGroup,
     sealProduced,
     setGroupRefPrev,
+    setGroupAlignToNext,
     setGroupPad,
     clearGroupPad,
     clearAllPads,
     buildSegmentViews,
     globalIssues,
     markSynced,
+    markKept,
+    recheckSync,
     setField,
     setFields,
     setSummary,
     clearFields,
     clearSummary,
     getSummary,
+    fieldSide,
     isFieldLocked,
     lockedKeys,
     exportAssembly,

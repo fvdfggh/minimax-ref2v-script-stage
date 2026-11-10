@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -19,9 +20,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import HubConfig, ModelSpec, estimate_vram_mb
 from .gpu import Gpu, GpuError, visible_devices_env
@@ -40,7 +42,14 @@ _COMFY_DEFAULT_ARGS = ["--disable-cuda-malloc"]
 
 
 class DriverError(RuntimeError):
-    """调用引擎失败。message 要能直接贴给人看。"""
+    """调用引擎失败。message 要能直接贴给人看。
+
+    ``fatal=True`` 表示**运行时本身坏了**（worker 死了、管道断了、锁没拿到），
+    不是这次请求的业务错误。上层据此把槽位立刻失效，避免后续请求继续复用
+    一个已经死掉的 pid —— 那正是「一次失败之后每张图都失败」的来源。
+    """
+
+    fatal: bool = False
 
 
 @dataclass
@@ -197,6 +206,11 @@ class Driver:
     manages_process = True
     #: 是否需要吃显存（参与单卡账本）
     uses_gpu = True
+    #: True = 这个驱动实例本身就是**一份共享运行时**：多个 spec 指向同一个
+    #: 实例时，只能加载 / 卸载一次。qwen21 的常驻 worker 就是这样：
+    #: image.generate 与 image.edit 是同一份权重、同一个进程、同一把锁，
+    #: 把它们当两个独立模型各加载一次，纯属多余，还会互相卡在对方的锁上。
+    shared_runtime = False
 
     def check(self, spec: ModelSpec, cfg: HubConfig, gpu: Gpu) -> list[Issue]:
         return []
@@ -1025,6 +1039,8 @@ class Qwen21InprocDriver(Driver):
     #: 常驻一个 worker 进程：import torch+comfy 要 22.5s，不能每张重付
     manages_process = True
     uses_gpu = True
+    #: 一个进程同时服务生图与图片编辑；上层按「运行时」而不是按槽位管理它。
+    shared_runtime = True
 
     def __init__(self) -> None:
         #: 常驻 worker（stdin/stdout 的 JSON 行协议）；单卡不能并发，用锁串行化
@@ -1074,9 +1090,28 @@ class Qwen21InprocDriver(Driver):
                                      "改配置 extra 或把模型放进去"))
         return out
 
+    @contextmanager
+    def _worker_gate(self, spec: ModelSpec) -> Iterator[None]:
+        """worker 的串行闸门 —— **等锁也必须带超时**。
+
+        原来 ``with self._rpc_lock`` 是无限等：某次握手 / RPC 一旦卡住，之后
+        每一次生图都堵在锁上，外层调度器还以为只是「加载中」，调用方只能
+        干等到自己的 HTTP 超时。宁可这一次明确报错，也不能让整台服务僵住。
+        """
+        limit = float(spec.extra.get("rpcLockSec") or 120.0)
+        if not self._rpc_lock.acquire(timeout=limit):
+            raise DriverError(
+                f"qwen21 worker 锁等了 {limit:.0f}s 没拿到：上一次调用可能卡住了，"
+                "看 modelhub/logs 里该模型的日志"
+            )
+        try:
+            yield
+        finally:
+            self._rpc_lock.release()
+
     def start(self, spec: ModelSpec, cfg: HubConfig, gpu: Gpu) -> Loaded:
         """把 worker 拉起来（首次要等 22s 的 import），此后常驻。"""
-        with self._rpc_lock:
+        with self._worker_gate(spec):
             proc = self._ensure_worker(spec, cfg)
         return Loaded(
             pid=proc.pid,
@@ -1088,7 +1123,7 @@ class Qwen21InprocDriver(Driver):
         )
 
     def stop(self, spec: ModelSpec, loaded: Loaded, cfg: HubConfig, gpu: Gpu) -> None:
-        with self._rpc_lock:
+        with self._worker_gate(spec):
             self._shutdown("停止模型")
 
     def health(self, spec: ModelSpec, loaded: Loaded, cfg: HubConfig) -> tuple[bool, str]:
@@ -1141,19 +1176,18 @@ class Qwen21InprocDriver(Driver):
         timeout = float(spec.extra.get("startupSec") or 180.0)
         line = _read_line(popen, timeout)
         if line is None:
-            popen.kill()
-            raise DriverError(f"worker 启动超时（{timeout:.0f}s），看 {log_path}")
+            raise self._fatal(popen, f"worker 启动超时（{timeout:.0f}s），看 {log_path}")
         if not line:
             code = popen.poll()
-            raise DriverError(f"worker 启动即退出（{code}），看 {log_path}")
+            raise self._fatal(popen, f"worker 启动即退出（{code}），看 {log_path}")
         try:
             hello = json.loads(line)
         except json.JSONDecodeError as exc:
-            popen.kill()
-            raise DriverError(f"worker 握手不是 JSON：{line[:200]}") from exc
+            raise self._fatal(popen, f"worker 握手不是 JSON：{line[:200]}") from exc
         if not hello.get("ok"):
-            popen.kill()
-            raise DriverError(f"worker 起不来：{hello.get('error') or line[:200]}（看 {log_path}）")
+            raise self._fatal(
+                popen, f"worker 起不来：{hello.get('error') or line[:200]}（看 {log_path}）"
+            )
         print(
             f"[qwen21] worker 就绪：import {float(hello.get('importSeconds') or 0):.1f}s，"
             f"GPU {hello.get('gpu') or '?'}，空闲 {hello.get('idleUnload')}s 卸模型",
@@ -1170,10 +1204,59 @@ class Qwen21InprocDriver(Driver):
         if proc is not None and proc.poll() is None and self._worker_key == key:
             return proc
         if proc is not None:
-            self._shutdown("配置变了/进程已死")
+            if proc.poll() is None:
+                self._shutdown("配置变了")
+            else:
+                # 死进程不要再发 quit、不要再等管道：直接丢掉重起。
+                self._forget_worker(proc, "worker 已退出，直接重起")
         self._popen = self._spawn(spec, cfg)
         self._worker_key = key
         return self._popen
+
+    def _dispose_streams(self, proc: subprocess.Popen[str], why: str) -> None:
+        """收掉写端和日志。**不要 close stdout**：常驻 reader 可能正阻塞在
+        ``readline()`` 上，Windows 的 TextIOWrapper.close() 会等它放开内部锁，
+        而调用本方法的线程还攥着 ``_rpc_lock`` —— 那就是一次永久死锁。
+        进程退出后 reader 自己会读到 EOF 并结束。
+        """
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+        logf = getattr(self, "_logf", None)
+        if logf is not None:
+            try:
+                logf.write(f"=== {time.strftime('%H:%M:%S')} 停 worker（{why}）\n".encode("utf-8"))
+                logf.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._logf = None
+
+    def _forget_worker(self, proc: subprocess.Popen[str], why: str = "worker 不可用") -> None:
+        """worker 已经坏了：立刻把引用摘掉，下次请求直接重起。
+
+        不摘的话，``_ensure_worker`` 会看到一个已死的 Popen，先对它发 quit、
+        再等 30s 管道响应，然后才重起 —— 一次故障被放大成每次都慢。
+        """
+        if self._popen is proc:
+            self._popen = None
+            self._worker_key = ""
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self._dispose_streams(proc, why)
+
+    def _fatal(self, proc: subprocess.Popen[str], message: str, cause: Exception | None = None) -> DriverError:
+        """运行时级别的失败：上层必须把槽位失效，不能再复用这个 pid。"""
+        self._forget_worker(proc, message[:120])
+        exc = DriverError(message)
+        exc.fatal = True
+        if cause is not None:
+            exc.__cause__ = cause
+        return exc
 
     def _shutdown(self, why: str) -> None:
         proc = self._popen
@@ -1187,9 +1270,10 @@ class Qwen21InprocDriver(Driver):
                     self._rpc(proc, {"op": "quit"}, 30.0)
                 except Exception:  # noqa: BLE001
                     pass
-                proc.wait(timeout=20)
-        except Exception:  # noqa: BLE001
-            pass
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1197,42 +1281,28 @@ class Qwen21InprocDriver(Driver):
                     proc.wait(timeout=10)
                 except Exception:  # noqa: BLE001
                     pass
-            for stream in (proc.stdin, proc.stdout):
-                try:
-                    if stream:
-                        stream.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            logf = getattr(self, "_logf", None)
-            if logf is not None:
-                try:
-                    logf.write(f"=== {time.strftime('%H:%M:%S')} 停 worker（{why}）\n".encode("utf-8"))
-                    logf.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._logf = None
+            self._dispose_streams(proc, why)
 
     def _rpc(self, proc: subprocess.Popen[str], req: dict[str, Any], timeout: float) -> dict[str, Any]:
-        """一行请求、一行响应。超时就把进程杀掉 —— 卡住的 worker 不能留。"""
+        """一行请求、一行响应。故障一律摘掉 worker，绝不留半个死进程。"""
         if not proc.stdin or not proc.stdout:
-            raise DriverError("worker 管道断了")
+            raise self._fatal(proc, "worker 管道断了")
         try:
             proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             proc.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
-            raise DriverError("worker 写不进去（进程已死）") from exc
+            raise self._fatal(proc, "worker 写不进去（进程已死）", exc) from exc
 
         line = _read_line(proc, timeout)
         if line is None:
-            proc.kill()
-            raise DriverError(f"worker 超过 {timeout:.0f}s 没响应，已杀掉")
+            raise self._fatal(proc, f"worker 超过 {timeout:.0f}s 没响应，已杀掉")
         if not line:
             code = proc.poll()
-            raise DriverError(f"worker 中途退出（{code}）")
+            raise self._fatal(proc, f"worker 中途退出（{code}）")
         try:
             return json.loads(line)
         except json.JSONDecodeError as exc:
-            raise DriverError(f"worker 响应不是 JSON：{line[:200]}") from exc
+            raise self._fatal(proc, f"worker 响应不是 JSON：{line[:200]}", exc) from exc
 
     def invoke(
         self, spec: ModelSpec, loaded: Loaded, payload: dict[str, Any], cfg: HubConfig
@@ -1329,7 +1399,7 @@ class Qwen21InprocDriver(Driver):
         )
         t0 = time.monotonic()
         # 单卡：并发请求在锁上排队，别让两个批次同时抢显存互相 OOM
-        with self._rpc_lock:
+        with self._worker_gate(spec):
             proc = self._ensure_worker(spec, cfg)
             result = self._rpc(proc, req, timeout)
         elapsed = time.monotonic() - t0
@@ -1383,28 +1453,59 @@ class Qwen21InprocDriver(Driver):
                     pass
 
 
+_READER_LOCK = threading.Lock()
+
+
+def _lines_of(proc: "subprocess.Popen[str]") -> "queue.Queue":
+    """每个 worker 只有**一个**常驻读线程，把 stdout 的行依次放进队列。
+
+    踩过的坑：原来每次 RPC 都临时起一个线程去 ``stdout.readline()``，超时
+    就把它丢在那里不管。于是下一次 RPC 会和新旧两个线程抢同一个流 ——
+    响应可能被上一个（超时但没死的）线程吞掉，新的调用永远等不到那一行。
+    单 reader + FIFO 队列之后，超时只是「这次没等到」，不会污染后续请求。
+    """
+    q = getattr(proc, "_h3mg_lines", None)
+    if q is not None:
+        return q
+    with _READER_LOCK:
+        q = getattr(proc, "_h3mg_lines", None)
+        if q is not None:
+            return q
+        q = queue.Queue()
+        proc._h3mg_lines = q  # type: ignore[attr-defined]
+
+        def reader() -> None:
+            try:
+                stream = proc.stdout
+                while True:
+                    line = stream.readline() if stream else ""
+                    if not line:
+                        q.put(None)
+                        return
+                    q.put(line)
+            except Exception:  # noqa: BLE001 - 管道被关也算 EOF
+                q.put(None)
+
+        threading.Thread(target=reader, daemon=True, name="qwen21-reader").start()
+        return q
+
+
 def _read_line(proc: "subprocess.Popen[str]", timeout: float) -> str | None:
     """读 worker 的一行输出，带超时。
 
-    返回 None = 超时（调用方负责杀掉进程），"" = 管道关了（进程已经走）。
-    readline 本身不支持超时，只能扔到线程里等。
+    返回 None = 超时（调用方负责处理），"" = 管道关了（进程已经走）。
     """
-    box: dict[str, Any] = {}
-
-    def reader() -> None:
-        try:
-            box["line"] = proc.stdout.readline() if proc.stdout else ""
-        except Exception as exc:  # noqa: BLE001
-            box["err"] = exc
-
-    th = threading.Thread(target=reader, daemon=True, name="qwen21-read")
-    th.start()
-    th.join(timeout)
-    if th.is_alive():
+    if getattr(proc, "_h3mg_eof", False):
+        return ""
+    q = _lines_of(proc)
+    try:
+        item = q.get(timeout=max(0.0, timeout))
+    except queue.Empty:
         return None
-    if "err" in box:
-        raise DriverError(f"读 worker 输出失败：{box['err']}")
-    return str(box.get("line") or "")
+    if item is None:
+        proc._h3mg_eof = True  # type: ignore[attr-defined]
+        return ""
+    return str(item)
 
 
 def _opt_int(raw: Any) -> int | None:

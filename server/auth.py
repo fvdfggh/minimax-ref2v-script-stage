@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -75,8 +76,46 @@ def _new_store() -> dict:
     return {"version": 1, "secret": secrets.token_hex(32), "users": []}
 
 
+#: users.json 的进程内缓存。
+#:
+#: 每个已鉴权请求（包括视频 Range 的每一段）都要确认令牌属于谁，而令牌校验
+#: 要拿 secret 和用户指纹 —— 以前这些都在全局锁内读一次盘。视频拖动进度条时
+#: 十几条 Range 请求排队等同一把锁 + 同几次文件读，延迟全堆在这儿。
+#: 缓存只在文件 mtime/size 变化时失效，写回后由 ``_save`` 直接更新。
+_cache: dict | None = None
+_cache_stamp: tuple[int, int] | None = None
+
+
+def _file_stamp() -> tuple[int, int] | None:
+    try:
+        st = USERS_PATH.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _load() -> dict:
-    """读 users.json；文件不存在/损坏都退回空库（下次写回时重建）。"""
+    """读 users.json；文件不存在/损坏都退回空库（下次写回时重建）。
+
+    返回**副本**：调用方（建号/改密/登录）会在里面改东西再写回，
+    直接改缓存对象的话，一次写盘失败就会把内存中的账号库改脏。
+    """
+    return copy.deepcopy(_load_readonly())
+
+
+def _load_readonly() -> dict:
+    """共享的只读视图：给令牌校验这种每个请求都要跑、但一个字都不改的路径。"""
+    global _cache, _cache_stamp
+    stamp = _file_stamp()
+    if _cache is not None and stamp == _cache_stamp:
+        return _cache
+    data = _read_users_file()
+    _cache = data
+    _cache_stamp = stamp
+    return data
+
+
+def _read_users_file() -> dict:
     try:
         raw = json.loads(USERS_PATH.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
@@ -100,6 +139,11 @@ def _save(data: dict) -> None:
     tmp = USERS_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, USERS_PATH)
+    # 写完立刻同步缓存：否则下一次读会拿到旧内容（或者更糟，因为 mtime
+    # 精度问题拿不到更新），刚改的密码当场失效。
+    global _cache, _cache_stamp
+    _cache = copy.deepcopy(data)
+    _cache_stamp = _file_stamp()
     try:
         # POSIX 上收紧权限；Windows 上 chmod 基本无效，忽略即可
         os.chmod(USERS_PATH, 0o600)
@@ -297,7 +341,11 @@ def issue_token(username: str) -> str:
 
 
 def verify_token(token: str) -> str | None:
-    """令牌有效则返回用户名，否则 None（签名不对/过期/账号被删/密码改过）。"""
+    """令牌有效则返回用户名，否则 None（签名不对/过期/账号被删/密码改过）。
+
+    锁只包住"读缓存"，HMAC / base64 / JSON 全在锁外 —— 这是每个请求都要走
+    的路径，把计算塞进全局锁等于给整个站加了一个串行点。
+    """
     if not token or not token.startswith("v1."):
         return None
     parts = token.split(".")
@@ -305,24 +353,27 @@ def verify_token(token: str) -> str | None:
         return None
     _, body, mac = parts
     with _lock:
-        data = _load()
-        expect = _sign(data["secret"], body)
-        if not hmac.compare_digest(mac, expect):
-            return None
-        try:
-            payload = json.loads(_unb64(body))
-        except (ValueError, json.JSONDecodeError):
-            return None
-        if not isinstance(payload, dict):
-            return None
-        if int(payload.get("exp") or 0) < int(time.time()):
-            return None
-        user = _find(data, str(payload.get("u") or ""))
+        secret = _load_readonly()["secret"]
+    expect = _sign(secret, body)
+    if not hmac.compare_digest(mac, expect):
+        return None
+    try:
+        payload = json.loads(_unb64(body))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if int(payload.get("exp") or 0) < int(time.time()):
+        return None
+    with _lock:
+        user = _find(_load_readonly(), str(payload.get("u") or ""))
         if not user:
             return None
-        if payload.get("p") != _fingerprint(user):
-            return None
-        return user["username"]
+        fingerprint = _fingerprint(user)
+        username = str(user["username"])
+    if payload.get("p") != fingerprint:
+        return None
+    return username
 
 
 # ---------------------------- 登录与限速 ----------------------------
@@ -358,21 +409,36 @@ def login(username: str, password: str, ip: str = "") -> tuple[dict, str]:
     """校验账号密码，返回 (公开用户, 令牌)。
 
     用户名不存在与密码错误返回同一句提示，不告诉对方"这个账号存在"。
+
+    PBKDF2 的 21 万轮特意放在锁外算：它单次要 50–80ms，放进全局锁就是
+    "有人在登录 → 全站所有请求排队"（视频 Range 也会跟着卡）。锁内只做
+    取参数和最后写回两件很快的事。
     """
     check_rate(ip, username)
     with _lock:
+        snapshot = _load()
+        user = _find(snapshot, username)
+        salt = str(user["salt"]) if user else "00" * 16
+        iterations = int(user.get("iterations") or ITERATIONS) if user else ITERATIONS
+        expected = str(user["hash"]) if user else ""
+    digest = _digest(password, salt, iterations)
+    # 账号不存在时也算一遍再比：否则"有没有这个账号"能从响应时间上看出来
+    if not user or not hmac.compare_digest(digest, expected):
+        note_fail(ip, username)
+        raise AuthError(401, "用户名或密码不对")
+    with _lock:
         data = _load()
-        user = _find(data, username)
-        if not user or not hmac.compare_digest(
-            _digest(password, user["salt"], int(user.get("iterations") or ITERATIONS)),
-            user["hash"],
-        ):
+        live = _find(data, username)
+        if not live:
+            raise AuthError(401, "用户名或密码不对")
+        # 算哈希这段时间里密码可能被改过：以盘上最新那份为准
+        if str(live["hash"]) != expected:
             note_fail(ip, username)
             raise AuthError(401, "用户名或密码不对")
-        user["lastLoginAt"] = int(time.time())
+        live["lastLoginAt"] = int(time.time())
         _save(data)
-        note_ok(ip, username)
-        return _public(user), issue_token(user["username"])
+    note_ok(ip, username)
+    return _public(live), issue_token(str(live["username"]))
 
 
 def change_password(username: str, old_password: str, new_password: str, ip: str = "") -> str:
@@ -380,21 +446,31 @@ def change_password(username: str, old_password: str, new_password: str, ip: str
     check_rate(ip, username)
     _check_password(new_password)
     with _lock:
+        snapshot = _load()
+        user = _find(snapshot, username)
+        if not user:
+            raise AuthError(401, "账号不存在")
+        salt = str(user["salt"])
+        iterations = int(user.get("iterations") or ITERATIONS)
+        expected = str(user["hash"])
+    # 校验旧密码同样在锁外算（理由见 login）
+    if not hmac.compare_digest(_digest(old_password, salt, iterations), expected):
+        note_fail(ip, username)
+        raise AuthError(401, "原密码不对")
+    # 新密码的哈希也在锁外算：它同样要跑 21 万轮
+    updated = hash_password(new_password)
+    with _lock:
         data = _load()
         user = _find(data, username)
         if not user:
             raise AuthError(401, "账号不存在")
-        if not hmac.compare_digest(
-            _digest(old_password, user["salt"], int(user.get("iterations") or ITERATIONS)),
-            user["hash"],
-        ):
-            note_fail(ip, username)
-            raise AuthError(401, "原密码不对")
-        user.update(hash_password(new_password))
+        if str(user["hash"]) != expected:
+            raise AuthError(409, "密码刚被别处改过，请重新登录")
+        user.update(updated)
         user["updatedAt"] = int(time.time())
         _save(data)
-        note_ok(ip, username)
-        return issue_token(user["username"])
+    note_ok(ip, username)
+    return issue_token(str(user["username"]))
 
 
 def get_user(username: str) -> dict | None:

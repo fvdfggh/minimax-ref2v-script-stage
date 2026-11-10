@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, defineAsyncComponent, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { NButton, NSpin, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
@@ -14,6 +14,7 @@ import { TABLE_LABEL, useSyncStore, type ExternalChange } from '@/stores/sync'
 import { setStorageProject } from '@/db'
 import { GATE_LABEL, GATE_ORDER, type GateStage, type StageGate } from '@/domain/gate'
 import { focusSegmentFields } from '@/composables/useAssembleFocus'
+import { auditSubjectRefs, subjectGapMessage } from '@/domain/subjectRefs'
 import RegistryPanel from '@/components/RegistryPanel.vue'
 import SubjectManager from '@/components/SubjectManager.vue'
 import DetailModal from '@/components/DetailModal.vue'
@@ -26,11 +27,14 @@ import StageSync from '@/components/stages/StageSync.vue'
 import StageDeliver from '@/components/stages/StageDeliver.vue'
 import TopTabs from '@/components/TopTabs.vue'
 import { useSyncItems } from '@/composables/useSyncItems'
+import { rememberWorkbenchTab, workbenchTabOf } from '@/composables/useScriptNav'
+import { useViewActive, useViewRouteId } from '@/composables/keepAliveView'
 import InfoTip from '@/components/common/InfoTip.vue'
 
-const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+/** 整页实例被 KeepAlive 保活：失活时不跑后台订阅，也不跟着地址栏跑 */
+const activated = useViewActive()
 
 const project = useProjectStore()
 const registry = useRegistryStore()
@@ -42,10 +46,35 @@ const storage = useStorageStore()
 const gate = useGateStore()
 const sync = useSyncStore()
 
+/*
+ * 白模预演带 three.js（约 600KB），不该压在每一集的首页上。
+ * 第一次点进来才拉这个 chunk；之后用 v-show 保活，走位和时间轴不会因为切页重来。
+ */
+const StagePrevis = defineAsyncComponent(() => import('@/components/stages/StagePrevis.vue'))
+const previsVisited = ref(false)
+
+/**
+ * 分镜绑过、登记表里已经没有的主体。
+ *
+ * 删主体时刻意不动片段绑定（让引用以「未绑定」显形），但必须有页面把这件事
+ * 说出来：否则只是卡片上少了一个图块，后面几页看起来全都正常。
+ * 判定在 domain/subjectRefs，②③④⑤ / 同步 / 白模共用同一份口径。
+ */
+const subjectGap = computed(() => auditSubjectRefs(beats.ordered, registry.entities))
+const subjectGapText = computed(() => subjectGapMessage(subjectGap.value))
+
+/** 白模的前置条件：主体登记过，且分镜绑的主体都还在（与页内那道门共用一套口径） */
+const previsReadiness = computed(() => ({
+  ready: registry.entities.length > 0 && subjectGap.value.missing.length === 0,
+  empty: registry.entities.length === 0,
+  missing: subjectGap.value.missing
+}))
+
 const tab = ref<
   | 'subjects'
   | 'split'
   | 'enrich'
+  | 'previs'
   | 'assemble'
   | 'localize'
   | 'sync'
@@ -56,7 +85,8 @@ const showProvider = ref(false)
 const booted = ref(false)
 const backendReady = ref(false)
 
-const projectId = computed(() => String(route.params.id ?? ''))
+/** 冻结本实例的集 id：失活时别的路由变化不会把它带跑（见 keepAliveView.ts） */
+const projectId = useViewRouteId()
 
 /**
  * 待同步项。
@@ -89,7 +119,7 @@ const backTo = computed(() =>
  * 不参与阶段闸门），所以不占编号，但也不该看起来像"旁边的资料库"。
  */
 interface TabDef {
-  key: 'subjects' | 'split' | 'enrich' | 'assemble' | 'localize' | 'sync' | 'deliver'
+  key: 'subjects' | 'split' | 'enrich' | 'previs' | 'assemble' | 'localize' | 'sync' | 'deliver'
   label: string
   /** tab 左上角的小标记，用来说清"这一步先做" */
   pre?: string
@@ -99,6 +129,9 @@ const tabs: TabDef[] = [
   { key: 'subjects', label: '主体登记', pre: '先' },
   { key: 'split', label: '① 拆解' },
   { key: 'enrich', label: '② 细节填充' },
+  // 白模预演不占阶段编号：它不改任何产物，只是把①②出来的分镜先摆成三维走位，
+  // 让人在进③之前看清"谁站在哪、机位从哪来"。放在③前面是顺序，不是闸门。
+  { key: 'previs', label: '白模预演' },
   // ③ 一页管两件事：先组合，再按**整段**补字段（组合定了段，字段才有对象）。
   // 所以 ④ 字段补全不再单独占一页 —— 它就在 ③ 的列表下面接着往下排。
   { key: 'assemble', label: '③ 组合与缝合' },
@@ -106,9 +139,10 @@ const tabs: TabDef[] = [
   // 出图、配音的批量入口也都在②的工具条里。这里只保留阶段闸门（gate 仍会
   // 检查素材齐备），页面本身已删。
   { key: 'localize', label: '④ 中英本地化' },
-  // 同步不占阶段编号：它不产出内容，只把中英两份对齐
-  { key: 'sync', label: '同步' },
-  { key: 'deliver', label: '⑤ 交付' }
+  { key: 'deliver', label: '⑤ 交付' },
+  // 同步不占阶段编号，放在交付之后：交付页里手改单元格会制造新的「两边不一致」，
+  // 同步得能看见这些改动才算收尾 —— 放在交付前面，改完交付就没人管了。
+  { key: 'sync', label: '同步' }
 ]
 
 type TabKey = TabDef['key']
@@ -140,7 +174,7 @@ type TabKey = TabDef['key']
  */
 type TabTone = 'idle' | 'ok' | 'warn' | 'error' | 'lock'
 
-function tabHealth(key: TabKey): { tone: TabTone; hint: string } {
+function baseTabHealth(key: TabKey): { tone: TabTone; hint: string } {
   /*
    * 主体页是流程起点，但不产出内容、也不进阶段闸门 —— 所以它没有 ✓ / ! ，
    * 只用一个「先」标记说明「这一颗先点」。页内左右两栏：左边原文 + 拆分 + 登记。
@@ -156,6 +190,21 @@ function tabHealth(key: TabKey): { tone: TabTone; hint: string } {
       tone: 'warn',
       hint: `${n} 项待同步（${syncStats.value.segments} 段）：中文/英文/引用有一边变了`
     }
+  }
+
+  // 白模预演也不是流水线的一关：它只读①②的结果搭三维走位，不产出东西。
+  // 但它必须有主体才能搭 —— 没登记 / 分镜绑的主体被删了，就在 tab 上把缺口说清。
+  if (key === 'previs') {
+    const ready = previsReadiness.value
+    if (!ready.ready) {
+      return {
+        tone: 'error',
+        hint: ready.empty
+          ? '白模要用到主体：先去「主体登记」登记这一集有谁'
+          : `分镜里有 ${ready.missing.length} 个主体已不在登记表里，补回后才能搭白模`
+      }
+    }
+    return { tone: 'idle', hint: '按当前分镜自动搭白模：谁站哪、机位怎么取、每拍多长，都能在这里先看一遍' }
   }
 
   // ③ 这一页管两关：组合本身 + 整段字段补全。tab 上的标记要合起来看 ——
@@ -181,11 +230,47 @@ function tabHealth(key: TabKey): { tone: TabTone; hint: string } {
   return { tone: 'ok', hint: `${gate.gates[key as GateStage].label}已通过` }
 }
 
+/**
+ * 哪些 tab 的产物直接依赖片段上的主体绑定。
+ *
+ * 主体一删，这些页面的内容都会缺人 / 缺景，tab 上必须一眼看见 —— 之前只有
+ * 白模页会报，②③④⑤ 看起来全都正常，用户要等到出图才发现问题。
+ */
+const SUBJECT_REF_TABS = new Set<TabKey>([
+  'split',
+  'enrich',
+  'previs',
+  'assemble',
+  'localize',
+  'sync',
+  'deliver'
+])
+
+function tabHealth(key: TabKey): { tone: TabTone; hint: string } {
+  const base = baseTabHealth(key)
+  if (!SUBJECT_REF_TABS.has(key) || !subjectGap.value.missing.length) return base
+  // 拆解 / 白模自己的提示已经点名了这批引用，别重复贴一遍
+  if (key === 'split' || key === 'previs') return base
+  const gap = subjectGapText.value
+  if (base.hint.includes(gap)) return base
+  return {
+    tone: base.tone === 'ok' ? 'warn' : base.tone,
+    hint: `${base.hint}；${gap}`
+  }
+}
+
 /** tab 上的小标记：能显示数量的就显示数量，比一个点更有信息 */
 function tabMark(key: TabKey): string {
-  if (key === 'sync') return syncStats.value.total ? String(syncStats.value.total) : ''
+  const gapCount = SUBJECT_REF_TABS.has(key) ? subjectGap.value.missing.length : 0
+  // 同步页原来的数字是「待同步项」；有更严重的悬空引用时先报这个
+  if (key === 'sync') {
+    if (gapCount) return String(gapCount)
+    return syncStats.value.total ? String(syncStats.value.total) : ''
+  }
   const tone = tabHealth(key).tone
-  return tone === 'ok' ? '✓' : tone === 'error' ? '!' : ''
+  if (tone === 'error') return '!'
+  if (gapCount) return String(gapCount)
+  return tone === 'ok' ? '✓' : ''
 }
 
 /**
@@ -201,8 +286,8 @@ const firstProblem = computed(() => actionableProblems.value[0] ?? null)
 /** 当前页面自己的问题（顶部那条） */
 const currentGate = computed<StageGate | null>(() => {
   const k = tab.value
-  // 这两页不是流水线的一关，没有"自己的门禁"
-  if (k === 'subjects' || k === 'sync') return null
+  // 这几页不是流水线的一关，没有"自己的门禁"
+  if (k === 'subjects' || k === 'sync' || k === 'previs') return null
   // ③ 页里两块：组合本身的问题先修，组合过了再提示字段补全
   if (k === 'assemble') {
     const asm = gate.gates.assemble
@@ -226,6 +311,36 @@ const currentGate = computed<StageGate | null>(() => {
  * 但闸门里还有 materials 这一项（它管的是"出片前图音齐不齐"），
  * 所以它的问题条点进去落到 ② —— 那里才是能动手的地方。
  */
+/**
+ * 白模页报出「哪一拍绑着已删除的主体」：切到 ②，并把这拍滚到视野中间。
+ * 只在页面之间传一个 id，不改任何数据 —— 绑定仍由用户在卡片上重选。
+ */
+const enrichFocusId = ref<string | null>(null)
+function focusEnrichBeat(beatId: string) {
+  enrichFocusId.value = beatId
+  tab.value = 'enrich'
+}
+
+/** 悬空引用提示条上的「去重新绑定」：落到第一处，卡片会自己滚到视野中间 */
+function focusFirstSubjectGap() {
+  const first = subjectGap.value.missing[0]?.refs[0]
+  if (first) focusEnrichBeat(first.beatId)
+}
+
+/**
+ * 悬空引用的全局提示条。
+ *
+ * 拆解 / 白模自己已经有更细的提示（门禁条 / 白模门），这里不重复；
+ * 其余页面都靠它把「主体被删了、绑定没跟着改」说出来。
+ */
+const showSubjectGapBar = computed(
+  () =>
+    subjectGap.value.missing.length > 0 &&
+    tab.value !== 'subjects' &&
+    tab.value !== 'split' &&
+    tab.value !== 'previs'
+)
+
 function goTab(key: TabKey | GateStage) {
   /*
    * materials 的动手点在 ② 的素材带；
@@ -269,8 +384,8 @@ async function boot() {
     assembly.load(projectId.value),
     provider.load()
   ])
-  // 数据同步：从这里开始盯着后端那几份 JSON，别处改了就跟着刷新
-  sync.start(projectId.value)
+  // 数据同步：只有本实例正站在屏幕上时才开轮询（失活时由 onActivated 补开）
+  if (activated.value) sync.start(projectId.value)
   // 产物不再是独立阶段（它挂在"交付的每一段"上）；历史项目里残留的 'products'
   // 与已删除的 'materials' 页一并落回交付页
   /*
@@ -280,8 +395,17 @@ async function boot() {
    * 还没拆出片段、也还没登记主体的空项目，落在主体页：它是流程第 1 步，
    * 一进来站在「① 拆解」等于站在一扇等着名单的门前。
    */
+  /*
+   * 会话内快照优先：从运行台切回剧本台要停在切走时的那一页。
+   * project.stage 只存流水线阶段，「主体登记 / 白模预演 / 同步」三页刻意不写进去，
+   * 光靠 stage 恢复会把人扔回交付页。快照里的值必须仍是合法 tab —— 旧会话可能
+   * 记着一个已经改名 / 删掉的阶段。
+   */
+  const savedTab = workbenchTabOf(projectId.value)
   const st = project.current.stage
-  if (!beats.beats.length && !registry.entities.length) {
+  if (savedTab && tabs.some((t) => t.key === savedTab)) {
+    tab.value = savedTab as TabKey
+  } else if (!beats.beats.length && !registry.entities.length) {
     tab.value = 'subjects'
   } else {
     tab.value =
@@ -339,19 +463,36 @@ async function handleExternal(change: ExternalChange): Promise<void> {
 
 let offExternal: (() => void) | null = null
 
-onUnmounted(() => {
+/**
+ * 实例保活之后「切到运行台」不再卸载：同步订阅和后端轮询必须跟着激活态走。
+ * 否则失活的那一集会继续听广播，用自己那份 projectId 覆盖当前集的数据，
+ * 而且人已经不在剧本台了还在轮询后端。
+ */
+function attachSync(): void {
+  if (!activated.value) return
+  if (!offExternal) offExternal = sync.onExternal(handleExternal)
+  if (backendReady.value && project.current) sync.start(projectId.value)
+}
+
+function detachSync(): void {
   offExternal?.()
   offExternal = null
-  sync.stop()
-})
+  // 只停自己那份：换集 / 缓存淘汰时，新实例的 onActivated 可能先跑，
+  // 无条件 stop() 会把刚启动的当前集轮询掐掉。
+  if (sync.projectId === projectId.value) sync.stop()
+}
 
 async function retryConnect() {
   const ok = await storage.connect()
   if (ok) location.reload()
 }
 
-// 订阅放在 boot 之前：boot 里的 sync.start() 可能立刻发现一次改动
-offExternal = sync.onExternal(handleExternal)
+// 订阅要在 boot 之前挂上：boot 里的 sync.start() 可能立刻发现一次改动。
+// onActivated 首次挂载也会触发，两个入口都是幂等的。
+onMounted(attachSync)
+onActivated(attachSync)
+onDeactivated(detachSync)
+onUnmounted(detachSync)
 onMounted(boot)
 
 watch(projectId, async () => {
@@ -362,10 +503,14 @@ watch(projectId, async () => {
 })
 
 watch(tab, async (v) => {
-  if (!project.current) return
-  // 「主体登记」「同步」都不是流水线阶段，不进 project.stage —— 否则刷新后会停在
-  // 这两页，让人以为上次的进度丢了
-  if (v === 'subjects' || v === 'sync') return
+  // 按集记一份会话快照：切到运行台再回来时 boot 会优先读它
+  rememberWorkbenchTab(projectId.value, v)
+  if (v === 'previs') previsVisited.value = true
+  // 失活实例不写后端 stage：那是别的集 / 别的页面正在用的 project store
+  if (!project.current || !activated.value) return
+  // 「主体登记」「同步」「白模预演」都不是流水线阶段，不进 project.stage ——
+  // 否则刷新后会停在这些页，让人以为上次的进度丢了
+  if (v === 'subjects' || v === 'sync' || v === 'previs') return
   if (project.current.stage !== v) await project.setStage(v)
 })
 
@@ -388,12 +533,17 @@ async function renumberIfNeeded() {
     -->
     <header class="wb-head">
       <div class="wb-head-main">
-        <n-button quaternary size="small" @click="router.push(backTo)">← 项目</n-button>
+        <n-button size="small" @click="router.push(backTo)">← 项目</n-button>
         <div class="wb-title" :title="projectName">{{ projectName }}</div>
 
+        <!--
+          一级导航紧跟着集名从左侧排；下一行的阶段 tab 也从左起。
+          以前 TopTabs 塞在右边那组按钮里，两行 tab 一左一右，视线来回跳。
+          右侧只放动作（模型设置 / 素材与音色），不再放任何视图切换。
+        -->
+        <TopTabs />
+
         <div class="wb-head-actions">
-          <TopTabs />
-          <span class="wb-sep" />
           <span
             class="tag-chip"
             :style="{
@@ -404,7 +554,7 @@ async function renumberIfNeeded() {
           >
             {{ provider.current?.name ?? '未配置' }}
           </span>
-          <n-button size="small" quaternary @click="showProvider = true">模型设置</n-button>
+          <n-button size="small" @click="showProvider = true">模型设置</n-button>
           <n-button size="small" @click="showRegistry = true">
             素材与音色
             <span
@@ -462,6 +612,18 @@ async function renumberIfNeeded() {
     </div>
 
     <!--
+      主体被删了、片段绑定没跟着改：所有引用主体的页面都要看见。
+      文案点名拍号与字段（只报"有 N 个"等于让用户自己翻整集），
+      按钮直接落到 ② 的第一处，卡片会滚到视野中间。
+    -->
+    <div v-if="showSubjectGapBar" class="gate-bar gate-bar-error">
+      <span class="gate-bar-tag">主体引用</span>
+      <span class="gate-bar-text">{{ subjectGapText }}</span>
+      <button class="link-btn" @click="focusFirstSubjectGap">去 ② 重新绑定</button>
+      <span class="gate-bar-note">片段不会自动解绑</span>
+    </div>
+
+    <!--
       当前阶段自己的问题条。
       不拦导航了，但问题还得摆在页面上 —— 否则用户看到一个红色 tab 却不知道为什么。
     -->
@@ -507,23 +669,39 @@ async function renumberIfNeeded() {
       </n-spin>
 
       <template v-else>
+        <!--
+          active 要带上整页激活态：阶段页是 v-show 常驻的，整页被缓存但失活时
+          仍以为自己「站在这一页」，会继续登记全局忙碌遮罩、继续写草稿。
+        -->
         <SubjectManager
           v-show="tab === 'subjects'"
           scope="episode"
           :project-id="projectId"
           :series-id="seriesId"
-          :active="tab === 'subjects'"
+          :active="activated && tab === 'subjects'"
         />
         <StageSplit
           v-show="tab === 'split'"
           @changed="renumberIfNeeded"
           @register="tab = 'subjects'"
         />
-        <StageEnrich v-show="tab === 'enrich'" @changed="renumberIfNeeded" />
+        <StageEnrich
+          v-show="tab === 'enrich'"
+          :focus-beat-id="enrichFocusId"
+          @changed="renumberIfNeeded"
+        />
+        <StagePrevis
+          v-if="previsVisited"
+          v-show="tab === 'previs'"
+          :project-id="projectId"
+          :active="activated && tab === 'previs'"
+          @register="tab = 'subjects'"
+          @focus-beat="focusEnrichBeat"
+        />
         <StageAssemble v-show="tab === 'assemble'" />
         <StageLocalize v-show="tab === 'localize'" />
         <StageSync v-show="tab === 'sync'" />
-        <StageDeliver v-show="tab === 'deliver'" :active="tab === 'deliver'" />
+        <StageDeliver v-show="tab === 'deliver'" :active="activated && tab === 'deliver'" />
       </template>
     </main>
 
@@ -583,13 +761,6 @@ async function renumberIfNeeded() {
   align-items: center;
   gap: 8px;
   margin-left: auto;
-  flex: 0 0 auto;
-}
-
-.wb-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--line);
   flex: 0 0 auto;
 }
 

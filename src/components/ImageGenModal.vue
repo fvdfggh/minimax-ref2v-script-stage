@@ -1,12 +1,31 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { NAlert, NButton, NInput, NInputNumber, NModal, NPopover, NSelect, useMessage } from 'naive-ui'
+/**
+ * 出图 / 编辑的唯一弹窗。
+ *
+ * ★ 图源有三层，缺一层就会冒出"换个页面再来"的绕路：
+ *   1. 底图 —— 这次要改的那张画（原图）。调用方给（同位置已有图 / 场景总图 /
+ *      组头），用户也可以从项目图库挑一张、或本地上传一张；
+ *   2. 参考图 —— 长得像谁：候选由调用方按业务算（本段出场主体、设定图头），
+ *      再加上项目图库里任意主体的图、以及上传的图；
+ *   3. 都没有 —— 纯文生图，照提示词从零画（老路径，行为不变）。
+ *
+ * 弹窗只负责"拿图 + 出图 + 给回一张 Blob"：提示词怎么拼、结果落到哪个槽位，
+ * 仍由调用方决定（`done` 事件）。这是四个入口能共用它的前提 —— 场景图、
+ * 关键帧、主体参考图、设定图组的落库方式完全不同。
+ *
+ * 上传的图默认**用完即弃**（不落库）：落库要选 kind 和归属主体，那是素材登记，
+ * 不是出图。所以这里只把 Blob 交给生成接口，不往 registry 里写。
+ */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { NAlert, NButton, NInput, NModal, NSelect, useMessage } from 'naive-ui'
 import AiWrite from './common/AiWrite.vue'
-import { useImageStore, type RefCandidate } from '@/stores/images'
+import ImageLibraryPicker from './imagegen/ImageLibraryPicker.vue'
+import type { LibraryImage } from './imagegen/imageLibrary'
+import { useImageStore, type ImageRef, type RefCandidate } from '@/stores/images'
 import { useProviderStore } from '@/stores/provider'
 import { DEFAULT_SIZE, normalizeSize, sizeOptions } from '@/domain/imageSize'
 import { refClause } from '@/domain/references'
-import type { ComfyRef } from '@/core/comfyImage'
+import type { HubBind, HubBindFactory } from '@/domain/hubJob'
 import type { ID } from '@/domain/types'
 import InfoTip from '@/components/common/InfoTip.vue'
 
@@ -14,6 +33,23 @@ import InfoTip from '@/components/common/InfoTip.vue'
 interface BaseOption {
   url: string
   label: string
+}
+
+/** 弹窗里额外挑的参考图：和 RefCandidate 同形，但 kind 多了"来路不明"这一档 */
+interface RefLike {
+  key: string
+  label: string
+  kind: 'subject' | 'scene' | 'plate' | 'other'
+  url: string | null
+  ref: ImageRef
+}
+
+/** 本地刚上传、还没入库的参考图 */
+interface UploadRef {
+  key: string
+  label: string
+  url: string
+  blob: Blob
 }
 
 const props = withDefaults(
@@ -30,7 +66,7 @@ const props = withDefaults(
      * 用户不再手动改。出头图 / 三视图 / 场景图走这条——它们必须贴着拼接版式。
      */
     hideSizeSelector?: boolean
-    /** 这一段能用哪些图当参考（出场主体的参考图 / 场景图）。空 = 不显示这一栏 */
+    /** 这一段能用哪些图当参考（出场主体的参考图 / 场景图）。空 = 只有项目图库 */
     refs?: RefCandidate[]
     /**
      * 默认勾哪些（素材 id）。不传就按老规矩：主体图全勾、场景图不勾。
@@ -54,6 +90,20 @@ const props = withDefaults(
     directUse?: () => Promise<void>
     /** 「可以直接用」的那张底图的 url：只有切到它时才显示「直接用」按钮 */
     directUseBaseUrl?: string | null
+    /**
+     * 可选：这一跑的落库意图（要写回主体的哪个槽位 / 哪一拍）。
+     * 给了就交给后台队列，任务跑完由队列直接落库 —— 页面刷新或关掉弹窗
+     * 都不会把产物弄丢。不给 = 老行为，只把 Blob 交回调用方自己写。
+     * 也可以给一个构造器：关键帧的提示词/参考图要等真正下单那一刻才定得下来。
+     */
+    taskBind?: HubBind | HubBindFactory | null
+    /** 任务行上显示的名字（带 bind 时才用得上） */
+    taskLabel?: string
+    /**
+     * 是否开放「项目图库 + 上传」这一层（默认开）。
+     * 只有明确不需要自由选图的场合才关 —— 关了不影响原有候选与默认勾选。
+     */
+    library?: boolean
   }>(),
   {}
 )
@@ -61,7 +111,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   'update:show': [boolean]
   /** 第二参数是**真正发出的那句提示词**：关键帧要拿它做溯源（用户可能改过） */
-  done: [blob: Blob, prompt: string, refs: ID[]]
+  /** 第四参数：队列已经按 taskBind 把产物写回槽位了，调用方不要再写一次 */
+  done: [blob: Blob, prompt: string, refs: ID[], queuedApplied?: boolean]
 }>()
 
 const images = useImageStore()
@@ -72,14 +123,38 @@ const prompt = ref('')
 const size = ref(DEFAULT_SIZE)
 const preview = ref<string | null>(null)
 const blob = ref<Blob | null>(null)
+/** 这一跑是不是已经由后台队列写回槽位了：是的话 confirm 只关弹窗，别再写一份 */
+const handledByQueue = ref(false)
 /** 真正发出去的那句（含参考图点名）：关键帧溯源要用它，不是你框里看到的那句 */
 const sentPrompt = ref('')
-/** 勾上的参考图（素材 id）：顺序沿用候选顺序，image_1 就是第一个进提示词的 */
+/** 勾上的候选参考图（素材 id）：顺序沿用候选顺序，image_1 就是第一个进提示词的 */
 const pickedRefs = ref<Set<ID>>(new Set())
 /** 多张底图时，当前选中的那张当重绘起点（默认走传入的 baseImageUrl） */
 const selectedBaseUrl = ref<string | null>(props.baseImageUrl ?? null)
-/** 当前生效的底图 url：多候选时切到选中项，否则直接用传入值 */
-const activeBaseUrl = computed(() => props.baseOptions?.length ? (selectedBaseUrl.value ?? props.baseImageUrl ?? '') : props.baseImageUrl ?? null)
+
+/* --------------------------- 项目图库 / 上传 --------------------------- */
+
+const libraryEnabled = computed(() => props.library !== false)
+const libraryOpen = ref(false)
+const libraryMode = ref<'base' | 'refs'>('base')
+
+/** 从图库里额外挑的（不在 props.refs 里的那些） */
+const extraRefs = ref<RefCandidate[]>([])
+/** 本地刚传的参考图 */
+const uploadRefs = ref<UploadRef[]>([])
+/** 本地刚传的底图 */
+const uploadBase = ref<{ url: string; blob: Blob; name: string } | null>(null)
+
+let uploadSeq = 0
+
+/** 当前生效的底图 url：上传的 > 手动挑的 > 调用方给的 */
+const activeBaseUrl = computed(() => {
+  if (uploadBase.value) return uploadBase.value.url
+  return selectedBaseUrl.value ?? props.baseImageUrl ?? null
+})
+
+/** 发出去的时候有字节就用字节（上传图不经过项目目录） */
+const baseBlob = computed<Blob | null>(() => uploadBase.value?.blob ?? null)
 
 /* ------------------------------ AI 写提示词 ------------------------------ */
 
@@ -115,54 +190,55 @@ function setSize(v: string) {
   if (fixed.note) message.info(fixed.note, { duration: 4000 })
 }
 
-const channelOptions = [
-  { label: '云端 API', value: 'http' },
-  { label: '本地 ComfyUI 工作流', value: 'comfy' }
-]
-
-const workflowOptions = computed(() =>
-  images.workflows.map((w) => ({
-    label: `${w.t2i ? '✓ ' : ''}${w.name}${w.edit ? ' · 可参考图' : ''}${w.format === 'broken' ? '（文件读不动）' : ''}`,
-    value: w.name,
-    disabled: w.format === 'broken'
-  }))
-)
-
-/** 选中的这份工作流到底能不能出图，先说清楚再让人点生成 */
-const workflowHint = computed(() => {
-  const w = images.workflows.find((x) => x.name === images.comfy.workflow)
-  if (!w) return ''
-  const bits: string[] = []
-  bits.push(w.format === 'ui' ? 'UI 格式，提交前会自动转成 API 格式' : 'API 格式，直接提交')
-  if (w.t2i === false) bits.push('没看到采样器或空 latent，可能不是文生图工作流')
-  if (w.checkpoints?.length) bits.push(`模型：${w.checkpoints.slice(0, 2).join(' / ')}`)
-  if (w.edit) bits.push(`能吃 ${w.refs} 张参考图`)
-  return bits.join(' · ')
-})
-
-/** 能不能在本地通道挂参考图：工作流得吃图，否则这一栏摆出来只会误导 */
-const refUsable = computed(() => images.usingComfy && images.refSupport > 0 && (props.refs?.length ?? 0) > 0)
-
-/** 勾上的参考图，按候选顺序排（image_1 的顺序会影响模型怎么理解） */
+/** 勾上的候选参考图，按候选顺序排（image_1 的顺序会影响模型怎么理解） */
 const pickedList = computed(() =>
   (props.refs ?? []).filter((c) => pickedRefs.value.has(c.key))
 )
-const activeRefs = computed<ComfyRef[]>(() => pickedList.value.map((c) => c.ref))
 
-const channelTip = computed(() =>
-  images.usingComfy
-    ? props.baseImageUrl
-      ? '本地工作流：左边原图只作对照，不参与重绘。想按图上的人改，勾下面的主体参考图。提示词 / 尺寸 / 种子会注入工作流，其余节点原样不动。'
-      : '提示词 / 尺寸 / 种子会被注入到工作流的文本编码器、空 latent 与采样器；勾了参考图就按图编辑，不勾就是纯文生图。需要 ComfyUI 正在运行。'
-    : props.baseImageUrl
-      ? '图生图：基于现有图片 + 下方提示词重绘（会走 /images/edits）'
-      : '文生图：根据下方提示词从零生成（会走 /images/generations）'
+/** 最终进 images 的参考图：候选（按候选序）→ 图库补挑（按点的先后）→ 上传 */
+const allRefs = computed<RefLike[]>(() => [
+  ...pickedList.value.map((c) => ({
+    key: c.key,
+    label: c.label,
+    kind: c.kind,
+    url: c.url,
+    ref: c.ref
+  })),
+  ...extraRefs.value.map((c) => ({
+    key: c.key,
+    label: c.label,
+    kind: c.kind,
+    url: c.url,
+    ref: c.ref
+  })),
+  ...uploadRefs.value.map((u) => ({
+    key: u.key,
+    label: u.label,
+    kind: 'other' as const,
+    url: u.url,
+    ref: { blob: u.blob }
+  }))
+])
+
+/** 有候选、或能自由选图时，参考图这一栏就该在 —— 关掉图库仍保留老行为 */
+const refBlockVisible = computed(
+  () => (props.refs?.length ?? 0) > 0 || libraryEnabled.value || allRefs.value.length > 0
 )
 
-/** 「重新合成」时底图只是对照：本地通道不叫"编辑"，别写错按钮 */
-const genLabel = computed(() =>
-  props.baseImageUrl ? (images.usingComfy ? '重新生成' : '重新生成 / 编辑') : '生成'
-)
+const genTip = computed(() => {
+  const who = provider.current?.name || '当前模型'
+  const n = allRefs.value.length
+  if (activeBaseUrl.value) {
+    return n
+      ? `底图 + 这句提示词 + ${n} 张参考图一起交给${who}重绘`
+      : `底图 + 这句提示词交给${who}重绘`
+  }
+  return n
+    ? `提示词 + ${n} 张参考图交给${who}，照着这些图画`
+    : `提示词交给${who}，从零生成`
+})
+
+const genLabel = computed(() => (activeBaseUrl.value ? '重新生成' : '生成'))
 
 function toggleRef(key: ID) {
   const set = new Set(pickedRefs.value)
@@ -173,6 +249,7 @@ function toggleRef(key: ID) {
 
 /** 多张底图时，切这张当重绘起点 */
 function switchBase(opt: BaseOption) {
+  releaseUploadBase()
   selectedBaseUrl.value = opt.url
   releasePreview()
 }
@@ -183,16 +260,117 @@ function releasePreview() {
     preview.value = null
   }
   blob.value = null
+  handledByQueue.value = false
 }
+
+function releaseUploadBase() {
+  if (uploadBase.value) {
+    URL.revokeObjectURL(uploadBase.value.url)
+    uploadBase.value = null
+  }
+}
+
+/** 上传的参考图地址是临时 objectURL：关闭 / 重开必须一起收掉，否则一直占内存 */
+function releaseUploads() {
+  for (const u of uploadRefs.value) URL.revokeObjectURL(u.url)
+  uploadRefs.value = []
+  releaseUploadBase()
+}
+
+/* ------------------------------ 图库 / 上传动作 ------------------------------ */
+
+function openLibrary(mode: 'base' | 'refs') {
+  libraryMode.value = mode
+  libraryOpen.value = true
+}
+
+/** 图库挑底图：它只改"这次要改哪张画"，不动参考图 */
+function onPickBase(img: LibraryImage) {
+  releaseUploadBase()
+  releasePreview()
+  selectedBaseUrl.value = img.url
+}
+
+/**
+ * 图库补挑参考图。
+ *
+ * 和候选列表里已有的图会重号：候选里本来是"没勾"的那张，这里补选就直接勾上，
+ * 不要再加一份 —— 同一张图进两次 images，提示词里就会出现 image_1 与 image_5
+ * 都叫同一个名字。
+ */
+function onPickRefs(items: LibraryImage[]) {
+  for (const it of items) {
+    const isCandidate = (props.refs ?? []).some((c) => c.key === it.assetId)
+    if (isCandidate) {
+      if (!pickedRefs.value.has(it.assetId)) toggleRef(it.assetId)
+      continue
+    }
+    if (extraRefs.value.some((c) => c.key === it.assetId)) continue
+    extraRefs.value.push({
+      key: it.assetId,
+      label: it.title,
+      kind: it.kind,
+      ref: it.ref,
+      url: it.url
+    })
+  }
+}
+
+/** 点已选的图就是移除：候选回到"没勾"，额外挑的直接撤掉，上传的连 objectURL 一起收 */
+function unsetRef(key: string) {
+  const ei = extraRefs.value.findIndex((c) => c.key === key)
+  if (ei >= 0) {
+    extraRefs.value.splice(ei, 1)
+    return
+  }
+  const ui = uploadRefs.value.findIndex((u) => u.key === key)
+  if (ui >= 0) {
+    URL.revokeObjectURL(uploadRefs.value[ui].url)
+    uploadRefs.value.splice(ui, 1)
+    return
+  }
+  const next = new Set(pickedRefs.value)
+  next.delete(key)
+  pickedRefs.value = next
+}
+
+const fileBase = ref<HTMLInputElement | null>(null)
+const fileRefs = ref<HTMLInputElement | null>(null)
+
+function onUploadBaseFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  releaseUploadBase()
+  releasePreview()
+  uploadBase.value = { url: URL.createObjectURL(f), blob: f, name: f.name }
+}
+
+function onUploadRefFiles(e: Event) {
+  const input = e.target as HTMLInputElement
+  for (const f of Array.from(input.files ?? [])) {
+    uploadSeq += 1
+    uploadRefs.value.push({
+      key: `up_${Date.now()}_${uploadSeq}`,
+      label: f.name.replace(/\.[^.]+$/, ''),
+      url: URL.createObjectURL(f),
+      blob: f
+    })
+  }
+  input.value = ''
+}
+
+/* ------------------------------ 重置 / 生成 ------------------------------ */
 
 /**
  * 这个弹窗在调用方是 `v-if` + `show=true` 挂载的（不是常驻再切 show），
  * 所以必须 immediate：否则第一次打开时 show 从没"变"过，watcher 不触发，
- * 提示词空着、通道也停在默认值 —— 看起来像"生成按钮点了没反应"。
+ * 提示词空着 —— 看起来像"生成按钮点了没反应"。
  */
 watch(
   () => props.show,
-  async (v) => {
+  (v) => {
     if (v) {
       prompt.value = props.defaultPrompt
       // 调用方可能还传着老尺寸（1024x576 之类），统一在这里收口成 720p 量级
@@ -205,27 +383,29 @@ watch(
       )
       selectedBaseUrl.value = props.baseImageUrl ?? null
       sentPrompt.value = ''
+      extraRefs.value = []
+      releaseUploads()
       releasePreview()
-      // 先读回上次选的通道，不然 ComfyUI 用户每次进来都看到"云端 API"
-      await images.loadComfy()
-      // 参考图栏能不能出现，取决于"当前工作流吃几张图"；不 await 的话，
-      // 第一次打开会先按 0 张算，栏位晚一拍才冒出来（还会把勾选状态冲掉）
-      if (images.usingComfy && !images.workflows.length && !images.workflowsBusy) {
-        await images.refreshWorkflows()
-      }
     } else {
+      releaseUploads()
       releasePreview()
     }
   },
   { immediate: true }
 )
 
-async function switchChannel(v: 'http' | 'comfy') {
-  await images.patchComfy({ channel: v })
-  if (v === 'comfy' && !images.workflows.length && !images.workflowsBusy) {
-    void images.refreshWorkflows()
-  }
-}
+/*
+ * 调用方都是 `v-if` + `:show="true"` 挂载的：确认/取消之后组件直接被卸载，
+ * 根本走不到上面那个 watch 的 `show=false` 分支。
+ *
+ * 于是「预览图 blob URL」「上传参考图 objectURL」没人 revoke。一张图 1–4MB，
+ * 一批关键帧连着生成就是几十上百兆挂在内存里，直到整页刷新才还回去。
+ * 卸载钩子是这条路径上唯一会执行的地方。
+ */
+onBeforeUnmount(() => {
+  releaseUploads()
+  releasePreview()
+})
 
 async function gen() {
   if (!prompt.value.trim()) {
@@ -233,23 +413,44 @@ async function gen() {
     return
   }
   try {
-    // 勾了参考图就把"哪张图是谁"拼进提示词：模型靠 <image1> 这些占位认人
-    const useRefs = refUsable.value ? pickedList.value : []
-    const sent = [prompt.value.trim(), refClause(useRefs)].filter(Boolean).join(' ')
+    const base = baseBlob.value ?? (activeBaseUrl.value || undefined)
+    // 底图排在 images 最前（imagesFor 就是这么拼的），所以参考图从 image_2 起；
+    // 不校正这个偏移，提示词会把 image_1 说成"某个人"，而它其实是被改的那张画。
+    const useRefs = allRefs.value
+    const clause = refClause(
+      useRefs.map((r) => ({ label: r.label, kind: r.kind })),
+      base ? 2 : 1
+    )
+    const sent = [prompt.value.trim(), clause].filter(Boolean).join(' ')
+    // 落库意图在下单这一刻定稿：关键帧要用最终那句提示词和最终勾的参考图。
+    const bind: HubBind | null =
+      typeof props.taskBind === 'function'
+        ? props.taskBind({ prompt: sent, refIds: pickedAssetIds.value })
+        : (props.taskBind ?? null)
     const result = await images.generate({
       prompt: sent,
       size: size.value,
-      baseImage: activeBaseUrl.value || undefined,
-      refs: useRefs.length ? useRefs.map((c) => c.ref) : undefined
+      baseImage: base,
+      refs: useRefs.length ? useRefs.map((r) => r.ref) : undefined,
+      task: bind ? { bind, label: props.taskLabel } : undefined
     })
     sentPrompt.value = sent
     releasePreview()
+    /*
+     * 只要确实交给了后台队列，写回业务状态就归队列独占 —— 组件不再本地补写。
+     * 以前这里还看 applied，落库部分失败时调用方会再写一遍，于是同一格
+     * 出现两张图、前台和后台各有一份「真相」。现在失败也只由后台任务记录
+     * 驱动重试（运行状态页的「重新入库」）。
+     */
+    const g = images.lastGenerate
+    handledByQueue.value = !!bind && g.queued
+    if (handledByQueue.value && !g.applied) {
+      message.warning('这一跑已交给后台队列，但入库没成功：到「运行状态」页点重新入库', {
+        duration: 8000
+      })
+    }
     blob.value = result
     preview.value = URL.createObjectURL(result)
-    if (images.usingComfy && images.lastRun) {
-      const used = useRefs.length ? ` · 参考图 ${useRefs.length} 张` : ''
-      message.success(`本地出图完成：${images.lastRun.seconds}s${used}`)
-    }
   } catch (e) {
     message.error((e as Error).message || '生成失败', { duration: 8000 })
   }
@@ -274,8 +475,16 @@ function confirm() {
   if (!blob.value) return
   // 用 sentPrompt：那张图上真的写进去的是带 <imageN> 点名的长句，不是框里你看的这句。
   // 第三个参数是**最终勾上的参考图**：调用方要把它们存回素材，下次重出用同一批。
-  emit('done', blob.value, sentPrompt.value || prompt.value.trim(), pickedList.value.map((c) => c.key))
+  // 上传的图没有素材 id（不落库），不往里塞 —— 塞了就是一条指向不存在素材的引用。
+  const refIds = [...pickedList.value.map((c) => c.key), ...extraRefs.value.map((c) => c.key)]
+  emit('done', blob.value, sentPrompt.value || prompt.value.trim(), refIds, handledByQueue.value)
 }
+
+/** 已选的素材 id（传给图库，让"上次选过的"在列表里亮着） */
+const pickedAssetIds = computed<ID[]>(() => [
+  ...pickedList.value.map((c) => c.key),
+  ...extraRefs.value.map((c) => c.key)
+])
 </script>
 
 <template>
@@ -283,100 +492,40 @@ function confirm() {
     :show="show"
     preset="card"
     :title="title"
-    style="max-width: 620px"
+    style="max-width: 660px"
     @update:show="(v: boolean) => emit('update:show', v)"
   >
     <div class="igm-channel">
-      <span class="igm-channel-lb">出图通道</span>
-      <n-select
-        :value="images.comfy.channel"
-        :options="channelOptions"
-        size="small"
-        style="width: 210px"
-        @update:value="(v: 'http' | 'comfy') => switchChannel(v)"
-      />
-      <span class="muted igm-tip">{{ channelTip }}</span>
+      <span class="igm-channel-lb">出图</span>
+      <span class="muted igm-tip">{{ genTip }}</span>
     </div>
 
-    <template v-if="images.usingComfy">
-      <div class="igm-comfy">
-        <div class="igm-row">
-          <span class="igm-lb">ComfyUI</span>
-          <n-input
-            :value="images.comfy.base"
-            size="small"
-            placeholder="http://127.0.0.1:8188"
-            style="flex: 1"
-            @update:value="(v: string) => images.patchComfy({ base: v })"
-          />
-          <n-button size="small" :loading="images.workflowsBusy" @click="images.refreshWorkflows(true)">
-            刷新工作流
-          </n-button>
-        </div>
-        <div class="igm-row">
-          <span class="igm-lb">工作流</span>
-          <n-select
-            :value="images.comfy.workflow"
-            :options="workflowOptions"
-            :placeholder="images.workflows.length ? '选一份工作流' : '先点「刷新工作流」'"
-            size="small"
-            filterable
-            style="flex: 1"
-            @update:value="(v: string) => images.patchComfy({ workflow: v })"
-          />
-        </div>
-        <div v-if="workflowHint" class="igm-hint muted">{{ workflowHint }}</div>
-        <div class="igm-row">
-          <span class="igm-lb">步数</span>
-          <n-input-number
-            :value="images.comfy.steps ?? undefined"
-            :min="1"
-            :max="60"
-            size="small"
-            placeholder="跟随工作流"
-            style="width: 130px"
-            @update:value="(v: number | null) => images.patchComfy({ steps: v ?? null })"
-          />
-          <span class="igm-lb" style="margin-left: 10px">负向</span>
-          <n-input
-            :value="images.comfy.negative"
-            size="small"
-            placeholder="可留空（沿用工作流自己的负向）"
-            style="flex: 1"
-            @update:value="(v: string) => images.patchComfy({ negative: v })"
-          />
-        </div>
-        <n-alert v-if="images.workflowsError" type="warning" :bordered="false" style="margin-top: 8px">
-          {{ images.workflowsError }}
-        </n-alert>
-        <div v-else-if="images.lastRun" class="igm-hint muted">
-          上次：{{ images.lastRun.workflow }} · {{ images.lastRun.seconds }}s ·
-          prompt {{ images.lastRun.promptId.slice(0, 8) }}
-          <template v-if="images.lastRun.notes.length">· {{ images.lastRun.notes.join('；') }}</template>
-        </div>
-      </div>
-    </template>
-
     <div class="igm-preview">
-      <div>
-        <div class="muted" style="font-size: 12px; margin-bottom: 4px">原图</div>
+      <div class="igm-col">
+        <div class="muted igm-cap">原图</div>
         <div class="igm-ph">
           <img v-if="activeBaseUrl" :src="activeBaseUrl" />
-          <span v-else class="muted" style="font-size: 12px">无（全新生成）</span>
+          <span v-else class="muted igm-ph-note">无（全新生成）</span>
+        </div>
+        <!-- 底图三件事：从项目里挑一张 / 传一张 / 撤掉传错的 -->
+        <div class="igm-base-acts">
+          <button v-if="libraryEnabled" type="button" @click="openLibrary('base')">项目选图</button>
+          <button type="button" @click="fileBase?.click()">上传</button>
+          <button v-if="uploadBase" type="button" @click="releaseUploadBase">撤掉</button>
         </div>
       </div>
-      <div>
-        <div class="muted" style="font-size: 12px; margin-bottom: 4px">结果</div>
+      <div class="igm-col">
+        <div class="muted igm-cap">结果</div>
         <div class="igm-ph">
           <img v-if="preview" :src="preview" />
-          <span v-else class="muted" style="font-size: 12px">待生成</span>
+          <span v-else class="muted igm-ph-note">待生成</span>
         </div>
       </div>
     </div>
 
     <!-- 多张底图时：切这张当重绘起点（基模头 / 某组头） -->
     <div v-if="props.baseOptions?.length" class="igm-base">
-      <div class="igm-base-head"><span class="muted" style="font-size: 12px">用哪张脸当底图</span></div>
+      <div class="igm-base-head"><span class="muted igm-cap">用哪张脸当底图</span></div>
       <div class="igm-base-row">
         <button
           v-for="opt in props.baseOptions"
@@ -428,12 +577,16 @@ function confirm() {
     </div>
 
     <!-- 参考图：勾上就是「照着这个人画」，不勾就是纯文生图 -->
-    <div v-if="refUsable" class="igm-refs">
+    <div v-if="refBlockVisible" class="igm-refs">
       <div class="igm-refs-head">
-        <span class="muted" style="font-size: 12px">参考图</span>
+        <span class="muted igm-cap">参考图</span>
         <span class="muted igm-refs-tip">
-          勾上的图会被当成这一段的「长什么样」：<b>image_1 是第一个勾的</b>，顺序影响模型怎么理解
+          勾上的图会被当成这一段的「长什么样」：进提示词的顺序就是编号顺序（有底图时底图占 image_1）
         </span>
+        <div class="igm-refs-acts">
+          <button v-if="libraryEnabled" type="button" @click="openLibrary('refs')">项目图库</button>
+          <button type="button" @click="fileRefs?.click()">上传</button>
+        </div>
       </div>
       <div class="igm-refs-row">
         <button
@@ -450,22 +603,48 @@ function confirm() {
           <span v-else class="igm-ref-ph">无图</span>
           <span class="igm-ref-lb">{{ c.label }}</span>
         </button>
-        <span v-if="!refs?.length" class="muted" style="font-size: 12px">
-          这一段的主体还没有参考图
-          <InfoTip size="sm" :width="300" text="先去「主体登记」里传一张，出来的人才能跨帧保持一致。" />
+
+        <!-- 图库里补挑的：不在候选里，点一下撤掉 -->
+        <button
+          v-for="c in extraRefs"
+          :key="c.key"
+          type="button"
+          class="igm-ref is-on is-extra"
+          :title="`${c.label} · 取自项目图库（点一下移除）`"
+          @click="unsetRef(c.key)"
+        >
+          <img v-if="c.url" :src="c.url" alt="" />
+          <span v-else class="igm-ref-ph">无图</span>
+          <span class="igm-ref-del">×</span>
+          <span class="igm-ref-lb">{{ c.label }}</span>
+        </button>
+
+        <!-- 本地上传的：没有主体名，提示词里只说"一张参考图" -->
+        <button
+          v-for="u in uploadRefs"
+          :key="u.key"
+          type="button"
+          class="igm-ref is-on is-upload"
+          :title="`${u.label} · 本地上传（点一下移除）`"
+          @click="unsetRef(u.key)"
+        >
+          <img :src="u.url" alt="" />
+          <span class="igm-ref-del">×</span>
+          <span class="igm-ref-lb">{{ u.label }}</span>
+        </button>
+
+        <span v-if="!allRefs.length" class="muted igm-refs-empty">
+          还没有参考图：可以勾上面的候选，也可以从项目图库挑、或上传一张
+          <InfoTip
+            size="sm"
+            :width="300"
+            text="参考图是「照着谁画」：主体登记里的参考图、设定图、场景总图都能选；一张都不选就是纯文生图。"
+          />
         </span>
       </div>
-      <div v-if="refs?.length" class="muted igm-refs-note">
-        已勾 {{ activeRefs.length }} 张<template v-if="!activeRefs.length">（都不勾 = 不参考，纯文生图）</template>
+      <div v-if="allRefs.length" class="muted igm-refs-note">
+        已选 {{ allRefs.length }} 张（都不勾 = 不参考，纯文生图）
       </div>
-    </div>
-    <div v-else-if="images.usingComfy && (refs?.length ?? 0) > 0" class="igm-refs-note muted">
-      这份工作流的编码器不吃参考图
-      <InfoTip
-        size="sm"
-        :width="300"
-        text="想按主体图编辑，换一份支持参考图的工作流（下拉里带「可参考图」的那份）。"
-      />
     </div>
 
     <n-alert v-if="images.lastError" type="error" :bordered="false" style="margin-top: 12px">
@@ -489,14 +668,39 @@ function confirm() {
         </div>
         <div class="row" style="gap: 8px">
           <n-button @click="close">取消</n-button>
-          <n-button type="primary" :disabled="!blob" @click="confirm">确认使用</n-button>
+          <n-button type="primary" :disabled="!blob" @click="confirm">
+            {{ handledByQueue ? '完成（已自动更新）' : '确认使用' }}
+          </n-button>
         </div>
       </div>
     </template>
+
+    <!-- 上传入口：放在弹窗里而不是图库面板里 —— 图库只读，上传直接作用于这次出图 -->
+    <input ref="fileBase" class="igm-file" type="file" accept="image/*" @change="onUploadBaseFile" />
+    <input
+      ref="fileRefs"
+      class="igm-file"
+      type="file"
+      accept="image/*"
+      multiple
+      @change="onUploadRefFiles"
+    />
+
+    <ImageLibraryPicker
+      v-model:show="libraryOpen"
+      :mode="libraryMode"
+      :picked="pickedAssetIds"
+      :base-url="activeBaseUrl"
+      @select-base="onPickBase"
+      @confirm="onPickRefs"
+    />
   </n-modal>
 </template>
 
 <style scoped>
+.igm-file {
+  display: none;
+}
 .igm-channel {
   display: flex;
   align-items: center;
@@ -513,37 +717,16 @@ function confirm() {
   line-height: 1.4;
   flex: 1 1 240px;
 }
-.igm-comfy {
-  border: 1px solid var(--line, var(--line-strong));
-  border-radius: 8px;
-  padding: 9px 10px;
-  margin-bottom: 12px;
-  background: var(--panel-2, var(--panel-2));
-}
-.igm-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.igm-row:last-child {
-  margin-bottom: 0;
-}
-.igm-lb {
-  font-size: 12px;
-  color: var(--muted, var(--muted));
-  width: 52px;
-  flex: 0 0 auto;
-}
-.igm-hint {
-  font-size: 11.5px;
-  line-height: 1.4;
-  margin: 2px 0 6px 60px;
-}
 .igm-preview {
   display: flex;
   gap: 12px;
   margin-bottom: 12px;
+}
+.igm-col {
+  min-width: 0;
+}
+.igm-cap {
+  font-size: 12px;
 }
 .igm-ph {
   width: 128px;
@@ -560,6 +743,42 @@ function confirm() {
   height: 100%;
   object-fit: cover;
 }
+.igm-ph-note {
+  font-size: 12px;
+  padding: 0 8px;
+  text-align: center;
+  line-height: 1.5;
+}
+/* 底图的三颗小动作：不抢眼，但要一直看得见 —— 它们原来根本不存在 */
+.igm-base-acts {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+  width: 128px;
+  flex-wrap: wrap;
+}
+.igm-base-acts button {
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.igm-base-acts button:hover {
+  text-decoration: underline;
+}
+.igm-base {
+  margin-bottom: 10px;
+}
+.igm-base-head {
+  margin-bottom: 4px;
+}
+.igm-base-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .igm-refs {
   margin-top: 10px;
 }
@@ -572,13 +791,39 @@ function confirm() {
 }
 .igm-refs-tip {
   font-size: 11.5px;
+  flex: 1 1 260px;
+}
+.igm-refs-acts {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+.igm-refs-acts button {
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.igm-refs-acts button:hover {
+  text-decoration: underline;
 }
 .igm-refs-row {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+}
+.igm-refs-empty {
+  font-size: 11.5px;
+  line-height: 1.6;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .igm-ref {
+  position: relative;
   width: 74px;
   padding: 0;
   border: 1px solid var(--line, var(--line-strong));
@@ -596,6 +841,20 @@ function confirm() {
   opacity: 1;
   border-color: var(--accent, var(--accent));
   box-shadow: 0 0 0 1px var(--accent, var(--accent)) inset;
+}
+/* 额外挑的 / 上传的：左上角一颗 ×，说明"再点一下就撤掉" */
+.igm-ref-del {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 11px;
+  line-height: 15px;
+  text-align: center;
 }
 .igm-ref img,
 .igm-ref-ph {

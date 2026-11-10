@@ -55,6 +55,17 @@ export function isSceneEntity(e: { type: EntityType }): boolean {
 }
 
 /**
+ * 「只有声音」的主体：旁白 / 画外音。
+ *
+ * 它不占 <Subject N>、不进 subject_definitions、不出现在任何画面里，
+ * 只用来给台词配音频关键帧（音色包照常设计 / 固定）。
+ * 只对角色有意义；打开时会被强制成 speaking。
+ */
+export function isVoiceOnly(e: { voiceOnly?: boolean }): boolean {
+  return !!e.voiceOnly
+}
+
+/**
  * 固定下来的音色包（.s2voice）。
  *
  * 和 voiceDesc 的分工：voiceDesc 是**给导演模型读的文字**（跨段逐字一致），
@@ -153,6 +164,56 @@ export interface RefSheet {
   active?: RefSheetActive | null
 }
 
+/** 白模体型预设：决定身高与骨架，缺省 = adult */
+export type PrevisBodyPreset = 'adult' | 'tall' | 'child' | 'quadruped' | 'small'
+
+/** 白模体块原语：和预演引擎、搭景模块共用同一套 */
+export type PrevisPartKind = 'box' | 'sphere' | 'cylinder' | 'wall'
+
+/**
+ * 主体自己的一套简易模型（目前用于场景）。
+ *
+ * position 是包围盒中心（米），原点在主体地面中心；底面贴地时 y = 高度 / 2。
+ * 模型只描述"这个东西长什么样"，不带人物、不带道具主体 —— 那些由各自主体建模。
+ */
+export interface PrevisPart {
+  kind: PrevisPartKind
+  name: string
+  position: { x: number; y: number; z: number }
+  size: { w: number; h: number; d: number }
+  rotationY: number
+  color?: string | null
+}
+
+export interface PrevisModel {
+  /** 一句话说这套体块搭了什么，界面上给用户确认用 */
+  summary?: string
+  parts: PrevisPart[]
+}
+
+/**
+ * 主体绑定到白模预演的尺寸 / 环境参数。
+ *
+ * 只影响「白模预演」这一层的建模，不进出图提示词。缺省全部走适配器默认值，
+ * 老数据没有这个字段也照常生成。
+ */
+export interface EntityPrevisLook {
+  /** 角色：体型预设 */
+  body?: PrevisBodyPreset
+  /** 角色：身高覆盖（米），不填按体型预设 */
+  heightM?: number | null
+  /** 角色：横向宽窄系数（1 = 标准，<1 更瘦，>1 更壮），不填按 1 */
+  girth?: number | null
+  /** 道具：尺寸（米），缺省 0.8³ */
+  size?: { w?: number; h?: number; d?: number } | null
+  /** 场景：环境类型，auto / 不填 = 按场景名与描述推断 */
+  envKind?: 'auto' | 'indoor' | 'outdoor' | 'neutral'
+  /** 场景：空间尺寸（米），不填按环境类型取默认 */
+  room?: { width?: number; depth?: number; wallH?: number } | null
+  /** 场景：AI 按描述搭好的简易体块模型；缺省 = 用默认环境模板 */
+  model?: PrevisModel | null
+}
+
 export interface Entity {
   id: ID
   projectId: ID
@@ -167,6 +228,14 @@ export interface Entity {
   pictureN: number | null
   /** 固定音色描述，跨段逐字复用。仅 speaking */
   voiceDesc: string | null
+  /**
+   * 只有声音（旁白 / 画外音）。
+   *
+   * 打开后：不占 <Subject N> / (Sx)，不进 subject_definitions 与 retention_analysis，
+   * 不会成为镜头主体，也不占 <Picture N>；只作为台词说话人给音频关键帧用。
+   * 只对 type = character 有意义，打开时强制 kind = speaking。
+   */
+  voiceOnly?: boolean
   /**
    * 已经固定下来的音色包。缺省 = 还没固定（只能看描述，配不了音）。
    * 只对 speaking 有意义，切到 non_speaking 时会被清掉。
@@ -214,6 +283,11 @@ export interface Entity {
    *   registry.resolveCompose(e) 负责解析：有覆盖用覆盖、没有回退默认。
    */
   compose?: SheetComposeConfig | null
+  /**
+   * 白模预演里的建模参数：角色身高 / 体型、道具尺寸、场景环境与空间大小。
+   * 缺省 = 适配器默认值；只在预演层生效，不进任何出图提示词。
+   */
+  previs?: EntityPrevisLook | null
   note?: string
   /** 溯源：由哪个实体「注入/提升」复制而来（大主体→集 或 集→大主体）。null/缺省 = 原生 */
   sourceId?: ID
@@ -460,6 +534,26 @@ export interface Asset {
    */
   plateId?: ID
   plateRect?: { x: number; y: number; w: number; h: number }
+  /**
+   * 素材来源标记。
+   *   previs    —— 白模预演按间隔抽出来的关键帧；重新导出时整批替换。
+   *   refclip   —— 故事原文「参考视频」按时间片切出来、自动挂到各片段参考槽的视频。
+   *               重新拆解时先清掉上一批，用户自己传的素材不会被覆盖。
+   *   refmerged —— ③ 组合与缝合里把上面那些切片按视频段重新拼成的一条连续参考视频。
+   *               有它时导演包用这一条替代该段的零散切片；段一改就按签名标成过期。
+   *
+   * 有标记的才允许整批替换；用户自己出的图 / 上传的图不带标记。
+   */
+  source?: 'previs' | 'refclip' | 'refmerged'
+  /**
+   * 归属的视频段（组合方案里的 group.id）。只对 `refmerged` 有意义：
+   * 这类素材不是挂在某一拍上的，`refId` 只是借段内第一拍当落库锚点。
+   */
+  segmentId?: ID
+  /** 合并时的切片指纹（段 id + 切片 id 顺序）；段结构 / 切片变了就不算数了 */
+  refMergeSig?: string
+  /** segment = 该视频段一条（进导演包）；full = 按段序拼成的整片一条（只供预览下载） */
+  refMergeScope?: 'segment' | 'full'
   createdAt: number
 }
 
@@ -491,6 +585,22 @@ export const NARRATIVE_KINDS: BeatKind[] = [
 /** 由缝合引擎自动生成的片段 */
 export const AUTO_KINDS: BeatKind[] = ['preshoot', 'tail_cut', 'black']
 
+/**
+ * 台词方式（仅 dialogue）。
+ *
+ *   spoken    —— 对白：说话人在画面里，正常对口型（缺省）
+ *   voiceover —— 画外音：声音属于说话人，但这一拍不是他张嘴说的；
+ *                人可以不进画面，进了画面也只写嘴唇不动
+ *   inner     —— 内心话：说话人在画面里，嘴唇不动，声音是内心独白
+ *
+ * voiceover / inner 都落到 H3 的同一个句式：
+ * `says in an off-screen voiceover: <d>…</d>`，
+ * inner 以及「人在画面里」的 voiceover 还要紧跟 `lips remain completely closed`。
+ * 真正的旁白（说话人根本不在本片画面里）不走这里 —— 那是只有声音的主体，
+ * 声音由音频关键帧提供，不写 `says:`，否则 H3 会照着念出来或让画面里的人对嘴。
+ */
+export type VoiceMode = 'spoken' | 'voiceover' | 'inner'
+
 export interface Beat {
   id: ID
   projectId: ID
@@ -504,6 +614,8 @@ export interface Beat {
   entities: ID[]
   /** 阶段二填充：说话人，仅 dialogue；必须属于 entities 且是 speaking 实体 */
   speakerId?: ID
+  /** 台词方式，仅 dialogue；缺省 = spoken（对口型） */
+  voiceMode?: VoiceMode
   /** 阶段二填充：本镜头聚焦主体，多实体镜头用来判定"镜头给谁" */
   focusEntityId?: ID
   /**
@@ -514,6 +626,16 @@ export interface Beat {
    * 所以让它在阶段一就落成字段，装配时直接读，而不是在阶段四拿关键词猜。
    */
   transitionIn?: boolean
+  /**
+   * 站位组：连续且站位没有变化的片段共用一个组号（1 起）。
+   *
+   * 由细节填充页的「判定站位」用 LLM 写入；缺省 = 还没判定过。
+   * 站位指"谁在场、各自站在哪儿、彼此什么朝向"，换机位 / 景别不算变化。
+   * 后续要按站位合段、选同一套占位图裁切时，读这个组号即可。
+   */
+  blockingGroup?: number
+  /** 站位组的短标签（模型概括：谁在哪、朝哪），只用于显示与人工复核 */
+  blockingLabel?: string
   /** 阶段二填充：镜头描述（景别/运镜） */
   direction?: string
   /** 阶段二填充：画面细节描述 */
@@ -534,6 +656,12 @@ export interface Beat {
   derivedFrom?: ID
   /** 在同源拆分中的次序（1 起） */
   splitIndex?: number
+  /**
+   * 这一拍来自「故事原文」的哪一段（StoryBlock.id）。
+   * 只有按段拆解（存在参考视频）时才写；整篇拆解的老数据没有，按 undefined 处理。
+   * 段级参考视频靠它把拆出来的片段圈在一起做帧数守恒与时间片分配。
+   */
+  storyBlockId?: ID
   locked: boolean
   /** 阶段二是否已完成填充 */
   enriched: boolean
@@ -674,6 +802,20 @@ export interface Group {
    * "用户明确要 17k" 还是"当年自动算的" —— 一律当自动，按接缝重算。
    */
   refPrevManual?: boolean
+  /**
+   * 是否「对齐下段」—— 导演节点的接缝焊接（锥形重绘衔接）。
+   *
+   * 三态，别用 `?? false` 抹平：
+   *   undefined = 没手动设过，沿用接缝自动判定；
+   *   true      = 强制焊接：本段尾帧要接下一段首帧，打包时打开
+   *               `weldSeams`，导演节点据此写 `continuityEnabled`；
+   *   false     = 明确不焊：即便接缝判成顺接也不写。
+   *
+   * 缺省关，和 ComfyUI 导演节点一致：焊接要求下一段已有首帧视频缓存
+   * （frames_ht），新时间线首跑不存在那个缓存，节点会在 Phase 1 之前中止。
+   * 只有重抽某段、要把它接到已出片的下一段上时才该打开。
+   */
+  alignToNext?: boolean
   /**
    * 本段与**下一段**的接缝判法。缺省 auto = 按结构化字段自动判。
    *
@@ -841,10 +983,20 @@ export type SegmentStatus = 'draft' | 'seam_checked' | 'complete'
  *   中文稿，改了中文也无法提示英文过期。
  * ------------------------------------------------------------------ */
 
+/** 这一侧内容是谁写进去的 */
+export type FieldSideBy = 'user' | 'ai'
+
 export interface FieldSide {
   v: string
   /** 最后修改时间（ms）；0 表示是从旧数据迁移过来的、不知道确切时间 */
   at: number
+  /**
+   * 写入来源。
+   *
+   * 缺省 = 早期版本写入或程序同步，分不清是手改还是模型生成 ——
+   * 不能默认当成"人工锁定"，那会把 AI 生成的摘要也标成手改。
+   */
+  by?: FieldSideBy
   /**
    * 内容指纹。
    *
@@ -876,6 +1028,13 @@ export interface FieldPair {
   en?: FieldSide
   /** 上次对齐的基线；没有它说明这份字段从来没被确认过一致 */
   synced?: FieldBaseline
+  /**
+   * 人工确认「两份就该不一样」时记下的快照。
+   *
+   * 它跟 synced 同一副指纹：中英内容 + 引用。三方任何一方再变，就说明
+   * 情况变了，要重新判定 —— 不然「保留差异」会变成永久静音。
+   */
+  ignored?: FieldBaseline
 }
 
 /** `${groupId}` → `${fieldKey}` → 中英两份 */
@@ -903,6 +1062,13 @@ export type FieldSync =
    * 或者让他先选一份为准再同步。
    */
   | 'conflict'
+  /**
+   * 人工确认过「两份就是要不一样」。
+   *
+   * 与 both 的区别只在语义：内容并不一致，但已经有人看过并决定保留，
+   * 界面不该再把它算进待同步。任何一侧或引用再变，会自动回到待判定。
+   */
+  | 'kept'
 
 export interface Segment {
 
@@ -1124,6 +1290,74 @@ export const DEFAULT_FIELD_SCHEMA: FieldSchema[] = [
  */
 export type ProjectKind = 'series' | 'episode'
 
+/**
+ * 故事原文（阶段一）。
+ *
+ * 「故事原文」不是一个大文本框，而是若干条**图文单元** `storyBlocks`：
+ * 每条一段文字 + 一张可选参考图 + 一段可选参考视频，素材由这个模块自己上传、
+ * 自己消费（没有全局素材库；别的模块也各自管自己的素材）。视频送进模型时按
+ * 时间顺序抽关键帧，不直接塞视频流。按顺序拼起来的纯文本仍同步写回 `story`，
+ * 所以拆主体、分批拆解、组合这些纯文本链路一行都不用改。
+ * `storyRequirement` 是原文下面那个「要求」模块，跟着原文一起进
+ * 按素材写稿 / 模型认主体 / 拆解分镜的提示词。
+ *
+ * 文件本体存在后端 `assets/`，随项目打包一起带走；这里只存可索引的元数据，
+ * 不存 base64，也不存 blob（刷新后靠 fileName 重新取回）。
+ */
+export type StoryAssetKind = 'image' | 'video'
+
+export interface StoryAsset {
+  id: ID
+  kind: StoryAssetKind
+  /** 后端 assets/ 里的文件名，必须匹配 SAFE_FILE_RE（ASCII、无路径分隔符） */
+  fileName: string
+  /** 上传时的原始文件名，只在界面上给人看 */
+  name: string
+  mime: string
+  size: number
+  /** 视频时长（秒）；图片没有 */
+  duration?: number
+  /** 这条素材送进模型时的帧数（图片恒为 1，视频为抽帧数） */
+  frames?: number
+  addedAt: number
+}
+
+/** 一条故事原文单元里挂的素材（图片或视频）。文件在后端 assets/，这里只存索引 */
+export interface StoryBlockMedia {
+  fileName: string
+  /** 上传时的原始文件名，界面上给人看 */
+  name: string
+  mime?: string
+  size?: number
+  /** 视频时长（秒）；图片没有 */
+  duration?: number
+  /** true = 复用别的段已经上传的素材；移除这一段时不能删磁盘文件 */
+  shared?: boolean
+}
+
+/** 兼容字段名：早期每条只有一张参考图 */
+export type StoryBlockImage = StoryBlockMedia
+export type StoryBlockVideo = StoryBlockMedia
+
+/**
+ * 故事原文的一条单元：一段输入文字 + 一张可选参考图 + 若干段可选视频。
+ *
+ * 视频里可以指定**一段为「参考视频」**（`referenceVideoFile`）：这一段的拆解
+ * 结果会按它的时长守恒帧数，并按时间片把视频切进各片段的参考素材。
+ * `video` 是早期「每段单视频」留下的字段，只在读库时折进 `videos`，
+ * 新的写入路径一律用 `videos`，不再回写 `video`。
+ */
+export interface StoryBlock {
+  id: ID
+  text: string
+  image?: StoryBlockMedia
+  /** 兼容字段：早期每段只有一段视频；读库后统一进 videos */
+  video?: StoryBlockMedia
+  videos?: StoryBlockMedia[]
+  /** 被设为参考的视频 fileName；必须能在 videos 里找到，找不到按「没设」处理 */
+  referenceVideoFile?: string
+}
+
 export interface Project {
   id: ID
   name: string
@@ -1133,8 +1367,28 @@ export interface Project {
   seriesId?: ID
   /** series → 其下各集 id（有序，即集列表的顺序） */
   episodeIds?: ID[]
-  /** 故事原文（阶段一输入，仅 episode 用） */
+  /**
+   * 故事原文（阶段一输入，仅 episode 用）的**纯文本合稿**。
+   * 真正的编辑单元是 storyBlocks；每次改 blocks 都会把按顺序拼好的文本同步写回
+   * 这里，让所有只认 story 的旧链路（分批拆解、认主体、组合、导出）照旧工作。
+   */
   story: string
+  /**
+   * 故事原文的多条图文单元。老项目没有这个字段：按单条、文本 = story 处理，
+   * 不需要数据迁移（见 domain/storyBlocks.ts 的 normalizeStoryBlocks）。
+   */
+  storyBlocks?: StoryBlock[]
+  /**
+   * 旧版「整集参考素材」面板留下的历史字段，界面已无入口（素材改为各模块自己上传）。
+   * 保留只是为了老项目导入 / 打包时不丢数据，新代码不再读写它。
+   */
+  storyAssets?: StoryAsset[]
+  /**
+   * 原文下面「要求」模块的内容：用户希望 AI 怎么处理这段原文
+   * （拆解粗细、节奏、保留或省略、风格取向…）。原本只给读素材写稿用，
+   * 现在读素材写稿 / 模型认主体 / 拆解分镜都会带上；老项目没有这个字段按空处理。
+   */
+  storyRequirement?: string
   /**
    * 这一集选用的工作流模板（stores/workflow.ts）。
    * 缺省 = 用控制台里的当前模板；存 id 是为了让"这集当时用哪套参数"可追溯，

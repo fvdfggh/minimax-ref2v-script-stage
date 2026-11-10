@@ -34,7 +34,6 @@ import {
   useMessage
 } from 'naive-ui'
 import type { DropdownOption } from 'naive-ui'
-import TopTabs from '@/components/TopTabs.vue'
 import NodeDialog from '@/components/workflow/NodeDialog.vue'
 import UpscalePanel from '@/components/workflow/UpscalePanel.vue'
 import SchemaBrowser from '@/components/workflow/SchemaBrowser.vue'
@@ -42,8 +41,8 @@ import { useWorkflowStore } from '@/stores/workflow'
 import { useSchemaStore } from '@/stores/schema'
 import { useLocalStore } from '@/stores/local'
 import { DEFAULT_COMFY_URL } from '@/domain/run'
-import { GROUP_LABELS, GROUP_ORDER } from '@/domain/workflow'
-import type { NodeGroup, NodeSpec, ParamValue } from '@/domain/workflow'
+import { GROUP_LABELS, GROUP_ORDER, groupNodesByBranch } from '@/domain/workflow'
+import type { ModelBranch, ModelPort, NodeSpec, ParamValue } from '@/domain/workflow'
 import InfoTip from '@/components/common/InfoTip.vue'
 
 const workflow = useWorkflowStore()
@@ -73,16 +72,43 @@ const dryResult = ref<{ applied: number; skipped: string[] } | null>(null)
 /** 放大卡默认折叠：它占半屏，而多数时候用户只想确认"目标尺寸是多少" */
 const upscaleOpen = ref(false)
 
+/**
+ * 节点定义（下拉候选的来源）在顶栏的状态。
+ *
+ * 控制台里的参数表是从 API 工作流反推的，反推拿不到枚举候选 —— 采样器、
+ * 调度器、任务类型只能变成自由输入框。真正的合法取值在 ComfyUI 的
+ * `/object_info` 里，所以进页面就拉一次，让下拉"连上 ComfyUI"。
+ */
+const schemaLabel = computed(() => {
+  if (schema.hasOnline) return `ComfyUI 在线 · ${schema.online.length} 个节点定义`
+  if (schema.all.length) return `离线扫描 · ${schema.all.length} 个节点定义`
+  return '未连上 ComfyUI'
+})
+
+const schemaState = computed<'ok' | 'bad' | ''>(() =>
+  schema.hasOnline ? 'ok' : schema.loading ? '' : 'bad'
+)
+
+/** 在线优先，拉不到才退回源码扫描（ComfyUI 没起也能先配参数） */
+async function pullSchema(opts: { silent?: boolean } = {}) {
+  if (schema.loading) return
+  // 只在新拉到的定义确实更新时才回写缓存：这份响应几 MB，每次进页面都写
+  // 一遍后端目录没有意义，但也不能当次运行的内存态不更新（下拉要最新）。
+  const stale = Date.now() - schema.onlineAt > 10 * 60_000
+  await schema.fetchOnline(historyBase.value, { cache: stale })
+  if (!schema.all.length && local.root) await schema.scanOffline(local.root)
+  if (opts.silent) return
+  if (schema.hasOnline) message.success(`已连上 ComfyUI，拿到 ${schema.online.length} 个节点定义`)
+  else message.warning(schema.error || '连不上 ComfyUI，已退回本机源码扫描')
+}
+
 onMounted(async () => {
   await workflow.load()
   await local.load()
   await schema.load()
-  // 第一次进来没有缓存，直接扫一次源码（后端有 5 分钟缓存，之后是秒开）。
-  // 不这么做的话，用户不点按钮就什么都看不到 —— 而"有没有导入工作流"
-  // 根本不该成为能不能配参数的前提。
-  if (!schema.all.length && local.root) {
-    await schema.scanOffline(local.root)
-  }
+  // 先拉在线：下拉候选、数值上下限都要跟当前这个 ComfyUI 进程一致。
+  // 不 await —— 控制台先出来，定义到了再让控件从输入框变成选择器。
+  void pullSchema({ silent: true })
 })
 
 /* ------------------------------ 顶栏菜单 ------------------------------ */
@@ -93,15 +119,17 @@ onMounted(async () => {
  * 收进菜单后顶栏只剩「导航 + 全部参数 + ⋯」。
  */
 const moreMenu = computed<DropdownOption[]>(() => [
+  { label: '从 ComfyUI 拉取节点定义', key: 'pull' },
   { label: '导入 API 工作流', key: 'import' },
   { label: '本机模型与工作流…', key: 'local' },
   { label: '试算命中（当前模板套一次）', key: 'dry', disabled: !workflow.active?.api },
   { type: 'divider', key: 'd1' },
-  { label: '扫描节点定义', key: 'scan' }
+  { label: '扫描节点定义（本机源码）', key: 'scan' }
 ])
 
 function onMore(key: string) {
-  if (key === 'import') openImport()
+  if (key === 'pull') void pullSchema()
+  else if (key === 'import') openImport()
   else if (key === 'local') openLocal()
   else if (key === 'dry') runDry()
   else if (key === 'scan') void scanSchema()
@@ -119,15 +147,80 @@ async function scanSchema() {
 
 /* ------------------------------ 节点分组 ------------------------------ */
 
+/**
+ * 一级模块按导演节点的三个模型口分：主模型 / 模型 B / 模型 C。
+ *
+ * 以前只按功能分（模型 / LoRA / 加速…），三条支路各自的 loader、LoRA、Star7
+ * 混在同一组里，看不出谁属于哪一路。现在按 `model` / `model_b` / `model_c`
+ * 的连线反查（见 groupNodesByBranch），不按 `类型#序号` 硬编码 —— 导出图里
+ * 节点顺序和主/B/C 对不上。不接在这三条路上的节点仍按功能分，标题加「通用 ·」；
+ * 没导入 API 基线、认不出模型支路时整页退回原来的功能分组。
+ */
 const upscaleNode = computed(() => workflow.nodes.find((n) => n.panel === 'upscale') ?? null)
 
 const otherNodes = computed(() => workflow.nodes.filter((n) => n.panel !== 'upscale'))
 
-const groupedNodes = computed(() => {
-  const out: { group: NodeGroup; label: string; nodes: NodeSpec[] }[] = []
+const branchLayout = computed(() =>
+  groupNodesByBranch(workflow.active?.api ?? null, otherNodes.value)
+)
+
+interface ConsoleSection {
+  key: string
+  label: string
+  /** 支路模块才有的导演节点端口名 */
+  port?: ModelPort
+  hint?: string
+  branch: boolean
+  nodes: NodeSpec[]
+}
+
+/** 模块内节点卡片的角色角标：一眼分清 Loader / LoRA / Star7 */
+const ROLE_BY_TYPE: Record<string, string> = {
+  MiniMaxH3FP16LoaderStar7: 'Loader',
+  LoraLoaderModelOnly: 'LoRA',
+  MiniMaxH3ActivationChunkStar7: 'Star7',
+  TESpeedMiniMaxH3: '加速',
+  H3TextEncoderAccel: '加速',
+  MiniMaxH3FastVideoVAEOpt: '加速',
+  H3MultiGPUPatchModel: '多卡'
+}
+
+function nodeRole(n: NodeSpec): string {
+  return ROLE_BY_TYPE[n.type] ?? ''
+}
+
+/** 模块副标题：这一路接齐了哪些核心节点 */
+function branchHint(b: ModelBranch): string {
+  const parts = [b.loaderKey ? 'Loader' : '', b.loraKey ? 'LoRA' : '', b.chunkKey ? 'Star7' : '']
+    .filter(Boolean)
+  return parts.length ? parts.join(' · ') : '这一路没接核心节点'
+}
+
+const sections = computed<ConsoleSection[]>(() => {
+  const layout = branchLayout.value
+  const out: ConsoleSection[] = layout
+    ? layout.sections.map((s) => ({
+        key: s.port,
+        label: s.label,
+        port: s.port,
+        hint: branchHint(s.branch),
+        branch: true,
+        nodes: s.nodes
+      }))
+    : []
+
+  // 通用节点沿用原来的功能顺序；导入了工作流时加前缀，避免和三个支路模块混淆
+  const pool = layout ? layout.shared : otherNodes.value
   for (const g of GROUP_ORDER) {
-    const list = otherNodes.value.filter((n) => n.group === g)
-    if (list.length) out.push({ group: g, label: GROUP_LABELS[g], nodes: list })
+    const list = pool.filter((n) => n.group === g)
+    if (list.length) {
+      out.push({
+        key: g,
+        label: layout ? `通用 · ${GROUP_LABELS[g]}` : GROUP_LABELS[g],
+        branch: false,
+        nodes: list
+      })
+    }
   }
   return out
 })
@@ -349,21 +442,28 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 
 <template>
   <div class="console">
-    <header class="page-head">
-      <div class="page-head-left">
-        <span class="page-brand">工作流控制台</span>
-        <TopTabs />
+    <!--
+      一级 page-head（品牌 + 一级导航 + 三块 pill）统一由 StudioView 提供，
+      这里只留本块自己的低频操作，不再叠第二层导航。
+    -->
+    <div class="view-toolbar">
+      <!-- 节点定义状态：控制台里所有下拉的候选都来自这里，所以要能一眼看见连没连上 -->
+      <div class="schema-link">
+        <span class="status-dot" :class="schemaState">{{ schemaLabel }}</span>
+        <n-button size="tiny" quaternary :loading="schema.loading" @click="pullSchema()">
+          刷新定义
+        </n-button>
       </div>
       <div class="page-head-right">
         <span v-if="workflow.saving" class="muted" style="font-size: 12px">保存中…</span>
-        <n-button size="small" quaternary @click="showParams = true">
+        <n-button size="small" @click="showParams = true">
           全部参数<template v-if="schema.all.length"> · {{ schema.all.length }}</template>
         </n-button>
         <n-dropdown trigger="click" :options="moreMenu" @select="onMore">
-          <n-button size="small" quaternary title="导入 / 本机模型 / 试算">⋯</n-button>
+          <n-button size="small" title="导入 / 本机模型 / 试算">⋯</n-button>
         </n-dropdown>
       </div>
-    </header>
+    </div>
 
     <div class="console-body">
       <aside class="side-col" style="width: 256px">
@@ -478,6 +578,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
             <div v-if="upscaleOpen" class="panel-body" style="padding: 4px 16px 14px">
               <UpscalePanel
                 :values="workflow.upscaleValues"
+                :specs="upscaleNode.params"
                 :base-width="workflow.baseCanvas.width"
                 :base-height="workflow.baseCanvas.height"
                 :present="upscaleNode.present"
@@ -487,21 +588,37 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
             </div>
           </div>
 
-          <div v-for="group in groupedNodes" :key="group.group" class="node-group">
+          <!-- 按三个模型口分模块时，先交代分组依据，免得看起来像随手拆的 -->
+          <div v-if="branchLayout" class="branch-note">
+            按导演节点的 <code>model</code> / <code>model_b</code> / <code>model_c</code>
+            连线分模块；不接在这三条路上的节点归到下面的「通用」组。
+          </div>
+
+          <div
+            v-for="sec in sections"
+            :key="sec.key"
+            class="node-group"
+            :class="{ 'branch-group': sec.branch }"
+          >
             <div class="ng-head">
-              <span class="ng-title">{{ group.label }}</span>
-              <span class="chip mute">{{ group.nodes.length }}</span>
+              <span v-if="sec.port" class="chip info branch-port">{{ sec.port }}</span>
+              <span class="ng-title">{{ sec.label }}</span>
+              <span class="chip mute">{{ sec.nodes.length }}</span>
+              <span v-if="sec.hint" class="ng-hint">{{ sec.hint }}</span>
               <span class="ng-rule"></span>
             </div>
-            <div class="node-grid">
+            <div v-if="sec.nodes.length" class="node-grid">
               <div
-                v-for="n in group.nodes"
+                v-for="n in sec.nodes"
                 :key="n.key"
                 class="node-card"
                 :class="{ missing: !n.present }"
                 @click="openNode(n)"
               >
-                <div class="nc-title">{{ n.title }}</div>
+                <div class="nc-title">
+                  <span v-if="sec.branch && nodeRole(n)" class="nc-role">{{ nodeRole(n) }}</span>
+                  {{ n.title }}
+                </div>
                 <div class="nc-type">{{ n.type }}</div>
                 <div class="nc-foot">
                   <span>{{ n.params.length }} 个参数</span>
@@ -510,9 +627,12 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
                 </div>
               </div>
             </div>
+            <div v-else class="branch-empty">
+              这一路没接到节点（导演节点的 {{ sec.port }} 口是空的）。
+            </div>
           </div>
 
-          <div v-if="!groupedNodes.length" class="empty" style="padding: 40px 0">
+          <div v-if="!sections.length" class="empty" style="padding: 40px 0">
             导入 API 工作流后，这里会列出所有节点的参数入口。
           </div>
         </template>
@@ -686,6 +806,18 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   flex-direction: column;
   overflow: hidden;
 }
+/* 状态灯留在左边，右侧那组操作仍然靠右 */
+.schema-link {
+  margin-right: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.schema-link .status-dot {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .console-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -729,6 +861,56 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 }
 .node-group {
   margin-top: 18px;
+}
+/* 三个模型支路各自成块：淡底 + 描边，和下面按功能分的通用组拉开层级 */
+.branch-note {
+  margin-top: 16px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+.branch-note code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.branch-group {
+  margin-top: 12px;
+  padding: 11px 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.branch-group .node-card {
+  background: var(--panel);
+}
+.branch-port {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.ng-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.branch-empty {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 2px 2px;
+}
+.nc-role {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-soft);
+  vertical-align: 1px;
 }
 /* 分组标题：标题 + 数量胶囊 + 一条通到底的细线。
    原来只有"模型 6"两个灰字浮在白底上，和下面的卡片没有从属关系。 */

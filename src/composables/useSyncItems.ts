@@ -68,9 +68,8 @@ export function useSyncItems() {
         zh: v.fields,
         en: v.fieldsEn,
         sync: v.fieldSync,
+        // 没有逐字段基线的老记录靠它兜底；有基线时判定以基线为准
         stale: v.stale,
-        // 段级过期就是"引用的东西变了"；没有逐字段基线时靠它兜底
-        srcChanged: v.stale,
         srcNote: srcNoteOf(v)
       })),
       fieldMetas.value

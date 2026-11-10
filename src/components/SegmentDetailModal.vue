@@ -7,6 +7,7 @@ import { composeSegmentText } from '@/domain/derive'
 import { beatWindowsOf, formatPad } from '@/domain/frames'
 import { mergeAttachments } from '@/domain/packInput'
 import type { MergedAttachments } from '@/domain/packInput'
+import { segmentRefForPack } from '@/domain/refMerge'
 import { BEAT_KIND_COLOR, BEAT_KIND_LABEL } from '@/domain/beats'
 import { secondsFromFrames } from '@/domain/timing'
 import BeatDetail from './BeatDetail.vue'
@@ -79,11 +80,20 @@ const windows = computed(() =>
   props.view ? beatWindowsOf(props.view.beats, props.settings, props.view.pad) : []
 )
 
-const merged = computed<MergedAttachments>(() =>
-  props.view
-    ? mergeAttachments(props.view.beats, props.assets ?? [], props.settings, props.view.pad)
-    : { keyframes: [], materials: [], refImages: [] }
-)
+const merged = computed<MergedAttachments>(() => {
+  if (!props.view) return { keyframes: [], materials: [], refImages: [] }
+  // 和打包同一口径：该段合并过参考视频就显示那一条，而不是一排碎片
+  const assets = props.assets ?? []
+  const segmentRef = segmentRefForPack(
+    assets,
+    props.view.group.id,
+    props.view.beats.map((b) => b.id)
+  )
+  return mergeAttachments(props.view.beats, assets, props.settings, props.view.pad, {
+    skipRefClips: !!segmentRef,
+    segmentRef
+  })
+})
 
 const beatLabels = computed(() => {
   const map = new Map<ID, string>()

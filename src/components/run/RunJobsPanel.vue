@@ -36,6 +36,7 @@ import {
   type PackBuildInput
 } from '@/domain/pack'
 import { resolveWorkflowName } from '@/domain/run'
+import { serverById, serverByUrl } from '@/domain/comfyServer'
 
 /**
  * compact = 放在运行页右侧窄栏里（420px）。
@@ -79,13 +80,8 @@ onMounted(async () => {
   if (seriesList.value.length) seriesId.value = seriesList.value[0].id
   else if (looseEpisodes.value.length) episodeId.value = looseEpisodes.value[0].id
 
-  // 刷新过页面的话，ws 是断的：这里补连一次并对账，把"运行中 0%"拉回真实状态
+  // 任务表在后端（runwatch）那里，页面刷新不影响那一跑；load() 顺手读一次并起轮询
   await run.load()
-  const base = run.active?.baseUrl || run.jobs[0]?.baseUrl
-  if (base && run.running.length) {
-    run.connect(base)
-    void run.reconnect()
-  }
 })
 
 /** 每秒走一格，只为让"最后更新 Ns 前"自己动起来 */
@@ -158,6 +154,8 @@ const packInput = computed<PackBuildInput>(() => ({
     packSegmentOf(v, schema.value, registry.entityById, registry.assets, settings.value)
   ),
   assets: registry.assets,
+  // 与交付页同一口径：任一段勾了「对齐下段」才写 continuityToNext（与段间引导无关）
+  weldSeams: views.value.some((v) => v.alignToNext === true),
   width: canvas.value.width,
   height: canvas.value.height
 }))
@@ -205,6 +203,65 @@ const template = computed(
 const configOptions = computed(() => run.configs.map((c) => ({ label: c.name, value: c.id })))
 const configId = ref<string | null>(null)
 const runCfg = computed(() => run.configs.find((c) => c.id === configId.value) ?? cfg.value)
+
+/* --------------------------- 出片机器（多台可选） --------------------------- */
+
+/**
+ * 这一跑打哪台机器。
+ *
+ * 和「运行配置」分开：配置决定**怎么跑**（卡数、步数、模型），这里决定
+ * **在哪跑**。同一套配置今天在 4090 上跑一版、明天在 A100 上跑一版，
+ * 不需要复制配置，也不会把参数改乱。
+ */
+const serverId = ref<string | null>(null)
+const serverOptions = computed(() =>
+  run.usableServers.map((s) => {
+    const live = run.liveOf(s.baseUrl)
+    const ours = run.queueOf(s.baseUrl)
+    const bits = [`${plainHost(s.baseUrl)}`]
+    if (live.at) bits.push(live.ok ? (ours?.active ? `跑 ${ours.active}` : '空闲') : '连不上')
+    return { label: `${s.name} · ${bits.join(' · ')}`, value: s.id }
+  })
+)
+
+/** 配置自己指向的那台（老配置没有 serverId 时按地址认） */
+const cfgServer = computed(() => {
+  const c = runCfg.value
+  if (!c) return null
+  return serverById(run.servers, c.serverId) ?? serverByUrl(run.servers, c.baseUrl)
+})
+
+const submitBase = computed(() => serverById(run.servers, serverId.value)?.baseUrl ?? cfgServer.value?.baseUrl ?? '')
+
+/** 选中的这台现在什么状态：连不上就不该让按钮看起来一切正常 */
+const targetLive = computed(() => (submitBase.value ? run.liveOf(submitBase.value) : null))
+
+/**
+ * 选中的机器怎么跟。
+ *
+ * 换配置/换集时默认跟着走（那套配置本来就绑在某台上）；但用户手点过另一台，
+ * 就尊重这个选择 —— 除非那一台被停用/删掉了。用一个「上一次跟到哪」的游标
+ * 区分这两种情况，免得每次重渲染都把用户的选择抹掉。
+ */
+let followedServerId: string | null = null
+watch(
+  [() => cfgServer.value?.id, () => run.servers.length],
+  () => {
+    const next = cfgServer.value?.id ?? null
+    const usable = run.usableServers
+    const following = !serverId.value || serverId.value === followedServerId
+    followedServerId = next
+    if (following || !usable.some((s) => s.id === serverId.value)) {
+      serverId.value = next ?? run.targetServerId ?? usable[0]?.id ?? null
+    }
+  },
+  { immediate: true }
+)
+
+function plainHost(url: string): string {
+  return String(url || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+}
+
 
 watch(
   () => [workflow.templates.length, episodeId.value],
@@ -262,6 +319,7 @@ const canSubmit = computed(
     !!views.value.length &&
     !!template.value?.api &&
     !!runCfg.value &&
+    !!serverId.value &&
     !submitting.value &&
     contentBlockers.value.length === 0
 )
@@ -270,8 +328,9 @@ const submitBlockers = computed(() => {
   const out: string[] = []
   if (!episodeId.value) out.push('还没选集')
   if (episodeId.value && !views.value.length) out.push('这一集还没有可交付的段')
-  if (!template.value?.api) out.push('选用的模板还没导入 API 工作流（去工作流控制台导入）')
+  if (!template.value?.api) out.push('选用的模板还没导入 API 工作流')
   if (!runCfg.value) out.push('没有运行配置')
+  if (!serverId.value) out.push('没有选 ComfyUI 服务')
   return out
 })
 
@@ -286,6 +345,11 @@ async function submit() {
   }
   submitting.value = true
   try {
+    // 还没探过这台就先探一下：选卡范围要按**这台**的可见卡数校验，
+    // 拿不到卡数等于放弃校验（0 卡的机器上选 0,1 会一路提交到对面才报错）
+    if (submitBase.value && run.cardsFor(submitBase.value) === null) {
+      await run.probeServer(submitBase.value).catch(() => null)
+    }
     const built = pack.value ?? (await buildPack())
     if (!built) return
     const job = await run.submit({
@@ -297,9 +361,13 @@ async function submit() {
       timeline: built.timeline,
       packBlob: rc.usePackImport ? built.blob : null,
       packFilename: built.filename,
-      config: rc
+      config: rc,
+      // 这一跑打在哪台上：只换落点，参数还是这套配置的
+      serverId: serverId.value
     })
-    message.success(`已提交：${job.promptId.slice(0, 8)}…`)
+    // 记住这次选的机器，下次开运行台默认还是它
+    if (serverId.value) run.selectTarget(serverId.value)
+    message.success(`已提交到 ${run.targetServer?.name ?? '—'}：${job.promptId.slice(0, 8)}…`)
   } catch (err) {
     message.error(err instanceof Error ? err.message : String(err), { duration: 9000 })
   } finally {
@@ -339,15 +407,9 @@ function waited(job: { startedAt: number | null; submittedAt: number }): string 
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }
 
-function reconnectAll() {
-  const base = run.active?.baseUrl || run.jobs[0]?.baseUrl
-  if (!base) {
-    message.warning('没有可用的 ComfyUI 地址')
-    return
-  }
-  run.connect(base)
-  void run.reconnect()
-  message.info('已重连 WebSocket 并重新对账')
+async function refreshNow() {
+  await run.pollJobs()
+  message.success('已读回后端最新的任务表')
 }
 
 function time(ts: number): string {
@@ -399,7 +461,26 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
             <span class="f-label">运行配置</span>
             <n-select v-model:value="configId" :options="configOptions" size="small" />
           </label>
+          <label class="f">
+            <span class="f-label">出片机器</span>
+            <n-select
+              v-model:value="serverId"
+              :options="serverOptions"
+              size="small"
+              placeholder="选一台 ComfyUI"
+            />
+          </label>
         </div>
+
+        <n-alert
+          v-if="targetLive?.at && !targetLive.ok"
+          type="warning"
+          :bordered="false"
+          style="margin-top: 10px"
+        >
+          这台现在连不上（{{ targetLive.detail || '没有响应' }}），提交会失败。
+          换一台，或者去「ComfyUI 任务」页点一下探活。
+        </n-alert>
 
         <div v-if="loadingEp" class="row" style="gap: 8px; padding: 10px 0">
           <n-spin size="small" /><span class="muted" style="font-size: 12.5px">正在读取这一集…</span>
@@ -583,7 +664,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
 
     <div v-if="run.jobs.length" class="row" style="gap: 8px; padding: 16px 0 60px">
       <n-button size="small" quaternary @click="run.clearFinished()">清掉已结束的</n-button>
-      <n-button size="small" quaternary @click="reconnectAll">重连并重新对账</n-button>
+      <n-button size="small" quaternary @click="refreshNow">立刻读一次</n-button>
     </div>
   </div>
 </template>

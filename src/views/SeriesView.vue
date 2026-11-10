@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { NButton, NInput, NPopconfirm, NSelect, NSpin, useMessage } from 'naive-ui'
 import { useSeriesStore } from '@/stores/series'
 import { useWorkflowStore } from '@/stores/workflow'
@@ -14,9 +14,10 @@ import TopTabs from '@/components/TopTabs.vue'
 import { ENTITY_TYPES } from '@/domain/types'
 import { ENTITY_TYPE_LABEL } from '@/domain/registry'
 import type { ID } from '@/domain/types'
+import { rememberSeriesPane, seriesPaneOf, type SeriesPane } from '@/composables/useScriptNav'
+import { useViewRouteId } from '@/composables/keepAliveView'
 import InfoTip from '@/components/common/InfoTip.vue'
 
-const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 
@@ -29,10 +30,12 @@ const storage = useStorageStore()
 const backendReady = ref(false)
 const booted = ref(false)
 const showProvider = ref(false)
-/** 项目页两个视图：各集 / 统一的主体管理 */
-const view = ref<'episodes' | 'subjects'>('episodes')
 
-const seriesId = computed(() => String(route.params.id ?? ''))
+/** 冻结本实例的项目 id：切到别的页面时不会被全局 route 改写 */
+const seriesId = useViewRouteId()
+/** 项目页两个视图：各集 / 统一的主体管理。切到运行台再回来仍停在原处 */
+const view = ref<SeriesPane>(seriesPaneOf(seriesId.value))
+watch(view, (v) => rememberSeriesPane(seriesId.value, v))
 
 /**
  * 集级模板选择。
@@ -66,8 +69,10 @@ async function boot() {
 }
 
 onMounted(boot)
-watch(seriesId, async () => {
+watch(seriesId, async (id) => {
   booted.value = false
+  // 换项目时把子视图切到这个项目自己的快照（没去过就回「各集」）
+  view.value = seriesPaneOf(id)
   await boot()
 })
 
@@ -134,13 +139,17 @@ const typeCounts = computed(() =>
         border-bottom: 1px solid var(--line);
       "
     >
+      <!--
+        一级导航和页内子视图切换都从左侧起排，右边只留动作按钮 ——
+        以前 TopTabs 挂在这一行最右的按钮组里，下面「各集 / 主体管理」却在左边，
+        切个视图眼睛要在屏幕两头来回跳。
+      -->
       <div class="row" style="gap: 14px; min-width: 0; flex: 1">
-        <n-button quaternary size="small" @click="router.push('/')">← 项目</n-button>
+        <n-button size="small" @click="router.push('/')">← 项目</n-button>
         <n-input v-model:value="seriesName" placeholder="项目名称" :bordered="false" style="max-width: 320px; font-size: 16px" />
+        <TopTabs />
       </div>
       <div class="row" style="gap: 8px">
-        <TopTabs />
-        <span style="width: 1px; height: 18px; background: var(--line)" />
         <span
           class="tag-chip"
           :style="{
@@ -150,7 +159,7 @@ const typeCounts = computed(() =>
         >
           {{ provider.current?.name ?? '未配置' }}
         </span>
-        <n-button size="small" quaternary @click="showProvider = true">模型设置</n-button>
+        <n-button size="small" @click="showProvider = true">模型设置</n-button>
         <n-button size="small" type="primary" @click="addEpisode">＋ 新增一集</n-button>
       </div>
     </header>
@@ -321,12 +330,13 @@ const typeCounts = computed(() =>
   gap: 2px;
 }
 
-/* 页内子视图用 pill（一级导航才用下划线，见 TopTabs 的样式契约） */
+/* 页内子视图用 pill（一级导航才用下划线，见 TopTabs 的样式契约）。
+   左内距 18px 与全局头部一致，两行切换控件左边缘对齐。 */
 .series-switch {
   display: flex;
   gap: 4px;
   flex: none;
-  padding: 9px 20px;
+  padding: 9px 18px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }

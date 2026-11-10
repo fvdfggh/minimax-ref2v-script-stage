@@ -13,7 +13,7 @@
  * 里提交时那份 `timeline_data`，拿不到才用 `domain/packInput` 现算（同一个
  * buildDirectorPack，与运行台提交路径同源）。
  */
-import { computed, ref, watch, type Ref } from 'vue'
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
@@ -23,8 +23,11 @@ import { useWorkflowStore } from '@/stores/workflow'
 import { useRunStore } from '@/stores/run'
 import { useOutputsStore, type SegmentPlanLite } from '@/stores/outputs'
 import { useCacheBindStore } from '@/stores/cacheBind'
+import { useBusyStore } from '@/stores/busy'
 import { FULL_CLIP_KEY, clipKeyOf, useClipsStore } from '@/stores/clips'
 import { useDirectorStore } from '@/stores/director'
+import { useLocalStore } from '@/stores/local'
+import { useSchemaStore } from '@/stores/schema'
 import { packSegmentOf } from '@/domain/packInput'
 import {
   buildDirectorPack,
@@ -51,6 +54,19 @@ import {
   wiredSigmasText
 } from '@/domain/secondPass'
 import { comfyPromptTimeline, comfyViewUrl } from '@/core/comfy'
+import { kvGet, kvSet } from '@/db'
+import { deepClone } from '@/core/plain'
+import {
+  STAR7_ATTENTION_BACKENDS,
+  groupNodesByBranch,
+  modelBranchesOf,
+  parseApiWorkflow,
+  type ModelBranch,
+  type NodeSpec,
+  type ParamValue,
+  type TemplateConfig
+} from '@/domain/workflow'
+import { refineParamsWithSchema } from '@/domain/schema'
 import type { ClipSource } from '@/core/backend'
 import {
   chainLabel,
@@ -84,6 +100,7 @@ import {
   normalizeBaseUrl,
   type RemoteCacheCandidate
 } from '@/domain/cacheBind'
+import { resolveConfigBase } from '@/domain/comfyServer'
 
 export function useSegmentProducts(active: Ref<boolean>) {
   const project = useProjectStore()
@@ -96,8 +113,23 @@ export function useSegmentProducts(active: Ref<boolean>) {
   const outputs = useOutputsStore()
   const cacheBind = useCacheBindStore()
   const director = useDirectorStore()
+  const local = useLocalStore()
+  const schema = useSchemaStore()
+  const busy = useBusyStore()
   const message = useMessage()
 
+  /**
+   * 这一页的两级就绪：
+   *
+   *   `configReady` —— 工作流 / 运行配置 / 缓存绑定读完了。字段、按钮、
+   *                   段表都能正常显示，页面可以放人进来；
+   *   `booted`     —— 再等首轮产物探测（ComfyUI 按段扫盘）回来。
+   *
+   * 以前只有 `booted` 一个，于是导航到交付页要干等 ComfyUI 扫完盘才见到界面
+   * （实测 6 段 ≈ 1.7s，二采一并问时 ≈5.2s）。探测结果只决定"这段有没有片"，
+   * 不该挡住整页 —— 它是产物区的事，交给产物区说"探测中"。
+   */
+  const configReady = ref(false)
   const booted = ref(false)
   const timelineSource = ref<'binding' | 'job' | 'local'>('local')
 
@@ -149,8 +181,39 @@ export function useSegmentProducts(active: Ref<boolean>) {
   )
 
   const baseUrl = computed(
-    () => binding.value?.baseUrl || lastJob.value?.baseUrl || cfg.value?.baseUrl || ''
+    () =>
+      binding.value?.baseUrl ||
+      lastJob.value?.baseUrl ||
+      // 配置挂了服务就用清单里那台的当前地址（那台换了 IP 也还认得）
+      resolveConfigBase(cfg.value, run.servers) ||
+      ''
   )
+  /**
+   * 同一份缓存还能从哪些服务读。
+   *
+   * 产物（latent / 分段 mp4 / 连段 mp4）落在 ComfyUI 的 output 目录里，
+   * 几台服务指向同一个 output 时谁都能读、谁都能导出。绑定那台只是"上次提交到
+   * 哪台"，关机了也不该把这一集判死 —— 所以把所有运行配置的地址都作为候选，
+   * 去掉首选、去重。
+   */
+  const fallbackBases = computed(() => {
+    const first = normalizeBaseUrl(baseUrl.value)
+    const seen = new Set<string>()
+    const out: string[] = []
+    // 服务清单 + 运行配置里的地址一起去重：清单是权威，配置里可能还有
+    // 没挂到清单上的老地址（用户手填过）
+    const candidates = [
+      ...run.servers.map((s) => s.baseUrl),
+      ...run.configs.map((c) => resolveConfigBase(c, run.servers))
+    ]
+    for (const raw of candidates) {
+      const u = normalizeBaseUrl(raw || '')
+      if (!u || u === first || seen.has(u)) continue
+      seen.add(u)
+      out.push(u)
+    }
+    return out
+  })
   /**
    * 缓存目录名。
    *
@@ -169,6 +232,51 @@ export function useSegmentProducts(active: Ref<boolean>) {
       workflow.templates.find((t) => t.id === workflow.activeId) ??
       null
   )
+
+  /* ------------------------------ 全局模板 ------------------------------ */
+
+  /** 模板全局一份，跨集复用；下拉里列的就是这一份 */
+  const templateOptions = computed(() =>
+    workflow.templates.map((t) => ({ label: t.name, value: t.id }))
+  )
+  const boundTemplateId = computed(() => template.value?.id ?? null)
+
+  /**
+   * 选模板：节点参数与统一运行参数一起生效，只绑定当前集。
+   * 早期模板没有 config 字段时只切节点参数，不去动这一集的运行参数。
+   */
+  function selectTemplate(id: string) {
+    const t = workflow.templates.find((x) => x.id === id)
+    if (!t) return
+    workflow.select(id)
+    workflow.bindEpisode(episodeId.value, id)
+    run.applyTemplateConfig(episodeId.value, t.id, t.name, t.config)
+  }
+
+  /**
+   * 另存为一份新模板：当前集的节点参数 + 统一运行参数一起打包。
+   * 身份字段（id / name / 时间戳）不进模板 —— 模板自己就是身份。
+   */
+  function saveAsTemplate(name: string): string | null {
+    if (!episodeId.value || !cfg.value) return null
+    const {
+      id: _id,
+      name: _name,
+      desc: _desc,
+      createdAt: _ca,
+      updatedAt: _ua,
+      templateId: _tid,
+      ...rest
+    } = deepClone(cfg.value)
+    const t = workflow.saveAs(name, {
+      api: template.value?.api ?? null,
+      values: template.value?.values ?? {},
+      config: rest as TemplateConfig
+    })
+    workflow.bindEpisode(episodeId.value, t.id)
+    run.applyTemplateConfig(episodeId.value, t.id, t.name, t.config)
+    return t.id
+  }
 
   const nodeId = computed(() => {
     if (binding.value?.nodeId) return binding.value.nodeId
@@ -200,6 +308,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
           )
         ),
         assets: registry.assets,
+        // 与交付页 / 运行台同一口径（对齐下段），保证这份兜底 timeline 逐字一致
+        weldSeams: views.value.some((v) => v.alignToNext === true),
         width: canvas.value.width,
         height: canvas.value.height
       })
@@ -248,53 +358,141 @@ export function useSegmentProducts(active: Ref<boolean>) {
     const segs = Array.isArray(tl?.segments) ? (tl?.segments as Array<Record<string, unknown>>) : []
     // 只有段数对得上才敢借本地的"镜头数"：段被拆/并过之后，第 i 段已经不是同一段了
     const sameShape = plan.value.length === segs.length
-    return segs.map((s, i) => ({
-      label: typeof s.id === 'string' && s.id ? s.id : `seg${String(i + 1).padStart(2, '0')}`,
-      frames: Number(s.frameCount ?? s.length ?? 0) || 0,
-      beatCount: sameShape ? plan.value[i].beatCount : 0,
-      seconds: Number(s.durationSec) > 0 ? Number(s.durationSec) : undefined,
-      // 时间线里只有 `continuityFromPrev`（接缝重叠），和「引用上段」不是一回事：
-      // 段表同形时以本地段的 refPrev 为准，拿不到才退化成时间线那个字段。
-      refPrev:
-        i > 0 &&
-        (sameShape ? !!plan.value[i].refPrev : !!s.continuityFromPrev)
-    }))
+    return segs.map((s, i) => {
+      const snapFrames = Number(s.frameCount ?? s.length ?? 0) || 0
+      /*
+       * 帧长以本地为准（同形时）。timeline 可能是「绑定」或「上次提交」留下的快照：
+       * 交付页切了「引用上段」，帧长家族从 17k 换到 5+17k、副帧重新分摊，
+       * 快照里还是那次真正渲染用的旧帧数。段表要是照抄，段号对得上、帧长却是旧的，
+       * 勾选跑片 / 导出时看到的秒数就和这一段的实际长度对不上。
+       * 段数不同形时反过来 —— 缓存槽按旧 timeline 的位置放，只能用快照值。
+       */
+      const frames = sameShape ? plan.value[i].frames : snapFrames
+      const secondsChanged = sameShape && frames !== snapFrames
+      return {
+        label: typeof s.id === 'string' && s.id ? s.id : `seg${String(i + 1).padStart(2, '0')}`,
+        frames,
+        beatCount: sameShape ? plan.value[i].beatCount : 0,
+        // 帧长变过就别沿用快照的 durationSec（那是按旧帧数算的），
+        // 让 outputs 按本地 frames / fps 反算；没变过仍用快照值，精度更好。
+        seconds:
+          !secondsChanged && Number(s.durationSec) > 0
+            ? Number(s.durationSec)
+            : undefined,
+        // 时间线里只有 `continuityFromPrev`（接缝重叠），和「引用上段」不是一回事：
+        // 段表同形时以本地段的 refPrev 为准，拿不到才退化成时间线那个字段。
+        refPrev:
+          i > 0 &&
+          (sameShape ? !!plan.value[i].refPrev : !!s.continuityFromPrev)
+      }
+    })
   }
+
+  /*
+   * 最近一次探测用的 timeline，留着给下面这个响应式段表当底稿。
+   * 本地段帧长一变，段表要立刻跟着变，但不必为此重发三次探测请求。
+   */
+  const planTimeline = ref<Record<string, unknown> | null>(null)
+
+  /** 段表当前该显示的计划：timeline 打底，段数同形时帧长/链关系以本地为准 */
+  const displayPlan = computed<SegmentPlanLite[]>(() => {
+    const fromTimeline = planFromTimeline(planTimeline.value)
+    return fromTimeline.length ? fromTimeline : plan.value
+  })
 
   /* ------------------------------ 探测 ------------------------------ */
 
-  async function refresh() {
-    const resolved = await resolveTimeline()
-    timelineSource.value = resolved.source
-    const fromTimeline = planFromTimeline(resolved.timeline)
-    // 段表以 timeline 为准；本地有段但 timeline 拿不到时，退回本地计划
-    const rows = fromTimeline.length ? fromTimeline : plan.value
-    await outputs.load(
-      {
-        baseUrl: baseUrl.value,
-        nodeId: nodeId.value,
-        workflowName: workflowName.value,
-        timelineSource: resolved.source,
-        timeline: resolved.timeline,
-        fps: Number(project.settings.fps) || 24
-      },
-      rows
-    )
-    // 段数可能变了（拆/并/清空）：勾选要跟着收缩，别留下指向不存在槽位的 index。
-    // 一采只收缩、不按链补（勾了哪段就是哪段）；二采仍要补齐 —— 刷新后
-    // 不能留下半条链，那是二采唯一不能妥协的地方。
-    picked.value = normalizeIndices(picked.value, segCount.value)
-    pickedSecond.value = expandPicksFor('second', pickedSecond.value, linked.value, segCount.value)
+  /**
+   * 这份上下文要不要重探的指纹。
+   *
+   * 绑定换了（目录 / 节点 / 时间线）、地址变了、段表变了，都必须重探 ——
+   * 缓存槽按 timeline 的位置放，拿旧结果配新段结构就是错位。
+   * 反过来，这些都没动时的重复触发全是噪音。
+   */
+  function probeSignature(): string {
+    const b = binding.value
+    return [
+      // 换集必须重探：两集的段表可能长得一样（都是 3 段 3 拍），
+      // 但缓存槽在各自目录里，答案完全不是一回事
+      episodeId.value,
+      baseUrl.value,
+      b?.boundAt ?? 0,
+      b?.promptId ?? '',
+      b?.nodeId ?? '',
+      b?.workflowName ?? '',
+      views.value.map((v) => `${v.frames}:${v.beats.length}:${v.refPrev ? 1 : 0}`).join(',')
+    ].join('|')
+  }
 
-    /*
-     * 探测结果是"这一段出片了"最权威的信号，顺手记进段的台账。
-     *
-     * 记台账是为了后面的增删：有出片记录的段才谈得上"动它就作废"，
-     * 也才谈得上"插空时躲开它"。节点说"没过期"就是内容确实有片 ——
-     * 所以即使段号因为插空往后挪了，这里也不会把它误判成失效。
-     */
-    if (assembly.current && views.value.length === outputs.rows.length) {
-      await assembly.sealProduced(assembly.current.id, views.value, outputs.rows)
+  /**
+   * 同一份上下文，这个时间内不再重探。
+   *
+   * 为什么要有：进一次交付页，`binding.boundAt`（绑定加载完）、
+   * `lastJob.status`（任务列表加载完、状态变 done）、`ensureLoaded` 尾部
+   * 三处都会调 `refresh()`。ComfyUI 那两个状态端点按段扫盘（实测
+   * ~270–450ms/段），一轮 6 段就 1.7s，三处各打一轮 = 用户在遮罩前等 10 秒，
+   * 而三轮问的是**同一份绑定、同一份段表**，答案必然一样。
+   */
+  const PROBE_FRESH_MS = 2000
+
+  let refreshing = false
+  /** 探的过程中又被要求探：这一轮回来再看要不要补一轮（去重会自己收敛） */
+  let refreshPending = false
+  let lastProbeSig = ''
+  let lastProbeAt = 0
+
+  /** `force` 只给用户显式点的「重新探测」用：跳过"刚探过"的判断 */
+  async function refresh(force = false) {
+    if (refreshing) {
+      refreshPending = true
+      return
+    }
+    const sig = probeSignature()
+    if (!force && sig === lastProbeSig && Date.now() - lastProbeAt < PROBE_FRESH_MS) return
+    refreshing = true
+    try {
+      const resolved = await resolveTimeline()
+      timelineSource.value = resolved.source
+      planTimeline.value = resolved.timeline
+      const rows = displayPlan.value
+      await outputs.load(
+        {
+          baseUrl: baseUrl.value,
+          fallbacks: fallbackBases.value,
+          nodeId: nodeId.value,
+          workflowName: workflowName.value,
+          timelineSource: resolved.source,
+          timeline: resolved.timeline,
+          fps: Number(project.settings.fps) || 24
+        },
+        rows
+      )
+      // 段数可能变了（拆/并/清空）：勾选要跟着收缩，别留下指向不存在槽位的 index。
+      // 一采只收缩、不按链补（勾了哪段就是哪段）；二采仍要补齐 —— 刷新后
+      // 不能留下半条链，那是二采唯一不能妥协的地方。
+      picked.value = normalizeIndices(picked.value, segCount.value)
+      pickedSecond.value = expandPicksFor('second', pickedSecond.value, linked.value, segCount.value)
+
+      /*
+       * 探测结果是"这一段出片了"最权威的信号，顺手记进段的台账。
+       *
+       * 记台账是为了后面的增删：有出片记录的段才谈得上"动它就作废"，
+       * 也才谈得上"插空时躲开它"。节点说"没过期"就是内容确实有片 ——
+       * 所以即使段号因为插空往后挪了，这里也不会把它误判成失效。
+       */
+      if (assembly.current && views.value.length === outputs.rows.length) {
+        await assembly.sealProduced(assembly.current.id, views.value, outputs.rows)
+      }
+    } finally {
+      refreshing = false
+      lastProbeSig = sig
+      lastProbeAt = Date.now()
+    }
+    // 探的过程中上下文可能又变了（换集、改绑定）：补一轮；同一份上下文的话
+    // 上面那句去重会直接把这一轮挡掉，不会多打一次 ComfyUI
+    if (refreshPending) {
+      refreshPending = false
+      await refresh()
     }
   }
 
@@ -334,11 +532,38 @@ export function useSegmentProducts(active: Ref<boolean>) {
   async function ensureLoaded() {
     if (loadedOnce) return
     loadedOnce = true
-    // 工作台只加载了 project/registry/beats/assembly；工作流、运行配置与缓存绑定要另外拉
-    await Promise.all([workflow.load(), run.load(), cacheBind.load()])
-    const adopted = await adoptLastJob()
-    if (!adopted) await refresh()
-    booted.value = true
+    let ok = false
+    try {
+      // 工作台只加载了 project/registry/beats/assembly；工作流、运行配置与缓存绑定要另外拉
+      await Promise.all([workflow.load(), run.load(), cacheBind.load()])
+      // 字段与配置齐了：产物区还在探测，但这一页已经能看了
+      configReady.value = true
+      // 模型配置的下拉候选：本机模型目录 + object_info 缓存。不阻塞首屏 ——
+      // 拿不到就只剩「当前值 + 手输」，页面照样能用。
+      void local.load()
+      void schema.load()
+      const adopted = await adoptLastJob()
+      if (!adopted) await refresh()
+      ok = true
+    } finally {
+      /*
+       * 拉失败也要放行。
+       *
+       * "没探到缓存 / 后端没起" 本来就是这一页要正常显示的状态之一（页面上有
+       * 「还没探测到缓存」那句话），而卡在 false 会让这一页永远打不开 ——
+       * 用户对着一个转圈的屏幕，连"重试"都点不到。
+       */
+      configReady.value = true
+      booted.value = true
+      /*
+       * 但"放行"不等于"成功"：失败时要把 loadedOnce 退回 false。
+       *
+       * 以前这里置真之后再没归零，于是后端晚起 / 网络抖一下的那一次失败，
+       * 会让工作流、运行配置、缓存绑定永远停在空状态 —— 页面上那些下拉框
+       * 一直空着，切走再回来也不会重试，只能整页刷新（等于重启整棵树）。
+       */
+      if (!ok) loadedOnce = false
+    }
   }
 
   // 交付页是 v-show 常驻的：别在别的阶段就发三个探测请求
@@ -354,6 +579,15 @@ export function useSegmentProducts(active: Ref<boolean>) {
   watch(episodeId, () => {
     picked.value = []
     pickedSecond.value = []
+    /*
+     * 先把上一集的产物清掉再探。
+     *
+     * 探测本身是异步的（要先定 timeline 再问节点），这几百毫秒里界面上
+     * 挂着的是**上一集**的一采/二采状态。不同集还可能连着不同的 ComfyUI，
+     * 那就不只是旧数据，是另一台机器的数据 —— 用户手快一点就会照着它点
+     * 「导出这段」，导出来的是别集的东西。
+     */
+    outputs.reset()
     // 还没进过交付页就不必探（进去时 ensureLoaded 会做）
     if (loadedOnce) {
       void (async () => {
@@ -361,6 +595,21 @@ export function useSegmentProducts(active: Ref<boolean>) {
       })()
     }
   })
+
+  /*
+   * 节点参数表跟着地址走。
+   *
+   * 这里用解析后的 `baseUrl`（绑定 > 上次任务 > 运行配置），不是 `cfg.baseUrl` ——
+   * 交付页真正说话的是前两者；拿运行配置去决定用哪份节点表，会在「这集绑在
+   * 局域网那台、但运行配置还指着本机」时取错表。
+   */
+  watch(
+    baseUrl,
+    (url) => {
+      if (url) void schema.ensureFor(url)
+    },
+    { immediate: true }
+  )
 
   // 绑定/解绑会换掉地址、目录与时间线：必须重探，否则页面还挂着上一个目录的段
   watch(
@@ -376,6 +625,22 @@ export function useSegmentProducts(active: Ref<boolean>) {
     (now, before) => {
       if (now === 'done' && before !== 'done') void refresh()
     }
+  )
+
+  /*
+   * 帧长变化后同步段的帧长。
+   *
+   * 交付页切「引用上段」→ 家族从 17k 换到 5+17k → 副帧重新分摊 → views.frames 变。
+   * 段表 / 批量条里的帧数与秒数是从上一次探测的段计划里来的，不跟着重探就停在旧值。
+   * 缓存槽按段位放，帧长不改变「第 i 段有没有片」，所以只刷计划字段、不重发探测。
+   * 段数变了由 refresh 负责，syncPlan 自己会跳过长度不一致的情况。
+   */
+  watch(
+    displayPlan,
+    (p) => {
+      if (loadedOnce) outputs.syncPlan(p)
+    },
+    { deep: true }
   )
 
   /* ------------------------------ 选段 ------------------------------ */
@@ -871,6 +1136,107 @@ export function useSegmentProducts(active: Ref<boolean>) {
   const runModelOptions = computed(() => comboOptions('run_model', RUN_MODEL_CHOICES))
   const secondRunModelOptions = computed(() => comboOptions('second_run_model', RUN_MODEL_CHOICES))
 
+  /* -------------------- 模型配置：主模型 / 模型 B / 模型 C -------------------- */
+
+  /**
+   * 三条支路的参数键由导演节点的连线反查（见 `modelBranchesOf`）。
+   *
+   * 为什么不按 `MiniMaxH3FP16LoaderStar7#0/1/2` 写死：导出图里节点顺序和
+   * 主/B/C 对不上（实测主=1、C=18、B=22），硬编码会把"模型 B"改到模型 C 上。
+   */
+  const modelBranches = computed<ModelBranch[]>(() =>
+    template.value?.api ? modelBranchesOf(template.value.api) : []
+  )
+
+  function templateValue(key: string | null, param: string): string {
+    const tpl = template.value
+    if (!tpl || !key) return ''
+    const v = tpl.values[`${key}.${param}`]
+    return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+  }
+
+  /**
+   * 面板的三行：模型文件 / LoRA / Star7 加速。
+   *
+   * 改的是**这一集绑定的模板**的值（`submit` 用的就是它的 `values`），所以改完
+   * 立即生效，不需要再去工作流控制台。`present` 为假说明这一路图上没接，
+   * 控件直接禁用 —— 否则会被 `applyTemplateToApi` 记成 skipped，看着改了实际没跑。
+   */
+  const modelRows = computed(() =>
+    modelBranches.value.map((b) => ({
+      ...b,
+      unet: templateValue(b.loaderKey, 'unet_name'),
+      lora: templateValue(b.loraKey, 'lora_name'),
+      accel: templateValue(b.chunkKey, 'attention_backend'),
+      present: !!b.loaderKey
+    }))
+  )
+
+  /** 当前「模型口」选的是哪条支路 —— 在表头上标出来，一眼知道这次跑谁 */
+  function modelPortOf(choice: string): string {
+    if (choice.includes('(model_b)')) return 'model_b'
+    if (choice.includes('(model_c)')) return 'model_c'
+    return 'model'
+  }
+  const activeModelPort = computed(() => modelPortOf(pipe.value.runModel))
+
+  /** 本机扫描出来的候选（没扫到就是空；下拉带 tag，仍可手输） */
+  const unetCandidates = computed(() => local.candidatesFor('unet_name'))
+  const loraCandidates = computed(() => local.candidatesFor('lora_name'))
+
+  /** Star7 加速类型：object_info 缓存优先，取不到用节点源码里的常量 */
+  const accelCandidates = computed(() => {
+    const fromSchema = schema
+      .nodeOf('MiniMaxH3ActivationChunkStar7')
+      ?.params.find((p) => p.key === 'attention_backend')?.options
+    return fromSchema?.length ? fromSchema : STAR7_ATTENTION_BACKENDS
+  })
+
+  function setModelKnob(port: string, field: 'unet' | 'lora' | 'accel', value: string) {
+    const tpl = template.value
+    const row = modelRows.value.find((r) => r.port === port)
+    const key = field === 'unet' ? row?.loaderKey : field === 'lora' ? row?.loraKey : row?.chunkKey
+    const param =
+      field === 'unet' ? 'unet_name' : field === 'lora' ? 'lora_name' : 'attention_backend'
+    if (!tpl || !key) return
+    workflow.setParamOn(tpl.id, key, param, value)
+  }
+
+  /* -------------------- 通用节点：不接在三条模型支路上的节点 -------------------- */
+
+  /**
+   * 交付页「通用节点」卡片的数据。
+   *
+   * 和工作流控制台的「通用」组同源：按导演节点 model / model_b / model_c 的连线
+   * 把三条支路摘出去，剩下的（CLIP / VAE、采样、输出、预览…）才是通用节点。
+   * 必须从**这一集绑定的模板**的 api 自己解析，不能用 workflow.nodes —— 那个
+   * computed 跟的是控制台里当前选中的 active 模板，未必是这一集绑定的那份。
+   */
+  const sharedNodes = computed<NodeSpec[]>(() => {
+    const tpl = template.value
+    if (!tpl?.api) return []
+    const list = parseApiWorkflow(tpl.api)
+      .filter((n) => n.panel !== 'upscale')
+      .map((n) => ({ ...n, params: refineParamsWithSchema(n.params, schema.nodeOf(n.type)) }))
+    const layout = groupNodesByBranch(tpl.api, list)
+    // 认不出模型支路（没导演节点 / 三个口都没接）时没得可摘，全都算通用
+    return layout ? layout.shared : list
+  })
+
+  /** 卡片弹窗里改一个参数：写回绑定模板，和三个模型支路走同一条写入路径 */
+  function setNodeParam(nodeKey: string, param: string, value: ParamValue) {
+    const tpl = template.value
+    if (tpl) workflow.setParamOn(tpl.id, nodeKey, param, value)
+  }
+
+  /** 恢复默认：把该节点的参数逐个写回 spec 默认值 */
+  function resetNodeParams(nodeKey: string) {
+    const tpl = template.value
+    const node = sharedNodes.value.find((n) => n.key === nodeKey)
+    if (!tpl || !node) return
+    for (const spec of node.params) workflow.setParamOn(tpl.id, nodeKey, spec.key, spec.default)
+  }
+
   /**
    * 重新读一次 ComfyUI（顺带把"可见卡"填满勾选框）。
    *
@@ -880,7 +1246,13 @@ export function useSegmentProducts(active: Ref<boolean>) {
    */
   const cardsReading = ref(false)
   async function refreshCards() {
-    const url = cfg.value?.baseUrl
+    /*
+     * 探「这一集真正会提交到的那台」，不是运行配置里那台。
+     * 两者可以不同：这集绑在局域网机器上出过片，运行配置却还指着本机 ——
+     * 拿配置的地址去读卡，读出来的是别的机器的卡数，再照着它勾选就会
+     * 提交一个对不上 `--cuda-device` 的卡号。
+     */
+    const url = baseUrl.value || cfg.value?.baseUrl
     if (!url) {
       message.warning('还没配 ComfyUI 地址（到「运行」页填一台）')
       return false
@@ -908,9 +1280,10 @@ export function useSegmentProducts(active: Ref<boolean>) {
    */
   let cardsProbedUrl = ''
   watch(
-    [() => cfg.value?.baseUrl, () => active.value] as const,
+    [baseUrl, () => active.value] as const,
     ([url, on]) => {
       if (!url) return
+      // 导演节点的枚举也是那台机器装了什么节点决定的：跟着同一个地址走
       void director.loadSpec(url)
       if (on && url !== cardsProbedUrl) {
         cardsProbedUrl = url
@@ -1054,7 +1427,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
   async function submitWithLocalSegments(rc: RunConfig) {
     const tpl = template.value
     if (!tpl?.api) {
-      throw new Error('这一集还没绑定可用的工作流模板：去「工作流控制台」导入 API 工作流')
+      throw new Error('这一集还没绑定可用的工作流模板：在交付页选一份模板')
     }
     // 参考图本体不在内存里的话，pack 会静默丢掉每一张图（对面退化成 t2v），
     // 所以提交前必须补齐 —— 与运行台同一条规矩。
@@ -1082,7 +1455,12 @@ export function useSegmentProducts(active: Ref<boolean>) {
       timeline: built.timeline,
       packBlob: rc.usePackImport ? built.blob : null,
       packFilename: built.filename,
-      config: rc,
+      /*
+       * 地址交给这一页自己解析（绑定 > 上次任务 > 配置）。所以这里把配置副本的
+       * serverId 摘掉：留着它，store 会按服务清单把地址再改一遍，实际打到的
+       * 机器就和「提交目标」那行显示的不是同一台了。
+       */
+      config: { ...rc, baseUrl: baseUrl.value || rc.baseUrl, serverId: undefined },
       onlySegments: submitPicks.value
     })
   }
@@ -1115,7 +1493,16 @@ export function useSegmentProducts(active: Ref<boolean>) {
     }, 0)
   })
   const exportPickSummary = computed(() =>
-    selectionSummary(Math.max(outputs.rows.length, views.value.length), exportPicked.value)
+    /*
+     * 空勾选不能显示「全部 N 段」。
+     *
+     * `selectionSummary` 的语义是"没勾 = 全跑"，那在**运行**里成立（不勾就是
+     * 全跑一遍）；但导出弹窗里的复选框是字面意义上的列表，一个都没勾却写着
+     * 「全部 6 段」，用户点下去只会被拦住说"先勾选要导出的段" —— 两句话互相打脸。
+     */
+    exportPicked.value.length
+      ? selectionSummary(Math.max(outputs.rows.length, views.value.length), exportPicked.value)
+      : '一段都没勾'
   )
   const exportPickedChains = computed(() =>
     pickedChainCount(linked.value, exportPicked.value)
@@ -1172,6 +1559,15 @@ export function useSegmentProducts(active: Ref<boolean>) {
         src,
         filled.filter((i) => pickableFor(src, i))
       )
+    } else if (pick === 'all' && src !== 'second') {
+      /*
+       * 顶部「导出」= 无条件全选。
+       *
+       * 以前这里只在「当前一个都没勾」时才补全选，于是用户勾了 2 段、
+       * 再去点顶部那颗导出，导出来的还是那 2 段 —— 和按钮旁边写的
+       * 「导出全部」不是一回事。
+       */
+      pickAllFor(src)
     }
     if (!pickedOf(src).length) {
       if (pick === 'none') {
@@ -1183,7 +1579,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
        * 先按全选填上，检测完就分不清"用户选的"和"我们猜的"了 ——
        * 交给页面在检测完成后按结果勾（见 ensureSecondPicked）。
        */
-      if (src !== 'second') pickAllFor(src)
+      if (src !== 'second' && pick !== 'all') pickAllFor(src)
     }
     resetExportResult()
     showExport.value = true
@@ -1258,7 +1654,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
       })
     }
     try {
-      const saved = await clips.archive(pid, sources)
+      // 用户点了「导出」＝明确要这一版：强制重留，不拦在幂等上
+      const saved = await clips.archive(pid, sources, true)
       const bad = clips.lastFailed.length
       if (saved.length) {
         message.success(
@@ -1303,7 +1700,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
           subfolder: output.subfolder || '',
           type: output.type || 'output'
         }
-      ])
+      ], true)  // 手动点「留档」＝要把当前看着这版收进来，跳过幂等
       if (saved.length) message.success('整片已留一份在剧本台')
       else {
         message.warning(`整片没留住：${clips.lastFailed[0]?.reason ?? '未知原因'}`, {
@@ -1316,6 +1713,120 @@ export function useSegmentProducts(active: Ref<boolean>) {
       })
     }
   }
+
+  /* ------------------------------ 运行完成自动留档 ------------------------------ */
+
+  /**
+   * 任务跑完（status → 'done'）后自动把视频产物收进剧本台留档。
+   *
+   * 为什么自动：用户点「一采」/「二采」/「一采+二采」之后，片落在 ComfyUI
+   * 那台机器的 output 里。清一次缓存、换一版工作流就没了。跑完那一刻顺手
+   * 收一份到本地，用户不用每次手动点「留档」。
+   *
+   * 去重必须**跨刷新**：任务表是后端持久化的，页面一刷新就全量读回来。以前
+   * 只在组件实例里放一个 Set，刷新即空，于是每次进页面都把历史上所有 done
+   * 任务重新归档一遍 —— 重新下载 mp4、刷 at、重写 clips.json，也就是
+   * 「每次进入都留一次档」。现在把已归档的 jobId 记进 kv；后端另有幂等兜底
+   * （出处没变且本地文件还在就跳过），两层都不依赖"这次会话"这个前提。
+   */
+  const KV_ARCHIVED_JOBS = 'clip.archivedJobIds'
+  const MAX_ARCHIVED_JOBS = 500
+  const archivedJobIds = new Set<string>()
+  let dedupeReady = false
+  let autoArchiving = false
+  let autoArchiveAgain = false
+
+  function persistArchiveDedupe() {
+    const ids = [...archivedJobIds]
+    // 只留最近的一批：jobId 会一直攒，没必要让 kv 跟着任务表无限长
+    const keep = ids.length > MAX_ARCHIVED_JOBS ? ids.slice(-MAX_ARCHIVED_JOBS) : ids
+    if (keep.length !== ids.length) {
+      archivedJobIds.clear()
+      for (const id of keep) archivedJobIds.add(id)
+    }
+    void kvSet(KV_ARCHIVED_JOBS, keep).catch(() => {})
+  }
+
+  async function loadArchiveDedupe() {
+    if (dedupeReady) return
+    try {
+      const ids = await kvGet<string[]>(KV_ARCHIVED_JOBS, [])
+      if (Array.isArray(ids)) {
+        for (const id of ids) if (typeof id === 'string' && id) archivedJobIds.add(id)
+      }
+    } catch {
+      // 读不到就当没留过：后端幂等仍会拦住重复请求，不会重复搬文件
+    }
+    dedupeReady = true
+    // watch 的 immediate 那次可能跑在去重表读回来之前，补一次
+    void autoArchiveDoneJobs()
+  }
+
+  /**
+   * 串行扫一遍：clips.archive 会写共享的 lastFailed，并发调用会互相覆盖。
+   * 跑的过程中 jobs 又变了就再来一轮，别把新完成的任务漏掉。
+   */
+  async function autoArchiveDoneJobs() {
+    if (!dedupeReady) return
+    if (autoArchiving) {
+      autoArchiveAgain = true
+      return
+    }
+    autoArchiving = true
+    try {
+      do {
+        autoArchiveAgain = false
+        const pid = project.currentId
+        if (!pid) continue
+        let changed = false
+        for (const job of run.jobs) {
+          if (job.status !== 'done') continue
+          if (archivedJobIds.has(job.id)) continue
+          if (job.episodeId !== episodeId.value) continue
+          const videos = job.outputs.filter((o) => o.kind === 'video')
+          if (!videos.length) continue
+          const base = job.baseUrl || baseUrl.value
+          if (!base) continue
+          // 先占住：轮询期间 watch 可能又触发一次
+          archivedJobIds.add(job.id)
+          const sources: ClipSource[] = videos.map((v) => ({
+            key: clipKeyOf(v.filename),
+            label: clipKeyOf(v.filename),
+            kind: 'segment' as const,
+            base,
+            filename: v.filename,
+            subfolder: v.subfolder || '',
+            type: v.type || 'output'
+          }))
+          try {
+            const saved = await clips.archive(pid, sources)
+            if (clips.lastFailed.length) {
+              // 没收全就别记，下次进来还能补；留档失败不打断页面
+              archivedJobIds.delete(job.id)
+              continue
+            }
+            changed = true
+            if (saved.length) {
+              message.success(`运行完成，已自动留档 ${saved.length} 份视频到剧本台`, { duration: 5000 })
+            }
+          } catch {
+            archivedJobIds.delete(job.id)
+          }
+        }
+        if (changed) persistArchiveDedupe()
+      } while (autoArchiveAgain)
+    } finally {
+      autoArchiving = false
+    }
+  }
+
+  void loadArchiveDedupe()
+
+  watch(
+    () => run.jobs.map((j) => `${j.id}:${j.status}`).join(','),
+    () => { void autoArchiveDoneJobs() },
+    { immediate: true }
+  )
 
   /* ------------------------------ 整片成片 ------------------------------ */
 
@@ -1342,6 +1853,19 @@ export function useSegmentProducts(active: Ref<boolean>) {
    * 那段采样已经全在缓存里，重跑会逐段命中，只重做解码/合成，不用重新采样。
    */
   const redoing = ref(false)
+
+  // 下单这一步只在交付页本地有标记；报进全局，用户才不能在等 ComfyUI 接单时再点一次
+  watch([submitting, redoing], ([sub, redo]) => {
+    if (sub) busy.begin('deliver-submit', '正在向 ComfyUI 下单…')
+    else busy.end('deliver-submit')
+    if (redo) busy.begin('deliver-redo', '正在整片重出下单…')
+    else busy.end('deliver-redo')
+  })
+  // 下单没回来就切走：watch 随组件停掉，再没人 end，遮罩会永久锁死
+  onScopeDispose(() => {
+    busy.end('deliver-submit')
+    busy.end('deliver-redo')
+  })
 
   async function redoFilm() {
     const src = lastJob.value
@@ -1388,6 +1912,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
   return {
     // 状态
+    configReady,
     booted,
     timelineSource,
     rows: computed(() => outputs.rows),
@@ -1397,6 +1922,17 @@ export function useSegmentProducts(active: Ref<boolean>) {
     secondCount: computed(() => outputs.secondCount),
     staleCount: computed(() => outputs.staleCount),
     baseUrl,
+    /**
+     * 产物实际是从哪台读到的。
+     *
+     * 兜底生效时会和 `baseUrl`（绑定那台）不同：那台关机了，换一台读同一份
+     * 共享缓存。不显示出来的话，用户会以为「我明明关了那台，怎么还有片」。
+     */
+    servedBase: computed(() => outputs.ctx?.baseUrl ?? ''),
+    servedFallback: computed(() => {
+      const s = normalizeBaseUrl(outputs.ctx?.baseUrl ?? '')
+      return !!s && s !== normalizeBaseUrl(baseUrl.value)
+    }),
     workflowName,
     cfg,
     lastJob,
@@ -1477,6 +2013,20 @@ export function useSegmentProducts(active: Ref<boolean>) {
     schedulerOptions,
     runModelOptions,
     secondRunModelOptions,
+    modelRows,
+    activeModelPort,
+    unetCandidates,
+    loraCandidates,
+    accelCandidates,
+    setModelKnob,
+    boundTemplate: template,
+    templateOptions,
+    boundTemplateId,
+    selectTemplate,
+    saveAsTemplate,
+    sharedNodes,
+    setNodeParam,
+    resetNodeParams,
     submitTarget,
     submitLabels,
     submitSummary,

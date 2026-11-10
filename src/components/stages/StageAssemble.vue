@@ -23,7 +23,6 @@ import StageAdvice from '@/components/StageAdvice.vue'
 import SegmentDetailModal from '@/components/SegmentDetailModal.vue'
 import SegmentFields from '@/components/stages/SegmentFields.vue'
 import { useSegmentFields, type FieldFilter } from '@/composables/useSegmentFields'
-import { useWorkLanguage } from '@/composables/useWorkLanguage'
 import { useAssembleFocus } from '@/composables/useAssembleFocus'
 import { BEAT_KIND_COLOR, BEAT_KIND_LABEL, collectScenes, resolveSubjectId } from '@/domain/beats'
 import { keyframesOf, placementOf } from '@/domain/references'
@@ -34,6 +33,8 @@ import { absorbImpact, deleteImpact, mergeImpact, splitImpact } from '@/domain/i
 import type { AssemblyMode, Beat, BeatKind, ID } from '@/domain/types'
 import { AUTO_KINDS } from '@/domain/types'
 import InfoTip from '@/components/common/InfoTip.vue'
+import RefMergeBar from '@/components/stages/RefMergeBar.vue'
+import { useRefVideoMerge } from '@/composables/useRefVideoMerge'
 
 const project = useProjectStore()
 const beats = useBeatStore()
@@ -43,6 +44,18 @@ const provider = useProviderStore()
 const message = useMessage()
 /** 别处点「字段补全」时留下来的落点标记 */
 const focus = useAssembleFocus()
+/** ① 切碎的参考视频在 ③ 合并的状态；和下面的工具条是同一份单例状态 */
+const refMerge = useRefVideoMerge()
+
+const REF_MERGE_TEXT: Record<string, string> = {
+  none: '',
+  fresh: '已合并',
+  missing: '未合并',
+  stale: '需重做'
+}
+function refMergeText(groupId: ID): string {
+  return REF_MERGE_TEXT[refMerge.statusOf(groupId)] ?? ''
+}
 
 const showCreate = ref(false)
 const newName = ref('')
@@ -59,9 +72,9 @@ const current = computed(() => assembly.current)
  * 所以「最长段」只有这几个值是有意义的：填 100 实际也只能到 90 / 85，
  * 与其让输入框接受一个会被悄悄改写的数字，不如直接列合法值。
  *
- * 141 是 H3 单段硬上限（5.875 秒），不往上开。
+ * 257 = 5 + 17×15（约 10.7 秒）是放宽后的上限；对应引用上段侧到 272 = 17×16。
  */
-const MAX_FRAMES_CEIL = 141
+const MAX_FRAMES_CEIL = 257
 
 const maxFramesOptions = computed(() =>
   alignedOptions(false, MAX_FRAMES_CEIL)
@@ -106,33 +119,6 @@ const views = computed(() => {
  *   卡片和工具条必须看同一份，否则"工具条说 3 段缺字段、卡片说已补全"。
  */
 const sf = useSegmentFields(views)
-
-/*
- * 工作语言：英文终稿模式下这一页显示的是英文那份。
- * 以前这一页对模式只字不提，人看到的就是「补充出来的字段怎么全是英文」。
- */
-const { finalMode, gapCount, gapLabelText, backToChinese } = useWorkLanguage(views)
-const switchingLang = ref(false)
-
-async function onBackToZh(writeBack: boolean) {
-  if (writeBack && !provider.ready) {
-    message.warning('回写中文要调模型，请先在模型设置里配好供应商')
-    return
-  }
-  switchingLang.value = true
-  try {
-    const res = await backToChinese({ writeBack })
-    if (res.failed.length) {
-      message.warning(`已切回中文，但有 ${res.failed.length} 段没回写成功：${res.failed[0]}`)
-    } else if (writeBack) {
-      message.success(`已切回中文工作稿，并回写 ${res.translated} 项字段`)
-    } else {
-      message.info('已切回中文工作稿（已经译成英文的模型字段保持英文）')
-    }
-  } finally {
-    switchingLang.value = false
-  }
-}
 
 /*
  * 字段侧的值"提"成顶层绑定：composable 返回的是 ref，模板只解引用顶层的 ref，
@@ -365,19 +351,6 @@ function segNameAt(index: number): string {
 }
 
 /* --------------------------- 失效处理 --------------------------- */
-
-const resealing = ref<ID | null>(null)
-
-async function reseal(v: SegmentView) {
-  if (!current.value) return
-  resealing.value = v.group.id
-  try {
-    await assembly.sealGroup(current.value.id, v, 'manual')
-    message.success('已记为「已出片」：之后按现在的内容比对')
-  } finally {
-    resealing.value = null
-  }
-}
 
 async function releaseSeam(v: SegmentView) {
   if (!current.value) return
@@ -715,7 +688,7 @@ async function fixStrays(v: SegmentView) {
           @positive-click="assembly.removeAssembly(current!.id)"
         >
           <template #trigger>
-            <n-button size="small" quaternary type="error">删除方案</n-button>
+            <n-button size="small" type="error" secondary>删除方案</n-button>
           </template>
           删除这个组合方案？
         </n-popconfirm>
@@ -763,7 +736,7 @@ async function fixStrays(v: SegmentView) {
         </span>
         <InfoTip
           :width="360"
-          text="一段最多能装多少帧。改动只影响之后的分段：段是存下来的，要点「重新组合」才会按新上限重排。&#10;帧长必须落在 5+17k（不引用上段）/ 17k（引用上段）两条网格上，所以只有这几个值；141 帧是 H3 单段上限（5.875 秒），不往上开。&#10;调小 → 段更多更短，单段要重拍的代价更小；调大 → 段更少，但一段废掉就得重跑更长。"
+          text="一段最多能装多少帧。改动只影响之后的分段：段是存下来的，要点「重新组合」才会按新上限重排。&#10;帧长必须落在 5+17k（不引用上段）/ 17k（引用上段）两条网格上，所以只有这几个值；257 帧（约 10.7 秒）是放宽后的上限，对应引用上段侧到 272 帧。&#10;调小 → 段更多更短，单段要重拍的代价更小；调大 → 段更少，但一段废掉就得重跑更长。"
         />
       </div>
       <div class="row" style="gap: 8px; min-width: 220px; flex: 1">
@@ -816,6 +789,9 @@ async function fixStrays(v: SegmentView) {
         </span>
       </div>
     </div>
+
+    <!-- ① 拆出来的参考视频碎片在 ③ 按段合并；没有碎片时整块不显示 -->
+    <RefMergeBar v-if="current" />
 
     <div v-if="current && looseIds.length" style="padding: 12px 16px 0">
       <n-alert type="warning" :bordered="false">
@@ -886,37 +862,6 @@ async function fixStrays(v: SegmentView) {
           这些不进卡片 —— 卡片只管"这一段"，够不够 / 批量补 / 筛选是整页的事。
           吸顶是为了翻到第十一段时那两颗批量按钮还在眼前。
         -->
-        <!--
-          英文终稿模式：③ 这一页显示的就是要交付的那份英文。
-          不把模式标出来，人会以为「补充出来的字段怎么全是英文」；
-          切回时也得说清「已经译成英文的模型字段不会自己变回中文」。
-        -->
-        <div v-if="finalMode" class="langbar">
-          <span class="langbar-tag">英文终稿模式</span>
-          <span class="langbar-text">
-            阶段①~③ 直接产出英文，这里显示的就是交付稿。
-            <b v-if="gapCount">其中 {{ gapCount }} 项（{{ gapLabelText }}）只有英文。</b>
-            <i v-else>中英两份都有。</i>
-          </span>
-          <InfoTip
-            :width="400"
-            text="英文终稿模式是「不写中文、直接写英文」。切回中文工作稿只改语言开关：已经译成英文的模型字段（段落概述 / 环境声 / 配乐）不会自动变回中文。'切回并回写中文' 会先让模型把这几项译回中文，再切语言。英文那份一直留着，随时能再切回来。"
-          />
-          <span class="langbar-spacer" />
-          <n-button size="tiny" :loading="switchingLang" @click="onBackToZh(false)">
-            切回中文
-          </n-button>
-          <n-button
-            v-if="gapCount"
-            size="tiny"
-            type="primary"
-            :loading="switchingLang"
-            @click="onBackToZh(true)"
-          >
-            切回并回写中文
-          </n-button>
-        </div>
-
         <div v-if="views.length" id="as-fieldbar" class="sfbar">
           <div class="sfbar-l">
             <span class="sfbar-t">段字段</span>
@@ -1077,6 +1022,18 @@ async function fixStrays(v: SegmentView) {
                 >
                   {{ familyTag(v) }}
                 </span>
+                <span
+                  v-if="refMerge.statusOf(v.group.id) !== 'none'"
+                  class="rm-chip"
+                  :class="'is-' + refMerge.statusOf(v.group.id)"
+                  :title="
+                    refMerge.statusOf(v.group.id) === 'fresh'
+                      ? '这段的参考视频已按镜头顺序合并成一条，导演包用合并后的那条'
+                      : '这段来自故事原文的参考视频还没合并（或段结构变了需重做），打包仍按各拍碎片走'
+                  "
+                >
+                  ⏵ 参考视频 {{ refMergeText(v.group.id) }}
+                </span>
                 <span class="muted mono" style="font-size: 12px">
                   {{ secondsFromFrames(v.frames, settings.fps).toFixed(3) }}s
                 </span>
@@ -1138,15 +1095,6 @@ async function fixStrays(v: SegmentView) {
                 <b>{{ v.result.label }}</b>
                 <template v-if="v.result.reason"> · {{ v.result.reason }}</template>
               </span>
-              <button
-                type="button"
-                class="seg-invalid-btn"
-                :disabled="resealing === v.group.id"
-                title="重跑完之后点这里，把当前内容记为已出片"
-                @click="reseal(v)"
-              >
-                已重跑，记为已出片
-              </button>
               <button
                 v-if="v.result.state === 'voided'"
                 type="button"
@@ -1250,7 +1198,7 @@ async function fixStrays(v: SegmentView) {
                     <div v-if="b.dialogue" class="shot-line mono" :title="b.dialogue">
                       「{{ b.dialogue }}」
                     </div>
-                    <div class="shot-sub muted">{{ subjectName(resolveSubjectId(b)) }}</div>
+                    <div class="shot-sub muted">{{ subjectName(resolveSubjectId(b, registry.entityById)) }}</div>
                   </div>
 
                   <!-- 副帧：− / 直接填 / ＋；自动片段不参与分摊 -->
@@ -1733,6 +1681,31 @@ async function fixStrays(v: SegmentView) {
   cursor: default;
 }
 
+/* 段头上的参考视频合并状态：和上面的工具条同一份口径 */
+.rm-chip {
+  flex: none;
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 17px;
+  border-radius: 4px;
+  color: var(--muted);
+  background: var(--panel-3);
+  white-space: nowrap;
+  cursor: help;
+}
+.rm-chip.is-fresh {
+  color: var(--ok-ink);
+  background: var(--ok-soft);
+}
+.rm-chip.is-missing {
+  color: var(--warn-ink);
+  background: var(--warn-soft);
+}
+.rm-chip.is-stale {
+  color: var(--err-ink);
+  background: var(--err-soft);
+}
+
 /* ---------------- 段状态徽章：出片 / 待重跑 / 已失效 / 位置变了 ---------------- */
 .seg-state {
   flex: none;
@@ -1950,47 +1923,6 @@ async function fixStrays(v: SegmentView) {
  * 吸顶在列表里：翻到第十一段时，"还缺几项 / 补全空缺"仍然在眼前。
  * 形态是一条淡淡的横条，不是一张卡片 —— 它管的是整页，不该比段卡更重。
  * ------------------------------------------------------------------ */
-/* 英文终稿模式提示条：说清"为什么满屏英文"，并给出切回入口 */
-.langbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-  padding: 7px 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel-2, var(--panel));
-  font-size: 12.5px;
-}
-
-.langbar-tag {
-  flex: none;
-  padding: 1px 7px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--warn, #c98a00) 16%, transparent);
-  color: var(--warn, #c98a00);
-  font-weight: 600;
-}
-
-.langbar-text {
-  color: var(--muted);
-  min-width: 0;
-}
-
-.langbar-text b {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.langbar-text i {
-  font-style: normal;
-}
-
-.langbar-spacer {
-  flex: 1;
-}
-
 .sfbar {
   position: sticky;
   top: 0;

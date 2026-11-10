@@ -44,11 +44,44 @@ HEAD_W = 448
 VIEW_X = HEAD_W
 VIEW_W = CANVAS_W - HEAD_W
 
-HEAD_BOX = (0, 0, HEAD_W, CANVAS_H)
-VIEW_BOX = (VIEW_X, 0, VIEW_W, CANVAS_H)
+#: 默认版式：横向 —— 头在左、三视图在右。槽位是 `[x, y, w, h]`（PIL `box` 格式）。
+DEFAULT_HEAD_BOX = (0, 0, HEAD_W, CANVAS_H)
+DEFAULT_VIEW_BOX = (VIEW_X, 0, VIEW_W, CANVAS_H)
 
 #: 兜底色。只在源图读不出边角色时用，正常情况每个槽位都会被自己的边角色填满。
 FALLBACK_BG = (244, 244, 244)
+
+
+def _as_box(box):
+    """把外来的 layout box（可能是元组 / 列表 / 字典）统一成四元素整数元组。
+
+    前端传来的是 `[x, y, w, h]`；后端 `layout()` 返回的是带键的字典。两种都认，
+    省得两边各猜一份。
+    """
+    if isinstance(box, dict):
+        x = box.get("x", 0)
+        y = box.get("y", 0)
+        w = box.get("width") or box.get("w", 0)
+        h = box.get("height") or box.get("h", 0)
+    else:
+        x, y, w, h = box
+    return (int(x), int(y), int(w), int(h))
+
+
+def _layout_from(cfg):
+    """从前端传入的 layout 字典解析版式：返回 `(head_box, view_box, (canvas_w, canvas_h))`，缺省走默认横向版式。
+
+    前端 `sheetComposeLayout()` 算好成品宽高、头/三视图各自占哪个槽位（横向切 X、
+    竖向切 Y）——后端只负责按给的槽位等比贴，不再自己猜方向。
+    """
+    if not isinstance(cfg, dict):
+        return DEFAULT_HEAD_BOX, DEFAULT_VIEW_BOX, (CANVAS_W, CANVAS_H)
+
+    width = int(cfg.get("width", CANVAS_W))
+    height = int(cfg.get("height", CANVAS_H))
+    head_box = _as_box(cfg.get("head")) or DEFAULT_HEAD_BOX
+    view_box = _as_box(cfg.get("view")) or DEFAULT_VIEW_BOX
+    return head_box, view_box, (width, height)
 
 
 class SheetError(Exception):
@@ -61,13 +94,18 @@ def has_pillow() -> bool:
 
 
 def layout() -> dict:
-    """布局常量。前端联调时可以直接对一下，省得两边各猜一份。"""
+    """布局常量。前端联调时可以直接对一下，省得两边各猜一份。
+
+    ★ 只返回默认横向版式（1376×768 / 头左三视图右）。真正的拼接槽位由前端
+      `sheetComposeLayout()` 算好经 `/sheet/compose` 的 body.layout 传过来——
+      这样"头部占比 + 横/竖向"是用户当下点的，而默认版式只给联调/兜底用。
+    """
     return {
         "width": CANVAS_W,
         "height": CANVAS_H,
         "aspect": "16:9",
-        "head": {"x": HEAD_BOX[0], "y": HEAD_BOX[1], "width": HEAD_BOX[2], "height": HEAD_BOX[3]},
-        "view": {"x": VIEW_BOX[0], "y": VIEW_BOX[1], "width": VIEW_BOX[2], "height": VIEW_BOX[3]},
+        "head": {"x": DEFAULT_HEAD_BOX[0], "y": DEFAULT_HEAD_BOX[1], "width": DEFAULT_HEAD_BOX[2], "height": DEFAULT_HEAD_BOX[3]},
+        "view": {"x": DEFAULT_VIEW_BOX[0], "y": DEFAULT_VIEW_BOX[1], "width": DEFAULT_VIEW_BOX[2], "height": DEFAULT_VIEW_BOX[3]},
     }
 
 
@@ -136,26 +174,37 @@ def _paste_contain(canvas: "Image.Image", src: "Image.Image", box: tuple[int, in
         canvas.paste(img.convert("RGB"), (dx, dy))
 
 
-def compose(head: bytes, views: Sequence[bytes]) -> bytes:
-    """组头 + N 张三视图 → 一张 1376×768 的 PNG。
+def compose(
+    head: bytes,
+    views: Sequence[bytes],
+    layout=None,
+) -> bytes:
+    """组头 + N 三视图 → 一张指定版式的 PNG。
 
-    多张三视图时右区横向等分（每张占 1/N）。正常只传一张 —— 三视图本身
+    多三视图时按「分割轴」横向等分（每张占 1/N）。正常只传一张 —— 三视图本身
     已经是"正 / 侧 / 背"并排的一张图，再并就是六个小人，脸更小。
+
+    ★ 版式由前端算好传进来：`layout` 带 `{"width": W, "height": H,
+      "head": [x,y,w,h], "view": [x,y,w,h]}` —— 每个 box 是 `[x, y, w, h]`（PIL
+      `box` 格式）。横向切 X、竖向切 Y：前端按头部占比切开 X 或 Y 轴，后端只负责把
+      各自的图贴进对应槽位。缺省走默认横向版式（头在左、三视图在右）。
     """
     if Image is None:  # pragma: no cover
         raise SheetError("服务端缺 Pillow：`pip install pillow` 后重启后端")
     if not views:
-        raise SheetError("至少要有一张三视图才能拼")
+        raise SheetError("至少要有一三视图才能拼")
 
+    head_box, view_box, (canvas_w, canvas_h) = _layout_from(layout)
     head_img = _open(head, "组头")
-    canvas = Image.new("RGB", (CANVAS_W, CANVAS_H), FALLBACK_BG)
-    _paste_contain(canvas, head_img, HEAD_BOX)
+    canvas = Image.new("RGB", (canvas_w, canvas_h), FALLBACK_BG)
+    _paste_contain(canvas, head_img, head_box)
 
     n = len(views)
     for i, raw in enumerate(views):
-        x0 = VIEW_X + round(VIEW_W * i / n)
-        x1 = VIEW_X + round(VIEW_W * (i + 1) / n)
-        _paste_contain(canvas, _open(raw, "三视图"), (x0, 0, x1 - x0, CANVAS_H))
+        vx, vy, vw, vh = view_box
+        x0 = vx + round(vw * i / n)
+        x1 = vx + round(vw * (i + 1) / n)
+        _paste_contain(canvas, _open(raw, "三视图"), (x0, vy, x1 - x0, vh))
 
     out = io.BytesIO()
     canvas.save(out, "PNG", optimize=True)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { NAlert, NButton, NInput, NProgress, NSelect, NSlider, NTag, useMessage } from 'naive-ui'
+import { NAlert, NButton, NProgress, NSelect, NSlider, NTag, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
@@ -14,10 +14,23 @@ import SectionNav, { type SectionNavItem } from '@/components/SectionNav.vue'
 import StageAdvice from '@/components/StageAdvice.vue'
 import BeatEditDialog from '@/components/BeatEditDialog.vue'
 import InfoTip from '@/components/common/InfoTip.vue'
+import StoryRequirementPanel from '@/components/common/StoryRequirementPanel.vue'
+import StoryBlocksEditor from '@/components/common/StoryBlocksEditor.vue'
+import { useStoryRequirement } from '@/composables/useStoryRequirement'
+import { useStoryBlocks } from '@/composables/useStoryBlocks'
 import { requestEntityRegister } from '@/composables/useEntityRegister'
 import { subjectPicturesOf } from '@/domain/references'
 import { beatFrames, beatsFrames, countHanzi, secondsFromFrames } from '@/domain/timing'
 import { makeEntityResolver, splitPieceMap } from '@/domain/beats'
+import {
+  alignFramesToTarget,
+  referenceTargetFrames,
+  timeRangesFromFrames,
+  type ClipRange
+} from '@/domain/referenceTiming'
+import { referenceVideoOf, storyBlockReferenceSeconds } from '@/domain/storyBlocks'
+import { orphanRefClips, refClipsOfBeatIds } from '@/domain/refMerge'
+import { recordVideoClips, refClipFileName } from '@/core/refClip'
 import { CHARS_PER_BEAT_HINT, splitStory } from '@/domain/chunk'
 import type { Beat, Entity, ID } from '@/domain/types'
 import type { EntityProposal } from '@/stores/pipeline'
@@ -32,10 +45,27 @@ const pipeline = usePipelineStore()
 const provider = useProviderStore()
 const series = useSeriesStore()
 const message = useMessage()
-
-const story = ref('')
+/** 原文下面的「要求」：和素材面板 / 主体登记页共用同一份，跟着原文一起进提示词 */
+const { text: storyRequirement, saveRequirement } = useStoryRequirement()
+/** 故事原文 = 多条图文单元；这里拿到的是按段序拼好的纯文本合稿 */
+const {
+  blocks: storyBlocks,
+  text: story,
+  saveBlocks,
+  referenceVideoBlobOf
+} = useStoryBlocks()
 const appendMode = ref(false)
 const selected = ref<ID[]>([])
+
+/** 设了「参考视频」的段：拆解走按段模式，并对齐时长 / 切片 */
+const referenceBlocks = computed(() =>
+  storyBlocks.value.filter((b) => !!referenceVideoOf(b))
+)
+const referenceSeconds = computed(() => storyBlockReferenceSeconds(storyBlocks.value))
+/** 参考视频切片的进度（录制是实时的，得让人看见在动） */
+const refPhase = ref('')
+/** 按段拆解 + 实时录制期间锁住按钮，别让第二次点击压上来 */
+const refBusy = ref(false)
 
 /**
  * 外部项目（系列）主体 —— 拆解时一起交给模型。
@@ -95,15 +125,18 @@ const refPics = computed(() => {
 /** 卡片上直接改绑定用：场景 / 主体 / 说话人各一份候选 */
 
 const entityOptions = computed(() =>
-  registry.sortedEntities.map((e) => ({
-    label: `${e.name}${e.subjectN != null ? `（S${e.subjectN}）` : ''}${e.kind === 'speaking' ? ' · 说话' : ''}`,
-    value: e.id
-  }))
+  registry.sortedEntities
+    // 旁白只有声音，不是画面主体
+    .filter((e) => !e.voiceOnly)
+    .map((e) => ({
+      label: `${e.name}${e.subjectN != null ? `（S${e.subjectN}）` : ''}${e.kind === 'speaking' ? ' · 说话' : ''}`,
+      value: e.id
+    }))
 )
 
 const speakerOptions = computed(() =>
   registry.speakingEntities.map((e) => ({
-    label: `${e.name}${e.sx != null ? `（S${e.sx}）` : ''}`,
+    label: `${e.name}${e.voiceOnly ? '（旁白）' : e.sx != null ? `（S${e.sx}）` : ''}`,
     value: e.id
   }))
 )
@@ -149,26 +182,16 @@ async function setChunkChars(v: number) {
   await project.updateSettings({ storyChunkChars: v })
 }
 
-onMounted(() => {
-  story.value = project.current?.story ?? ''
-  void loadProjectSubjects()
-})
+onMounted(() => void loadProjectSubjects())
 
 watch(
   () => project.currentId,
   () => void loadProjectSubjects()
 )
 
-watch(
-  () => project.current?.story,
-  (v) => {
-    if (v !== undefined && v !== story.value && !story.value) story.value = v
-  }
-)
-
+/** blocks 自己会防抖落库；这里再点一次保存是把这一刻的字立刻固定下来 */
 function saveStory() {
-  if (!project.current) return
-  project.patch(project.current.id, { story: story.value })
+  void saveBlocks()
 }
 
 function guard() {
@@ -223,6 +246,12 @@ const pendingRegister = computed<EntityProposal[]>(() => {
   return out
 })
 
+/** 没登记的名字里，有多少项目母版里已有 —— 到主体登记可直接取用 */
+const pendingFromMaster = computed(() => {
+  const names = new Set(masterContext.value.map((m) => (m.name ?? '').trim()))
+  return pendingRegister.value.filter((p) => names.has(p.name.trim())).length
+})
+
 function gotoRegister() {
   requestEntityRegister(pendingRegister.value)
   emit('register')
@@ -234,68 +263,207 @@ function dismissRegister() {
 }
 
 async function generate() {
-  if (!guard()) return
-  saveStory()
-  // 拆解前重读一次母版：用户可能刚在项目页加过主体，别让模型看到旧清单
-  await loadProjectSubjects()
+  if (!guard() || refBusy.value) return
+  refBusy.value = true
   try {
+    // 落库 / 读母版也要在锁里：它们失败时若跳过 finally，按钮会一直灰着。
+    await saveBlocks()
+    // 要求是防抖落库的，拆解前先把这一刻的字固定下来
+    await saveRequirement()
+    // 拆解前重读一次母版：用户可能刚在项目页加过主体，别让模型看到旧清单
+    await loadProjectSubjects()
+    // 有段设了参考视频就要按段拆：片段必须知道自己属于哪一段，才谈得上
+    // 「本段总长 = 该段视频时长」和把视频按时间片分下去。
+    if (referenceBlocks.value.length) {
+      await generateByBlocks()
+      return
+    }
     const result = await pipeline.runStage1(
       story.value,
       registry.entities.map((e) => e.name),
       project.settings,
-      // 带上项目层母版：模型直接按名字引用，不再重复定义
-      { projectSubjects: masterContext.value }
+      // 项目层母版 + 原文下面的要求，一起进每一批拆解的提示词
+      {
+        projectSubjects: masterContext.value,
+        requirement: storyRequirement.value || undefined
+      }
     )
     // 模型顺带登记了它没见过的人：记下来，切完在右栏顶上提示「去主体登记」。
     // 片段照常落库 —— 绑不上的名字会以「未绑定」显形，总比压着片段不让人看到强。
     offers.value = result.newEntities ?? []
     await applyBeats(result.beats)
+    // 整篇拆解把拍全都换了一遍：指向旧拍的参考切片已经无人认领，留着只是素材列表垃圾
+    await clearOrphanRefClips()
   } catch (e) {
     message.error((e as Error).message)
+  } finally {
+    refPhase.value = ''
+    refBusy.value = false
   }
 }
 
 /**
- * 片段落库：片段 → 绑定 → 编号。实体登记在「主体登记」页做过，这里只做三件善后：
- *   1. 兜底取用 —— 片段引用了母版主体、本集却还没有，自动取用，
- *      否则这些片段会以「未绑定」落在 ②③ 里，看起来像模型漏了。
- *   2. 名字 → id 映射 —— 精确匹配优先；模糊匹配留痕；没命中的不绑，
- *      让它以「未绑定」显形，而不是悄悄绑到某个同名近似的人身上。
- *   3. 没绑上的名字记下来，右栏顶上给一条「去主体登记」的入口。
+ * 清掉「指向已经不存在的拍」的自动参考切片。
+ *
+ * 整篇拆解 / 重拆都会换掉拍 id，旧切片从此与任何段都对不上：它不会进合并计划，
+ * 但会一直躺在素材列表里，用户看到一堆叫「参考切片 0.00–1.20s」的孤儿。
+ * 只按 refId 是否存活来判断，绝不碰用户自己上传的素材（它们没有 refclip 标记）。
  */
-async function applyBeats(drafts: Stage1Beat[]) {
+async function clearOrphanRefClips() {
+  const dead = orphanRefClips(registry.assets, beats.ordered.map((b) => b.id))
+  for (const a of dead) await registry.removeAsset(a.id)
+}
+
+/**
+ * 参考模式：一段一段交给模型拆，再按段序拼起来。
+ *
+ * 为什么不再整篇拆：整篇分批会跨段边界，拆出来的拍分不清属于哪一个视频，
+ * 时长守恒和切片分配都无从下手。按段拆之后每一拍都带 storyBlockId。
+ * 没有文字的段直接跳过（光有视频没有剧情，模型也拆不出东西）。
+ */
+async function generateByBlocks() {
+  const names = registry.entities.map((e) => e.name)
+  const opts = {
+    projectSubjects: masterContext.value,
+    requirement: storyRequirement.value || undefined
+  }
+  const drafts: Stage1Beat[] = []
+  const blockIds: ID[] = []
+  const newEntities: EntityProposal[] = []
+  for (const [i, b] of storyBlocks.value.entries()) {
+    const body = (b.text ?? '').trim()
+    if (!body) continue
+    pipeline.progress = `按段拆解：第 ${i + 1}/${storyBlocks.value.length} 段`
+    const r = await pipeline.runStage1(body, names, project.settings, opts)
+    for (const d of r.beats) {
+      drafts.push(d)
+      blockIds.push(b.id)
+    }
+    newEntities.push(...(r.newEntities ?? []))
+  }
+  if (!drafts.length) {
+    message.warning('各段都没有文字，先写故事原文再拆解')
+    return
+  }
+  offers.value = newEntities
+  await applyBeats(drafts, blockIds)
+  await applyReferenceAlignment()
+  // 追加模式下旧拍还活着，但某些段可能整段被删了 —— 那些拍上的切片同样没人认领
+  await clearOrphanRefClips()
+}
+
+/**
+ * 对每个设了参考视频的段：
+ *   1. 该段所有拍的帧数按原权重缩放，总和严格等于 round(视频时长 × fps)；
+ *   2. 按帧数占比把视频切成连续时间片；
+ *   3. 每片录成短视频，作为对应片段「参考素材」里的 reference 视频。
+ *
+ * 录制失败不回滚拆解结果 —— 片段和帧数已经落库了，只把失败说清楚让人重传。
+ */
+async function applyReferenceAlignment() {
   const pid = project.currentId
   if (!pid) return
-  const sid = seriesId.value
-  let injected = 0
-  let synced = 0
+  const jobs: Array<{
+    blockId: ID
+    blockIndex: number
+    duration: number
+    segBeats: Beat[]
+    ranges: ClipRange[]
+  }> = []
+  const patches: Array<{ id: ID; patch: Partial<Beat> }> = []
 
-  if (sid && drafts.length) {
-    const local = new Set(registry.entities.map((e) => e.name))
-    const referenced = new Set<string>()
-    for (const d of drafts) {
-      if (d.scene) referenced.add(d.scene)
-      if (d.speaker) referenced.add(d.speaker)
-      for (const n of d.entities ?? []) if (n) referenced.add(n)
-    }
-    const missing = new Set([...referenced].filter((n) => n && !local.has(n)))
-    const masters = masterContext.value.filter((e) => missing.has(e.name))
-    if (masters.length) {
-      for (const m of masters) {
-        const r = await series.injectToEpisode(sid, m.id, pid)
-        if (r.reused) synced += 1
-        else injected += 1
+  for (const [blockIndex, b] of storyBlocks.value.entries()) {
+    const ref = referenceVideoOf(b)
+    if (!ref?.duration) continue
+    const segBeats = beats.ordered.filter((x) => x.storyBlockId === b.id)
+    if (!segBeats.length) continue
+    const target = referenceTargetFrames(ref.duration, settings.value.fps)
+    const aligned = alignFramesToTarget(
+      segBeats.map((x) => beatFrames(x, settings.value)),
+      target
+    )
+    segBeats.forEach((x, i) => {
+      patches.push({ id: x.id, patch: { estFrames: aligned[i], manualFrames: true } })
+    })
+    jobs.push({
+      blockId: b.id,
+      blockIndex,
+      duration: ref.duration,
+      segBeats,
+      ranges: timeRangesFromFrames(aligned, ref.duration)
+    })
+  }
+  if (patches.length) await beats.patchBeats(patches)
+  if (!jobs.length) {
+    const noDuration = referenceBlocks.value.filter((b) => !referenceVideoOf(b)?.duration).length
+    if (noDuration) message.warning(`${noDuration} 段参考视频测不出时长，请重新上传（建议 mp4/H.264）`)
+    return
+  }
+
+  // 只清本次要重录的这些拍上的旧切片：别的段（尤其是追加模式下保留的旧拍）还有效，
+  // 一刀全清会让它们凭空消失；指向已删除拍的孤儿切片由 clearOrphanRefClips 兜底。
+  const stale = refClipsOfBeatIds(
+    registry.assets,
+    jobs.flatMap((j) => j.segBeats.map((b) => b.id))
+  )
+  for (const a of stale) await registry.removeAsset(a.id)
+
+  const fps = settings.value.fps
+  for (const job of jobs) {
+    const ref = await referenceVideoBlobOf(job.blockId)
+    if (!ref) continue
+    refPhase.value = `正在切分第 ${job.blockIndex + 1} 段参考视频「${ref.media.name}」…`
+    try {
+      const clips = await recordVideoClips(ref.blob, job.ranges, {
+        fps,
+        onProgress: (done, total) => {
+          refPhase.value = `正在切分第 ${job.blockIndex + 1} 段参考视频：${done}/${total} 片`
+        }
+      })
+      for (let i = 0; i < Math.min(clips.length, job.segBeats.length); i++) {
+        const c = clips[i]
+        const file = new File([c.blob], refClipFileName(c.ext, i), { type: c.blob.type })
+        await registry.addBeatAsset(pid, job.segBeats[i].id, file, {
+          kind: 'material',
+          media: 'video',
+          actAs: 'reference',
+          strength: 60,
+          label: `参考切片 ${c.startSec.toFixed(2)}–${c.endSec.toFixed(2)}s`,
+          source: 'refclip'
+        })
       }
-      await registry.load(pid)
+    } catch (e) {
+      message.warning(
+        `第 ${job.blockIndex + 1} 段参考视频切分失败（${(e as Error).message}）。` +
+          '片段和时长已对齐，切片没写进去；建议换成 mp4(H.264) 后重新拆解。'
+      )
     }
   }
+  const total = jobs.reduce((n, j) => n + j.segBeats.length, 0)
+  message.success(
+    `${jobs.length} 段已按参考视频对齐时长，共 ${total} 拍 / ${referenceSeconds.value.toFixed(2)}s，切片已写入各片段参考`
+  )
+}
+
+/**
+ * 片段落库：片段 → 绑定 → 编号。实体只在这一步**绑定**，绝不新增 ——
+ * 登记入口只有一个：主体登记页。这里只做三件事：
+ *   1. 名字 → id 映射 —— 只认本集已登记的主体；项目母版里的同名主体也要先
+ *      去「主体登记」取用，不能因为拆解引用了就替人做主加进本集。
+ *   2. 精确匹配优先；模糊匹配留痕；没命中的不绑，让它以「未绑定」显形，
+ *      而不是悄悄绑到某个同名近似的人身上。
+ *   3. 没绑上的名字记下来，右栏顶上给一条「去主体登记」的入口。
+ */
+async function applyBeats(drafts: Stage1Beat[], blockIds?: ID[]) {
+  const pid = project.currentId
+  if (!pid) return
 
   const fuzzyPairs: string[] = []
   const unmatched = new Set<string>()
 
   if (drafts.length) {
-    if (appendMode.value) await beats.appendDrafts(pid, drafts)
-    else await beats.replaceAll(pid, drafts)
+    if (appendMode.value) await beats.appendDrafts(pid, drafts, undefined, blockIds)
+    else await beats.replaceAll(pid, drafts, blockIds)
 
     const resolveWith = makeEntityResolver(registry.entities, (raw, hit) => {
       fuzzyPairs.push(`${raw} → ${hit}`)
@@ -306,7 +474,10 @@ async function applyBeats(drafts: Stage1Beat[]) {
       return r.id
     }
     const mapping: Record<string, { scene?: string; entities?: string[]; speaker?: string }> = {}
-    beats.ordered.forEach((b, i) => {
+    // 追加模式下 beats.ordered 前面还压着旧片段，映射只能对准刚落库的那批，
+    // 否则会把第 1 批草稿的实体绑到旧片段上。
+    const fresh = appendMode.value ? beats.ordered.slice(-drafts.length) : beats.ordered
+    fresh.forEach((b, i) => {
       const d = drafts[i]
       if (!d) return
       mapping[b.id] = { scene: d.scene, entities: d.entities, speaker: d.speaker }
@@ -316,14 +487,11 @@ async function applyBeats(drafts: Stage1Beat[]) {
 
   // 编号依赖片段顺序，必须等片段落库后再排
   await registry.renumber(beats.beats)
-  await loadProjectSubjects()
   emit('changed')
 
   const bound = beats.ordered.filter((b) => (b.entities ?? []).length).length
   const parts: string[] = []
   if (drafts.length) parts.push(`已生成 ${drafts.length} 个片段`)
-  if (injected) parts.push(`自动取用 ${injected} 个主体`)
-  if (synced) parts.push(`同步 ${synced} 个已有副本`)
   if (drafts.length) parts.push(`绑定 ${bound} 个片段`)
   message.success(parts.join(' · ') || '已完成')
   if (fuzzyPairs.length || unmatched.size) {
@@ -490,27 +658,22 @@ async function clearAll() {
           故事原文
           <InfoTip
             :width="360"
-            text="粘贴故事 / 剧本 / 分场稿。模型会把它拆成一个个原子片段：动作、换场、台词各自独立，台词只保留纯台词本身。"
+            text="可以分多段写，每段能挂一张图和多段视频，其中一段视频可设为「参考」。按段序拼成完整原文后交给模型拆解：动作、换场、台词各自独立，台词只保留纯台词本身。设了参考视频时改为按段拆解：本段拆出的所有拍总帧数对齐该视频时长，视频按时间片切进各片段的参考素材。"
           />
         </span>
-        <n-button size="tiny" quaternary @click="saveStory">保存</n-button>
+        <n-button size="small" @click="saveStory">保存</n-button>
       </div>
 
       <!--
-        下半区整体滚动（表头留在外面不跟着滚）。
-        textarea 用 min-height 兜底而不是 min-height: 0 —— 窗口变矮时先保住它的可读高度，
-        多出来的控制区和意见框靠这一层滚动够到，不会被外层 overflow: hidden 裁掉。
+        下半区整体滚动（表头留在外面不跟着滚）。段数多了由这一层一起滚，
+        不给图文列表定死高度 —— 下面的「要求」和控制区不该被挤到看不见。
       -->
       <div class="scroll-pane" style="flex: 1; display: flex; flex-direction: column">
-      <div style="flex: 1; padding: 12px; min-height: 200px; display: flex">
-        <n-input
-          v-model:value="story"
-          type="textarea"
-          placeholder="粘贴故事 / 剧本 / 分场稿"
-          style="height: 100%"
-          :input-props="{ style: 'height:100%; font-size:13px; line-height:1.7' }"
-        />
-      </div>
+      <StoryBlocksEditor />
+
+      <!-- 要求模块：原文说「发生什么」，这里说「希望 AI 怎么处理」 -->
+      <StoryRequirementPanel />
+
       <div style="padding: 12px; border-top: 1px solid var(--line)">
         <div class="row" style="gap: 8px; margin-bottom: 10px; flex-wrap: wrap">
           <n-tag size="small" :bordered="false">
@@ -522,8 +685,20 @@ async function clearAll() {
           <n-tag size="small" :bordered="false">
             片段 {{ list.length }}
           </n-tag>
-          <n-tag v-if="storyBatches > 1" size="small" type="info" :bordered="false">
+          <n-tag v-if="storyBatches > 1 && !referenceBlocks.length" size="small" type="info" :bordered="false">
             分 {{ storyBatches }} 批
+          </n-tag>
+          <n-tag
+            v-if="referenceBlocks.length"
+            size="small"
+            type="warning"
+            :bordered="false"
+            title="按段拆解：每段拆出的片段总长对齐该段参考视频，视频按时间片切进各片段参考"
+          >
+            ★ 参考 {{ referenceBlocks.length }} 段 / {{ referenceSeconds.toFixed(1) }}s
+          </n-tag>
+          <n-tag v-if="storyRequirement" size="small" type="warning" :bordered="false" title="拆解时会带上「要求」模块里的内容">
+            带要求
           </n-tag>
         </div>
 
@@ -556,19 +731,20 @@ async function clearAll() {
         <n-button
           block
           type="primary"
-          :loading="pipeline.running"
-          :disabled="!provider.ready"
+          :loading="pipeline.running || refBusy"
+          :disabled="!provider.ready || refBusy"
           @click="generate"
         >
           拆解分镜
         </n-button>
         <div v-if="pipeline.running" class="sp-run">{{ pipeline.progress }}</div>
-        <div v-else class="sp-act-tip">
+        <div v-if="refPhase" class="sp-run">{{ refPhase }}</div>
+        <div v-else-if="!pipeline.running" class="sp-act-tip">
           {{
             !registry.entities.length
               ? '本集还没有登记主体：先在「主体登记」左边第 1 步拆分主体，否则片段落库后全是未绑定'
               : `本集 ${registry.entities.length} 个主体可引用${
-                  seriesId && masterContext.length ? `，项目母版还有 ${masterContext.length} 个可穿梭` : ''
+                  seriesId && masterContext.length ? `，项目母版还有 ${masterContext.length} 个待取用` : ''
                 }`
           }}
           <button class="sp-goto" @click="emit('register')">主体登记 →</button>
@@ -656,10 +832,13 @@ async function clearAll() {
         <!--
           拆解引用的名字没登记上：给一条直达入口，别让人自己去原文里找是哪几个。
           带过去的候选既包括模型提到的新实体（有类型），也包括纯属对不上号的名字。
+          这里只提示，不代登记 —— 主体只从主体登记页加，两边各养一套迟早口径不一。
         -->
         <div v-if="pendingRegister.length" class="sp-miss">
           <span class="sp-miss-t">
-            {{ pendingRegister.length }} 个实体还没登记，对应片段现在是未绑定
+            {{ pendingRegister.length }} 个实体还没登记{{
+              pendingFromMaster ? `（其中 ${pendingFromMaster} 个项目母版里已有，可直接取用）` : ''
+            }}，对应片段现在是未绑定
           </span>
           <span class="sp-miss-l">
             {{ pendingRegister.slice(0, 6).map((p) => p.name).join('、') }}{{ pendingRegister.length > 6 ? '…' : '' }}

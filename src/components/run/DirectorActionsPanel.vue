@@ -24,6 +24,7 @@ import { useDirectorStore } from '@/stores/director'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
 import { directorNodeId, resolveWorkflowName } from '@/domain/run'
+import { resolveConfigBase } from '@/domain/comfyServer'
 import { comfySegmentClipUrl } from '@/core/comfy'
 import type { DirectorAction } from '@/domain/director'
 
@@ -32,7 +33,7 @@ const run = useRunStore()
 const workflow = useWorkflowStore()
 const message = useMessage()
 
-const baseUrl = computed(() => run.active?.baseUrl ?? '')
+const baseUrl = computed(() => resolveConfigBase(run.active, run.servers))
 const api = computed(() => workflow.active?.api ?? null)
 const nodeId = computed(() => directorNodeId(api.value) ?? '')
 const workflowName = computed(() =>

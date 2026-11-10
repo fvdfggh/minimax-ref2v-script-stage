@@ -15,8 +15,6 @@ import {
   NInput,
   NInputNumber,
   NModal,
-  NRadioButton,
-  NRadioGroup,
   NSelect,
   NSwitch,
   NTag,
@@ -47,6 +45,7 @@ import {
   type RunConfig,
   type SecondStage
 } from '@/domain/run'
+import { resolveConfigBase } from '@/domain/comfyServer'
 
 const run = useRunStore()
 const workflow = useWorkflowStore()
@@ -56,13 +55,17 @@ const showRenaming = ref(false)
 const renameTo = ref('')
 
 /**
- * 高级参数开关（二级采样 + 导演台其余参数）。
+ * 两个折叠开关，刻意分开。
  *
- * 这两块加起来二十多个控件，但多数跑都不动 —— 默认折叠，首屏只留
- * 采样 / 画布 / 选卡三块。注意别按"节点分组"去拆，这是**按改动频率**分的：
- * 二级采样属于高级（大部分跑不开），选卡属于常用（换个卡数就变）。
+ * 以前二采和「导演台其余参数」共用一个 `advancedOpen`：点开二采，导演台那
+ * 二十多个旋钮也跟着铺开；收起来又一起收，两边互相牵连。
+ *
+ * ★ 2026-11-06：二采默认**展开**。它虽然叫"高级"，但「跑不跑二采 / 跑到哪一档」
+ *   是每次出片都要确认的决策，藏在折叠里等于没有 —— 用户反馈"运行 tab 没有
+ *   二采参数"就是找不到它。导演台其余参数仍默认折叠（那才是真的多数跑不动）。
  */
-const advancedOpen = ref(false)
+const secondOpen = ref(true)
+const directorOpen = ref(false)
 
 /** 左栏搜索 —— 十几条同名配置时唯一的定位手段 */
 const cfgKeyword = ref('')
@@ -111,6 +114,9 @@ function set(key: keyof RunConfig, value: unknown) {
   run.patch(cfg.value.id, { [key]: value } as Partial<RunConfig>)
 }
 
+/** 这条配置实际会打到哪台：清单优先，老配置按自己的 baseUrl */
+const effectiveBase = computed(() => resolveConfigBase(cfg.value, run.servers))
+
 /** 二采三态：改档位时把两个老布尔一起写一致（老配置里可能只有它们） */
 /** 二采采样器候选：第一个固定是「跟随一采」（空串 = 交给节点自己决定） */
 const secondSamplerOptions = [
@@ -119,6 +125,8 @@ const secondSamplerOptions = [
 ]
 
 const stageValue = computed(() => secondStageOf(cfg.value))
+/** 档位是「多候选取一个」的选项，统一走下拉选择器（原来是并排按钮组） */
+const stageOptions = SECOND_STAGE_OPTIONS.map((o) => ({ label: o.label, value: o.value }))
 function patchStage(stage: SecondStage) {
   if (!cfg.value) return
   run.patch(cfg.value.id, {
@@ -134,20 +142,20 @@ function patchStage(stage: SecondStage) {
 // 顶栏那个状态灯读的就是这次的结果。
 
 onMounted(() => {
-  if (cfg.value) void run.probe(cfg.value.baseUrl)
+  if (cfg.value) void run.probe(effectiveBase.value)
   void loadGpus()
-  if (cfg.value?.baseUrl) void director.loadSpec(cfg.value.baseUrl, directorClassType.value)
+  if (effectiveBase.value) void director.loadSpec(effectiveBase.value, directorClassType.value)
 })
 
 watch(
   () => cfg.value?.id,
   () => {
-    if (cfg.value) void run.probe(cfg.value.baseUrl)
+    if (cfg.value) void run.probe(effectiveBase.value)
   }
 )
 
 watch(
-  () => cfg.value?.baseUrl,
+  () => effectiveBase.value,
   (url) => {
     void loadGpus()
     if (url) void director.loadSpec(url, directorClassType.value)
@@ -248,7 +256,7 @@ async function loadGpus() {
   gpuLoading.value = true
   gpuError.value = ''
   try {
-    gpuSnap.value = await comfyGpus(cfg.value?.baseUrl ?? '')
+    gpuSnap.value = await comfyGpus(effectiveBase.value)
   } catch (err) {
     gpuError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -304,6 +312,41 @@ function pickOnly(index: number) {
 function pickAllVisible() {
   const n = comfyVisible.value ?? machineGpus.value.length
   set('cards', formatCardList(Array.from({ length: n }, (_, i) => i)))
+}
+
+/**
+ * 选卡选择器（可搜索、可手填）。
+ *
+ * 芯片适合「看一眼这台机器有几张卡、顺手点两下」，但候选一多、或者配置里
+ * 要写本机此刻读不到的卡号，就得有个能搜、能直接敲卡号的选择器。
+ * ★ 它不是第二份状态：value 从 `cfg.cards` 读、写回也只写 `cfg.cards`，
+ *   和上面的芯片/快捷按钮同一个真相源，所以不会出现两套 UI 互相覆盖。
+ */
+const cardSelectValue = computed<string[]>(() => selectedCards.value.map(String))
+const cardSelectOptions = computed(() => {
+  const rows = new Map<number, { label: string; value: string; disabled: boolean }>()
+  for (const g of cardRows.value) {
+    const bits = [`卡 ${g.index}`, g.name || 'GPU']
+    if (g.memoryTotal) bits.push(`${(g.memoryTotal / 1024).toFixed(0)}G`)
+    if (g.util != null) bits.push(`${g.util}%`)
+    rows.set(g.index, {
+      label: bits.join(' · '),
+      value: String(g.index),
+      disabled: cardDisabled.value.has(g.index)
+    })
+  }
+  // 历史配置里选过的卡，本机这会儿读不到也要留在框里，否则一聚焦就被悄悄丢掉
+  for (const n of selectedCards.value) {
+    if (!rows.has(n)) {
+      rows.set(n, { label: `卡 ${n}（本机未读到）`, value: String(n), disabled: false })
+    }
+  }
+  return [...rows.values()].sort((a, b) => Number(a.value) - Number(b.value))
+})
+
+/** n-select multiple + tag：手填的也是字符串，统一走 parseCardList 提数字 */
+function onCardSelect(vals: string[] | null) {
+  set('cards', formatCardList(parseCardList(vals ?? [])))
 }
 
 /** 照抄到剪贴板的重启命令 —— 选卡要生效必须让 ComfyUI 看见这些卡 */
@@ -618,6 +661,75 @@ function isOverridden(spec: DirectorInputSpec): boolean {
           </div>
         </section>
 
+        <!-- 二采（默认展开：跑不跑二采是每次出片都要确认的决策） -->
+        <section class="panel">
+          <div class="fold-head adv" @click="secondOpen = !secondOpen">
+            <div class="row" style="gap: 8px; min-width: 0">
+              <span class="fold-caret" :class="{ open: secondOpen }">▶</span>
+              <span>二级采样</span>
+              <span class="adv-tag">高级</span>
+            </div>
+            <span class="fold-summary">
+              {{ hasUpscale ? '图中已接放大节点' : '图中没有放大节点' }}
+            </span>
+          </div>
+          <div v-if="secondOpen" class="panel-body form">
+            <div class="f">
+              <span class="f-label">跑到哪一档</span>
+              <n-select
+                :value="stageValue"
+                :options="stageOptions"
+                size="small"
+                @update:value="(v: SecondStage) => patchStage(v)"
+              />
+            </div>
+            <label class="f">
+              <span class="f-label">二采模型口</span>
+              <n-select
+                :value="cfg.secondRunModel"
+                :options="RUN_MODEL_CHOICES.map((s) => ({ label: s, value: s }))"
+                size="small"
+                @update:value="(v: string) => set('secondRunModel', v)"
+              />
+            </label>
+            <label class="f">
+              <span class="f-label">二采种子</span>
+              <n-input-number
+                :value="cfg.secondSeed"
+                size="small"
+                :min="0"
+                :step="1"
+                @update:value="(v: number | null) => set('secondSeed', v ?? SECOND_SEED_FIXED)"
+              />
+            </label>
+            <label class="f">
+              <span class="f-label">二采采样器</span>
+              <n-select
+                :value="cfg.secondSampler"
+                :options="secondSamplerOptions"
+                size="small"
+                @update:value="(v: string) => set('secondSampler', v)"
+              />
+            </label>
+            <label class="f">
+              <span class="f-label">二采 sigmas</span>
+              <n-input
+                :value="cfg.secondSigmas"
+                size="small"
+                placeholder="留空 = 用图上接线；例：0.85, 0.5"
+                @update:value="(v: string) => set('secondSigmas', v)"
+              />
+            </label>
+            <div class="f-hint" style="display: flex; align-items: center; gap: 4px">
+              三档 = 节点上三条不同的路径
+              <InfoTip
+                :width="420"
+                text="「仅一采」不碰二采；「一采+二采」同一次里连着跑，一采只采样不解码、二采拿它的 latent 出片（节点侧 second_only）；「仅二采」不跑一采，直接把磁盘上已有的一采缓存 latent 放大重采样（节点侧靠时间线的 secondSample）。&#10;二采的分辨率与 sigmas 在交付页那一组里改。"
+              />
+            </div>
+          </div>
+        </section>
+
         <!-- 多卡 -->
         <section class="panel">
           <div class="panel-head">
@@ -678,10 +790,24 @@ function isOverridden(spec: DirectorInputSpec): boolean {
               </div>
 
               <!--
-                以前这里有第三套选卡 UI：一个可搜索、可手填的 n-select。
-                芯片已经能表达任意子集（点选/双击单选），下拉只是同一件事的
-                另一种说法，还和上面的芯片打架 —— 删掉，只留芯片。
+                第三套选卡 UI：可搜索、可手填的选择器。以前因为"和芯片各存一份值"
+                打架被删过；现在它和芯片共用 cfg.cards 这一个真相源，只是同一份
+                值的另一种入口 —— 选项类控件该是选择器，芯片留下当快捷方式。
               -->
+              <label class="f">
+                <span class="f-label">选卡（可搜索 / 手填卡号）</span>
+                <n-select
+                  :value="cardSelectValue"
+                  :options="cardSelectOptions"
+                  multiple
+                  filterable
+                  tag
+                  clearable
+                  size="small"
+                  placeholder="选卡：可搜索，也可直接敲卡号"
+                  @update:value="onCardSelect"
+                />
+              </label>
             </div>
             <label class="f">
               <span class="f-label">切分覆盖</span>
@@ -705,83 +831,12 @@ function isOverridden(spec: DirectorInputSpec): boolean {
           </div>
         </section>
 
-        <!-- 二采（高级，默认折叠） -->
-        <section class="panel">
-          <div class="fold-head adv" @click="advancedOpen = !advancedOpen">
-            <div class="row" style="gap: 8px; min-width: 0">
-              <span class="fold-caret" :class="{ open: advancedOpen }">▶</span>
-              <span>二级采样</span>
-              <span class="adv-tag">高级</span>
-            </div>
-            <span class="fold-summary">
-              {{ hasUpscale ? '图中已接放大节点' : '图中没有放大节点' }}
-            </span>
-          </div>
-          <div v-if="advancedOpen" class="panel-body form">
-            <div class="f">
-              <span class="f-label">跑到哪一档</span>
-              <n-radio-group
-                size="small"
-                :value="stageValue"
-                @update:value="(v: SecondStage) => patchStage(v)"
-              >
-                <n-radio-button v-for="o in SECOND_STAGE_OPTIONS" :key="o.value" :value="o.value">
-                  {{ o.label }}
-                </n-radio-button>
-              </n-radio-group>
-            </div>
-            <label class="f">
-              <span class="f-label">二采模型口</span>
-              <n-select
-                :value="cfg.secondRunModel"
-                :options="RUN_MODEL_CHOICES.map((s) => ({ label: s, value: s }))"
-                size="small"
-                @update:value="(v: string) => set('secondRunModel', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">二采种子</span>
-              <n-input-number
-                :value="cfg.secondSeed"
-                size="small"
-                :min="0"
-                :step="1"
-                @update:value="(v: number | null) => set('secondSeed', v ?? SECOND_SEED_FIXED)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">二采采样器</span>
-              <n-select
-                :value="cfg.secondSampler"
-                :options="secondSamplerOptions"
-                size="small"
-                @update:value="(v: string) => set('secondSampler', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">二采 sigmas</span>
-              <n-input
-                :value="cfg.secondSigmas"
-                size="small"
-                placeholder="留空 = 用图上接线；例：0.85, 0.5"
-                @update:value="(v: string) => set('secondSigmas', v)"
-              />
-            </label>
-            <div class="f-hint" style="display: flex; align-items: center; gap: 4px">
-              三档 = 节点上三条不同的路径
-              <InfoTip
-                :width="420"
-                text="「仅一采」不碰二采；「一采+二采」同一次里连着跑，一采只采样不解码、二采拿它的 latent 出片（节点侧 second_only）；「仅二采」不跑一采，直接把磁盘上已有的一采缓存 latent 放大重采样（节点侧靠时间线的 secondSample）。&#10;二采的分辨率与 sigmas 在交付页那一组里改。"
-              />
-            </div>
-          </div>
-        </section>
 
         <!-- 导演台其余参数（高级，默认折叠） -->
         <section class="panel">
-          <div class="fold-head adv" @click="advancedOpen = !advancedOpen">
+          <div class="fold-head adv" @click="directorOpen = !directorOpen">
             <div class="row" style="gap: 8px; min-width: 0">
-              <span class="fold-caret" :class="{ open: advancedOpen }">▶</span>
+              <span class="fold-caret" :class="{ open: directorOpen }">▶</span>
               <span>导演台其余参数</span>
               <span class="adv-tag">高级</span>
             </div>
@@ -793,7 +848,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
               <template v-else-if="director.specError">{{ director.specError }}</template>
             </span>
           </div>
-          <div v-if="advancedOpen" class="panel-body form">
+          <div v-if="directorOpen" class="panel-body form">
             <div v-if="extraKnobs.length" class="f" style="grid-column: 1 / -1">
               <n-input
                 v-model:value="extraFilter"

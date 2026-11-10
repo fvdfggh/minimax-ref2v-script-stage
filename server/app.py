@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import re
@@ -32,7 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from store import COLLECTIONS, Workspace, WorkspaceError  # noqa: E402
 import auth as auth_service  # noqa: E402
-import imagegen as image_service  # noqa: E402
+import hubwatch  # noqa: E402
+import runwatch  # noqa: E402
 import sheet as sheet_service  # noqa: E402
 import voice as voice_service  # noqa: E402
 
@@ -123,10 +123,19 @@ class ApiError(Exception):
         self.message = message
 
 
+#: JSON 请求体上限。素材/视频走 `_raw_body`（另有 512MB 上限），这里只服务
+#: 「改几行 JSON」这类请求 —— 正常最大的是整份项目导入，几十兆足够。
+#: 不设限的话，一个 Content-Length: 9999999999 的请求就能把后端内存顶爆
+#: （rfile.read 会一直分配到长度为止）。
+_JSON_LIMIT = 64 * 1024 * 1024
+
+
 def _json_body(handler: BaseHTTPRequestHandler) -> dict:
     length = int(handler.headers.get("Content-Length") or 0)
     if length <= 0:
         return {}
+    if length > _JSON_LIMIT:
+        raise ApiError(413, "请求体过大")
     raw = handler.rfile.read(length)
     try:
         return json.loads(raw.decode("utf-8"))
@@ -204,13 +213,67 @@ _COMFY_TIMEOUT = 30.0
 
 # ★ 本机设了 HTTPS_PROXY=127.0.0.1:60155，urllib 默认会读环境变量，
 #   把 127.0.0.1 的请求也送去代理 → 502。这里显式挂一个空代理的 opener。
-_COMFY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+#   本机服务（ComfyUI / 聚合模型）一律走它；名字不叫 comfy 是因为两边共用。
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _blocked_target(host: str) -> str | None:
+    """这个主机名/地址是不是"绝对不该由后端替用户去访问"的。返回原因或 None。
+
+    为什么只挡这几类而不是一刀切只准回环：ComfyUI 可能就在隔壁工位那台机器上
+    （局域网），一刀切会把正常用法也禁掉。真正的风险是**链路本地地址** ——
+    云主机的元数据服务（169.254.169.254）就在那儿，一个带鉴权的用户可以让
+    后端去取它并把内容原样返回，凭据就到手了。0.0.0.0/组播/保留地址同理，
+    没有任何合法的 ComfyUI 会挂在上面。
+    """
+    import ipaddress
+    import socket
+
+    name = (host or "").strip().strip("[]").lower()
+    if not name:
+        return "地址里没有主机名"
+
+    def verdict(ip: ipaddress._BaseAddress) -> str | None:
+        # 回环优先放行：::1 在 ipaddress 里同时被标成 reserved（::/8 整段保留），
+        # 先判 reserved 会把 localhost 一起毙掉 —— 而那正是最常用的地址。
+        if ip.is_loopback:
+            return None
+        if ip.is_link_local:
+            return "链路本地地址（云主机元数据服务在这段，禁止访问）"
+        if ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            return "保留/组播/未指定地址"
+        return None
+
+    # 字面量 IP 直接判；域名先解析 —— 否则 `evil.example.com` 指到
+    # 169.254.169.254 就绕过去了。
+    try:
+        return verdict(ipaddress.ip_address(name))
+    except ValueError:
+        pass
+
+    try:
+        infos = socket.getaddrinfo(name, None)
+    except OSError:
+        # 解析不了：让后面的连接去报错，别把它当成安全结论
+        return None
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
+        except ValueError:
+            continue
+        reason = verdict(ip)
+        if reason:
+            return f"{name} 解析到 {ip}：{reason}"
+    return None
 
 
 def comfy_base(raw: str) -> str:
     base = (raw or DEFAULT_COMFY).strip().rstrip("/")
     if not base.lower().startswith(("http://", "https://")):
         base = "http://" + base
+    reason = _blocked_target(urlparse(base).hostname or "")
+    if reason:
+        raise ApiError(400, f"不接受这个 ComfyUI 地址：{reason}")
     return base
 
 
@@ -223,10 +286,15 @@ def comfy_call(
     raw: bytes | None = None,
     content_type: str | None = None,
     timeout: float = _COMFY_TIMEOUT,
+    label: str = "ComfyUI",
 ) -> tuple[int, str, bytes]:
-    """转发一次请求到 ComfyUI，返回 `(status, content_type, payload)`。
+    """转发一次本机服务请求，返回 `(status, content_type, payload)`。
 
-    HTTPError 不是异常场景 —— ComfyUI 用它报"队列已满""节点校验失败"，
+    ComfyUI 和聚合模型服务共用这个出口，`label` 只改错误里那句人话 ——
+    以前不管打到谁都写「连不上 ComfyUI」，把 8790 卡在装模型的故障
+    误导成「ComfyUI 没起」。
+
+    HTTPError 不是异常场景 —— 对面用它报"队列已满""节点校验失败"，
     状态码和响应体都要原样带回给前端，否则用户只看到一句 502。
     """
     url = comfy_base(base) + (path if path.startswith(("/")) else "/" + path)
@@ -241,7 +309,7 @@ def comfy_call(
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
     try:
-        with _COMFY_OPENER.open(req, timeout=timeout) as resp:
+        with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.headers.get("Content-Type", "application/octet-stream"), resp.read()
     except urllib.error.HTTPError as exc:
         ct = ""
@@ -256,8 +324,38 @@ def comfy_call(
             payload = b""
         return exc.code, ct or "application/json", payload
     except Exception as exc:  # noqa: BLE001
-        # URL cannot be reached / DNS / timeout —— 这些都归到 502，前端据此提示"ComfyUI 没起"
-        raise ApiError(502, f"连不上 ComfyUI（{url}）：{type(exc).__name__}: {exc}") from exc
+        reason = getattr(exc, "reason", None)
+        timed_out = (
+            isinstance(exc, TimeoutError)
+            or isinstance(reason, TimeoutError)
+            or "timed out" in str(exc).lower()
+        )
+        if timed_out:
+            # 读超时 ≠ 连不上：服务在线，只是这一跑没在时限内回来。
+            # 说清楚「还在执行 / 多半卡在装模型」，比让人去检查网线有用。
+            raise ApiError(
+                504,
+                f"{label} 等了 {timeout:.0f}s 没返回（{url}）：请求可能仍在执行，"
+                "多半卡在装模型或 worker 没响应。先查 /v1/status，不是网络断开",
+            ) from exc
+        raise ApiError(502, f"连不上 {label}（{url}）：{type(exc).__name__}: {exc}") from exc
+
+
+def hub_call(
+    base: str,
+    method: str,
+    path: str,
+    *,
+    body: Any = None,
+    raw: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = _COMFY_TIMEOUT,
+) -> tuple[int, str, bytes]:
+    """聚合模型队列专用出口：报错要说「聚合模型服务」，不要冒充 ComfyUI。"""
+    return comfy_call(
+        base, method, path, body=body, raw=raw,
+        content_type=content_type, timeout=timeout, label="聚合模型服务",
+    )
 
 
 def _comfy_json_result(status: int, ct: str, payload: bytes) -> dict:
@@ -268,6 +366,70 @@ def _comfy_json_result(status: int, ct: str, payload: bytes) -> dict:
     except (json.JSONDecodeError, ValueError):
         pass
     return out
+
+
+# ------------------------------ 聚合模型服务：模型列表 ------------------------------
+
+#: 只代理回环地址。前端会把 baseUrl 一起带上来（会话 Key 不落盘，后端查不到），
+#: 所以这里必须自己把关：不然任何登录用户都能拿这个接口去探内网 / 任意端口。
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def hub_root(raw: str) -> str:
+    """把供应商的 baseUrl 归一成聚合服务的根（`…/v1`），不是回环地址就拒绝。"""
+    base = (raw or "").strip().rstrip("/")
+    if not base.lower().startswith(("http://", "https://")):
+        base = "http://" + base
+    parsed = urlparse(base)
+    if (parsed.hostname or "").lower() not in _LOCAL_HOSTS:
+        raise ApiError(400, "只代理本机聚合服务：这个地址不是回环地址")
+    root = re.match(r"^.*?/v\d+", parsed.path or "")
+    return f"{parsed.scheme}://{parsed.netloc}{root.group(0) if root else '/v1'}"
+
+
+def hub_list_models(raw_base: str, api_key: str = "") -> dict:
+    """`GET {root}/models` 由后端发。
+
+    为什么不让浏览器直连：聚合服务和其余几条队列走的是同一个出口，
+    浏览器直连会被 CORS / 本机代理挡；模型列表和真正的调用还必须对得上，
+    否则用户在下拉里选得出一个发不出去的模型。
+    """
+    root = hub_root(raw_base)
+    url = root + "/models"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with _LOCAL_OPENER.open(req, timeout=20) as resp:
+            payload = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001
+            detail = ""
+        raise ApiError(502, f"聚合服务回 {exc.code}{('：' + detail) if detail else ''}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ApiError(502, f"连不上聚合服务（{root}）：{type(exc).__name__}: {exc}") from exc
+
+    try:
+        data = json.loads(payload.decode("utf-8", "replace")) if payload else {}
+    except ValueError as exc:
+        raise ApiError(502, "聚合服务返回的不是 JSON") from exc
+
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list) and isinstance(data, dict):
+        rows = data.get("models")
+    models: list[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, str):
+            models.append(row)
+        elif isinstance(row, dict):
+            mid = row.get("id") or row.get("name")
+            if mid:
+                models.append(str(mid))
+    return {"models": models}
 
 
 # ------------------------------ 成片留档 ------------------------------
@@ -294,11 +456,12 @@ def download_comfy_media(url: str, target: Path) -> int:
     留在目录里被当成"已经留好了"。这里先写 `.part`，完整收完才 `os.replace`，
     中途失败就把临时文件删掉 —— 留档这件事不能有"看起来有"的中间态。
     """
+    target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".part")
     req = urllib.request.Request(url, method="GET")
     total = 0
     try:
-        with _COMFY_OPENER.open(req, timeout=180) as resp, open(tmp, "wb") as fh:
+        with _LOCAL_OPENER.open(req, timeout=180) as resp, open(tmp, "wb") as fh:
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:
@@ -315,137 +478,6 @@ def download_comfy_media(url: str, target: Path) -> int:
         except OSError:
             pass
         raise
-
-
-# ------------------------------ 运行前服务（ModelHub） ------------------------------
-
-#: 运行前服务。它把生图/图片编辑/语音设计/合成/文本生成收在一张卡上按需加载，
-#: 剧本台只当客户端 —— 谁来服务、要不要先卸别人，都由它决定。
-HUB_URL = os.environ.get("SCRIPTSTAGE_HUB", "http://127.0.0.1:8790").rstrip("/")
-_HUB_STATE: dict[str, Any] = {"at": 0.0, "on": False}
-
-
-def hub_online(ttl: float = 5.0) -> bool:
-    """探一下 ModelHub 活没活。缓存 5 秒：一次页面刷新会打十几个生图请求。"""
-    import time
-
-    now = time.time()
-    if now - float(_HUB_STATE.get("at") or 0) >= ttl:
-        ok = False
-        try:
-            with _COMFY_OPENER.open(HUB_URL + "/health", timeout=1.5) as resp:
-                ok = resp.status == 200
-        except Exception:  # noqa: BLE001
-            ok = False
-        _HUB_STATE.update({"at": now, "on": ok})
-    return bool(_HUB_STATE.get("on"))
-
-
-def image_via_hub() -> bool:
-    """生图/图片编辑是否交给运行前服务。
-
-    配置里 ``imageEngine: "direct"`` 可以退回直连 ComfyUI（排查用）；
-    默认交给 hub —— 这样运行前只占一张卡，运行阶段那三张才腾得出来。
-    """
-    if str(load_config().get("imageEngine") or "").lower() == "direct":
-        return False
-    return hub_online()
-
-
-def hub_call(path: str, payload: dict, *, timeout: float = 300.0) -> dict:
-    """POST 一次 /v1/*。HTTPError 里的 detail 原样带出来 —— 那才是原因。"""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        HUB_URL + path, data=body, headers={"Content-Type": "application/json"}, method="POST"
-    )
-    try:
-        with _COMFY_OPENER.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read()[:600].decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            detail = ""
-        raise ApiError(400, f"运行前服务拒绝（HTTP {exc.code}）：{detail or '（无内容）'}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise ApiError(
-            502, f"连不上运行前服务（{HUB_URL}）：{type(exc).__name__}: {exc}"
-        ) from exc
-
-
-def hub_image_input(ws, body: dict) -> dict:
-    """把前端的生图请求翻成 ModelHub 的入参。
-
-    参考图有两种来源，到了 hub 那边都变成 `images`（base64）：
-      * `{projectId, fileName}` —— 后端从数据目录直接读，省一趟浏览器；
-      * `{name, data}` —— 浏览器里刚截的、还没落库的临时图。
-    已经是 ComfyUI 文件名的字符串原样当 `refs` 传：hub 的托管实例和运行阶段那份
-    用同一个 input 目录，文件名通用。
-    """
-    refs: list[str] = []
-    images: list[str] = []
-    for ref in body.get("refs") or []:
-        if isinstance(ref, str):
-            name = ref.strip()
-            if name:
-                refs.append(name)
-            continue
-        if not isinstance(ref, dict):
-            raise ApiError(400, "参考图格式不对")
-        project_id = str(ref.get("projectId") or "").strip()
-        file_name = str(ref.get("fileName") or "").strip()
-        if project_id and file_name:
-            try:
-                path = ws.asset_path(project_id, file_name)
-            except Exception as exc:  # noqa: BLE001
-                raise ApiError(400, f"找不到参考图：{exc}") from exc
-            if not path.is_file():
-                raise ApiError(400, f"参考图文件不在了：{path.name}")
-            images.append(base64.b64encode(path.read_bytes()).decode("ascii"))
-            continue
-        data = str(ref.get("data") or "")
-        if data.strip().lower().startswith("data:") and "," in data:
-            data = data.split(",", 1)[1]
-        if not data:
-            raise ApiError(400, "参考图既没有 projectId/fileName，也没有 data")
-        images.append(data)
-
-    payload: dict[str, Any] = {
-        "prompt": str(body.get("prompt") or ""),
-        "negative": body.get("negative"),
-        "width": body.get("width"),
-        "height": body.get("height"),
-        "seed": body.get("seed"),
-        "steps": body.get("steps"),
-        "cfg": body.get("cfg"),
-        "workflow": body.get("workflow"),
-        "waitSec": body.get("waitSec"),
-    }
-    if refs:
-        payload["refs"] = refs
-    if images:
-        payload["images"] = images
-    return payload
-
-
-def hub_image_result(out: dict, prompt: str = "") -> dict:
-    """把 /v1/run 的返回摊成前端 comfyImageRun 认识的样子。"""
-    meta = out.get("meta") or {}
-    seconds = meta.get("seconds")
-    if seconds in (None, ""):
-        seconds = round(float(out.get("ms") or 0) / 1000.0, 2)
-    return {
-        "image": out.get("data") or "",
-        "mime": out.get("mime") or "image/png",
-        "promptId": str(meta.get("promptId") or ""),
-        "seconds": seconds,
-        "filename": "",
-        "report": meta.get("report") or {},
-        "engine": "modelhub",
-        "model": out.get("model"),
-        "prompt": prompt,
-    }
 
 
 # ------------------------------ 本机目录扫描 ------------------------------
@@ -487,72 +519,6 @@ def guess_comfy_root() -> str:
     return ""
 
 
-#: 参考图上传缓存：(base, 绝对路径) → (mtime+size, ComfyUI 里的文件名)。
-#: 同一张主体图在批量出图里会被反复引用，不缓存就是每张都重传一遍。
-_REF_CACHE: dict[str, tuple[str, str]] = {}
-
-
-def resolve_comfy_ref(ws, base: str, ref: Any) -> str:
-    """把一条「参考图」变成 ComfyUI input 目录里的文件名。
-
-    认三种写法：
-      "already.png"                     —— 已经是 ComfyUI 里的文件名，原样用；
-      {"projectId","fileName"}          —— 项目素材，后端直接从数据目录读，省一趟 base64；
-      {"name","data"(base64)}           —— 临时图（浏览器里刚截的、还没落库的）。
-    """
-    if isinstance(ref, str):
-        name = ref.strip()
-        if not name:
-            raise image_service.ImageGenError("参考图名字是空的")
-        return name
-    if not isinstance(ref, dict):
-        raise image_service.ImageGenError("参考图格式不对")
-
-    project_id = str(ref.get("projectId") or "").strip()
-    file_name = str(ref.get("fileName") or "").strip()
-    if project_id and file_name:
-        try:
-            path = ws.asset_path(project_id, file_name)
-        except Exception as exc:  # noqa: BLE001
-            raise image_service.ImageGenError(f"找不到参考图：{exc}") from exc
-        if not path.is_file():
-            raise image_service.ImageGenError(f"参考图文件不在了：{path.name}")
-        st = path.stat()
-        stamp = f"{int(st.st_mtime)}:{st.st_size}"
-        key = f"{base}|{path}"
-        hit = _REF_CACHE.get(key)
-        if hit and hit[0] == stamp:
-            return hit[1]
-        name = image_service.upload_image(
-            base, name=f"ref_{project_id[-6:]}_{path.name}", data=path.read_bytes()
-        )
-        _REF_CACHE[key] = (stamp, name)
-        return name
-
-    data = str(ref.get("data") or "")
-    if data:
-        if "," in data and data.strip().lower().startswith("data:"):
-            data = data.split(",", 1)[1]
-        try:
-            raw_bytes = base64.b64decode(data, validate=False)
-        except Exception as exc:  # noqa: BLE001
-            raise image_service.ImageGenError(f"参考图不是合法 base64：{exc}") from exc
-        return image_service.upload_image(
-            base, name=str(ref.get("name") or "ref.png"), data=raw_bytes
-        )
-
-    raise image_service.ImageGenError("参考图既没有 projectId/fileName，也没有 data")
-
-
-def resolve_refs(ws, base: str, refs: Any) -> list[str]:
-    """一次解析一组参考图。坏了就整体报错 —— 少传一张脸比报错难查得多。"""
-    if not refs:
-        return []
-    if not isinstance(refs, list):
-        raise image_service.ImageGenError("refs 必须是数组")
-    return [resolve_comfy_ref(ws, base, item) for item in refs]
-
-
 def _safe_under(root: Path, target: Path) -> bool:
     """target 必须在 root 之内 —— 这个接口会读盘上的任意 json，不能让人传绝对路径。"""
     try:
@@ -580,6 +546,7 @@ def local_models(root_raw: str) -> dict:
 
     mdir = root / "models"
     dirs: dict[str, list[str]] = {}
+    seen: dict[str, set[str]] = {}
     if mdir.is_dir():
         for child in sorted(mdir.iterdir()):
             if not child.is_dir():
@@ -588,10 +555,17 @@ def local_models(root_raw: str) -> dict:
             if not kind:
                 continue
             bucket = dirs.setdefault(kind, [])
+            names = seen.setdefault(kind, set())
             for f in sorted(child.rglob("*")):
                 if f.is_file() and f.suffix.lower() in MODEL_EXTS:
-                    # 相对 models/ 的路径，节点里填的就是这种（含子目录）
-                    bucket.append(str(f.relative_to(mdir)).replace("\\", "/"))
+                    # ComfyUI 的 Combo 值相对的是**类别目录**（models/vae/），不是
+                    # models/ 根：填 "vae/xxx.safetensors" 节点会找不到文件。
+                    # 真正的子目录要留着（"sub/xxx.safetensors" 才是合法值）。
+                    name = f.relative_to(child).as_posix()
+                    # clip / text_encoders 等多个目录归同一类别，同名文件只留一份
+                    if name not in names:
+                        names.add(name)
+                        bucket.append(name)
 
     return {
         "ok": True,
@@ -805,6 +779,132 @@ def cached_node_scan(root_raw: str) -> dict:
 # ------------------------------ 路由实现 ------------------------------
 
 
+def _watcher() -> runwatch.RunWatcher:
+    """拿到进程内那个看守；没初始化就是启动没接上，不该静默返回空表。"""
+    watcher = runwatch.instance()
+    if watcher is None:
+        raise ApiError(503, "后端运行看守还没起来（重启剧本台后端即可）")
+    return watcher
+
+
+def _hub_queue() -> hubwatch.HubWatcher:
+    """聚合模型队列的进程内单例，口径同 _watcher()。"""
+    queue = hubwatch.instance()
+    if queue is None:
+        raise ApiError(503, "后端聚合模型队列还没起来（重启剧本台后端即可）")
+    return queue
+
+
+#: 固化音色走队列时，这个 HTTP 请求最多等多久。
+#: 前端给这条请求的超时是 360s，这里留足余量；排队排不上就如实说"还在排队"，
+#: 比假装失败让用户再点一次（又多一个排队任务）好。
+VOICE_FIX_WAIT_SEC = 300.0
+
+
+def _voice_fix_queued(body: dict) -> dict:
+    """固化音色：走 hub 单卡队列，不再自己起第二个 s2.exe。
+
+    固化是一次性进程，自己就要一份 5GB 权重（见 voice.fix）。以前这个接口直接
+    同步调 voice_service.fix()：用户点两下「固化」就是两个 5GB 进程同时上卡，
+    加上常驻模型三个一起抢同一张显卡 —— 结果是全都变慢、显存不够就 OOM。
+    队列是单线程串行的，扔进去就天然排队；顺带还能和生图/生视频共享同一套
+    「谁先上卡」的秩序。
+
+    队列没起来（命令行 / 测试）时退回直连，行为跟以前一致，不给这类环境添麻烦。
+    """
+    queue = hubwatch.instance()
+    if queue is None:
+        return voice_service.fix(
+            str(body.get("sample") or ""),
+            str(body.get("desc") or ""),
+            int(body.get("seed") or 0),
+            body.get("text"),
+            force=bool(body.get("force")),
+        )
+    job = queue.submit(
+        {
+            "kind": "voice-fix",
+            "label": "固化音色",
+            "body": {
+                "sample": str(body.get("sample") or ""),
+                "desc": str(body.get("desc") or ""),
+                "seed": int(body.get("seed") or 0),
+                "text": body.get("text"),
+                "force": bool(body.get("force")),
+            },
+        }
+    )
+    job_id = str(job.get("id") or "")
+    deadline = time.time() + VOICE_FIX_WAIT_SEC
+    while time.time() < deadline:
+        current = queue.get(job_id)
+        if current:
+            status = str(current.get("status") or "")
+            if status == "done":
+                result = current.get("result")
+                if not isinstance(result, dict) or not result:
+                    raise ApiError(502, "固化完成但没拿到音色信息")
+                try:
+                    # 结果已经交回调用方，队列里这份就不用再等浏览器来认领
+                    # —— 否则它会一直显示「跑完还没登记」，永远不肯被清理。
+                    queue.mark_applied(job_id, files=[], result=True)
+                except hubwatch.HubWatchError:
+                    pass
+                return result
+            if status in ("error", "cancel"):
+                raise ApiError(400, str(current.get("error") or "固化失败"))
+        time.sleep(0.2)
+    raise ApiError(
+        504,
+        "固化还在排队（前面还有任务在跑），稍后到「运行状态」看结果；"
+        "这一跑不会丢，跑完会留在队列里",
+    )
+
+
+def _hub_local(kind: str, body: dict) -> tuple[str, bytes]:
+    """队列里那几条本地音色任务（配音 / 设计音色 / 固化音色）的执行体。
+
+    叫 voice 模块干活而不是直连聚合服务：speak 要在 hub 在位时用 hub、不在位时
+    退回常驻 s2，回来的 float32 wav 还得转成 PCM16（浏览器放不了 fmtTag 3）；
+    固化还要起 s2.exe 子进程。这些 `voice.py` 里各有一份，抄第二遍迟早对不上。
+
+    返回形状特意跟一次 HTTP 调用对齐（content_type + 字节），这样音频落素材、
+    JSON 进任务行这两条收尾就能和别的 kind 共用。
+    """
+    try:
+        if kind == "voice":
+            audio = voice_service.speak(str(body.get("voiceId") or ""), str(body.get("text") or ""))
+            return "audio/wav", audio
+        if kind == "voice-design":
+            meta = voice_service.design(
+                str(body.get("desc") or ""), int(body.get("seed") or 0), body.get("text")
+            )
+        else:
+            meta = voice_service.fix(
+                str(body.get("sample") or ""),
+                str(body.get("desc") or ""),
+                int(body.get("seed") or 0),
+                body.get("text"),
+                force=bool(body.get("force")),
+            )
+        return "application/json", json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    except voice_service.VoiceError as exc:
+        # VoiceError 的 message 本来就是一句人话（"连不上 s2 合成服务…"），直接给界面
+        raise hubwatch.HubWatchError(str(exc), 400) from exc
+    except (TypeError, ValueError) as exc:
+        raise hubwatch.HubWatchError(f"参数不对：{exc}", 400) from exc
+
+
+def _json_of(raw: bytes) -> dict:
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
+    if not isinstance(body, dict):
+        raise ApiError(400, "请求体必须是一个 JSON 对象")
+    return body
+
+
 def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
     ws = HOLDER.ws
 
@@ -866,6 +966,11 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
         path = ws.asset_path(parts[1], unquote(parts[3]))
         if not path.is_file():
             raise ApiError(404, "素材不存在")
+        # 视频素材走 __media__（_stream_local 支持 Range）：__file__ 是整份
+        # read_bytes 吐出去，<video> 既拖不了进度，也要先下完才出第一帧。
+        # 图片不需要 Range，仍走原来那条轻量的路。
+        if path.suffix.lower() in STORY_VIDEO_EXTS:
+            return 200, {"__media__": str(path)}
         return 200, {"__file__": str(path)}
 
     # ---- 成片留档 ----
@@ -916,23 +1021,6 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
         found, value = ws.get_kv(unquote(parts[1]))
         return 200, {"found": found, "value": value}
 
-    if parts == ["imagegen", "workflows"]:
-        # 哪些工作流能拿来出关键帧。列表里顺带标了格式与「像不像文生图」，
-        # 前端据此排序，用户不用先去 ComfyUI 里认一遍文件名。
-        root = query.get("root", [""])[0].strip() or guess_comfy_root()
-        base = comfy_base(query.get("base", [""])[0])
-        out = image_service.list_workflows(root)
-        out["root"] = root
-        out["base"] = base
-        if query.get("refresh", [""])[0] in ("1", "true", "yes"):
-            try:
-                image_service.object_info(base, force=True)
-                out["objectInfo"] = True
-            except image_service.ImageGenError as exc:
-                out["objectInfo"] = False
-                out["objectInfoError"] = str(exc)
-        return 200, out
-
     if parts == ["voice", "status"]:
         # 两个引擎是否活着、音色包目录在哪、设计用的参考文本是什么。
         # 前端拿它决定"能不能点设计"，也拿 designText 保证固化时文本逐字一致。
@@ -982,6 +1070,38 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
         if status >= 400:
             raise ApiError(502, f"ComfyUI 取回产物失败（HTTP {status}）")
         return 200, {"__raw__": data, "__type__": ct}
+
+    # ---- 运行任务（后端看守）----
+    #
+    # 任务表归后端：浏览器关掉也照样收进度、照样回收产物。前端只做展示。
+    if parts == ["run", "jobs"]:
+        return 200, {"jobs": _watcher().list_jobs(query.get("episode", [""])[0])}
+
+    if len(parts) == 3 and parts[:2] == ["run", "jobs"]:
+        job = _watcher().get(unquote(parts[2]))
+        if job is None:
+            raise ApiError(404, f"没有这个运行任务：{parts[2]}")
+        return 200, job
+
+    if parts == ["run", "watch"]:
+        # 控制台要显示"后端到底连没连上 ComfyUI"，光看任务状态看不出来
+        return 200, _watcher().status()
+
+    # ---- 聚合模型队列（后端串行跑）----
+    #
+    # 出图/配音/写文本原来是浏览器直连 8790 的长请求：切页面就断，结果没人收。
+    # 现在浏览器只下单，跑与存都在后端。
+    if parts == ["hub", "jobs"]:
+        return 200, {"jobs": _hub_queue().list_jobs(query.get("episode", [""])[0])}
+
+    if len(parts) == 3 and parts[:2] == ["hub", "jobs"]:
+        job = _hub_queue().get(unquote(parts[2]))
+        if job is None:
+            raise ApiError(404, f"没有这个队列任务：{parts[2]}")
+        return 200, job
+
+    if parts == ["hub", "watch"]:
+        return 200, _hub_queue().status()
 
     raise ApiError(404, f"未知路径：/{'/'.join(parts)}")
 
@@ -1053,6 +1173,10 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
     #
     # 键是覆盖语义：同一个 key 再存一次就替换旧文件（"保留一份最新"），
     # 不是每次导出都往目录里堆一份新的。
+    #
+    # 但"同一个来源原样再存一次"是幂等的：出处没变且本地文件还在就不下载、
+    # 不刷 at、不写 clips.json。自动留档每次进页面都会重扫历史任务，靠这条
+    # 才不会每进一次就搬一遍几百 MB。要强制重留（用户点的按钮）传 force。
     if len(parts) == 3 and parts[0] == "projects" and parts[2] == "clips":
         try:
             body = json.loads(raw.decode("utf-8")) if raw else {}
@@ -1061,6 +1185,9 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         items = body.get("items") if isinstance(body, dict) else None
         if not isinstance(items, list) or not items:
             raise ApiError(400, "缺少 items（要留档的视频列表）")
+        # 用户显式点「留档 / 导出」时带 force=True：那是要把这一版重新收进来，
+        # 不能被幂等挡掉。自动留档（进页面重扫历史任务）不带，走幂等。
+        force = bool(body.get("force")) if isinstance(body, dict) else False
 
         pid = parts[1]
         if ws.get_project(pid) is None:
@@ -1070,6 +1197,7 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         rows = {str(r.get("key")): r for r in ws.get_clips(pid) if r.get("key")}
         saved: list[dict] = []
         failed: list[dict] = []
+        unchanged: list[str] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -1081,10 +1209,36 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
                 failed.append({"key": key, "reason": "没有文件名（ComfyUI 那边叫什么）"})
                 continue
             base = comfy_base(str(item.get("base") or ""))
+            source = {
+                "base": base, "filename": filename,
+                "subfolder": subfolder, "type": type_,
+            }
+            target = ws.assets_dir(pid) / clip_filename(key)
+
+            # ---- 幂等：这份已经留过了就别再搬一次 ----
+            #
+            # 前端每次重新加载页面都会把后端任务表里 status=done 的历史任务
+            # 重新扫一遍（自动留档）。以前每个任务都会重新下载一遍 mp4、把 at
+            # 刷成当前时间、重写 clips.json —— 用户看到的「每次进入都留一次档」。
+            # 键相同 + 出处相同 + 本地文件还在，就说明这一份没变过：直接跳过。
+            #
+            # 只看 key 不够：ComfyUI 那边同名文件的重渲染 / 换音轨，用户显式
+            # 点留档时要用 force 覆盖；只看文件名也不够，不同 base（换机器）
+            # 是另一份片。所以拿完整的 source 比。
+            prev = rows.get(key)
+            if (
+                not force
+                and isinstance(prev, dict)
+                and prev.get("source") == source
+                and target.is_file()
+                and target.stat().st_size > 0
+            ):
+                unchanged.append(key)
+                continue
+
             url = f"{base}/view?" + urlencode(
                 {"filename": filename, "subfolder": subfolder, "type": type_}
             )
-            target = ws.assets_dir(pid) / clip_filename(key)
             try:
                 size = download_comfy_media(url, target)
             except urllib.error.HTTPError as exc:
@@ -1104,15 +1258,23 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
                 "bytes": size,
                 "at": int(time.time() * 1000),
                 # 留个出处：以后要"去 ComfyUI 找原件"还知道原文件名
-                "source": {"base": base, "filename": filename, "subfolder": subfolder, "type": type_},
+                "source": source,
                 "note": str(item.get("note") or ""),
             }
             rows[key] = row
             saved.append(row)
 
         ordered = sorted(rows.values(), key=lambda r: str(r.get("key") or ""))
-        ws.put_clips(pid, ordered)
-        return 200, {"saved": saved, "failed": failed, "items": ordered}
+        # 只有真的新增 / 替换了才写盘。全是重复请求时连 clips.json 都不碰，
+        # 免得每进一次页面就把所有条目的 mtime 和 at 全刷一遍。
+        if saved:
+            ws.put_clips(pid, ordered)
+        return 200, {
+            "saved": saved,
+            "failed": failed,
+            "unchanged": unchanged,
+            "items": ordered,
+        }
 
     # 设定图拼接：组头 + 三视图 → 1376×768 的 16:9 参考图（直接回 PNG 字节）
     #
@@ -1129,6 +1291,8 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         pid = str(body.get("projectId") or "")
         head = str(body.get("head") or "")
         views = body.get("views")
+        # 拼接版式：前端 sheetComposeLayout() 算好传过来（宽/高 + 头左三视图右 或 头上三视图下）
+        layout = body.get("layout")
         if not pid:
             raise ApiError(400, "缺少 projectId")
         if not head:
@@ -1143,7 +1307,7 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
             return path.read_bytes()
 
         try:
-            png = sheet_service.compose(_asset_bytes(head), [_asset_bytes(v) for v in views])
+            png = sheet_service.compose(_asset_bytes(head), [_asset_bytes(v) for v in views], layout)
         except sheet_service.SheetError as exc:
             raise ApiError(400, str(exc)) from exc
         return 200, {"__raw__": png, "__type__": "image/png"}
@@ -1188,232 +1352,12 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
         try:
-            return 200, voice_service.fix(
-                str(body.get("sample") or ""),
-                str(body.get("desc") or ""),
-                int(body.get("seed") or 0),
-                body.get("text"),
-                force=bool(body.get("force")),
-            )
+            return 200, _voice_fix_queued(body)
         except voice_service.VoiceError as exc:
             raise ApiError(400, str(exc)) from exc
-
-    if parts == ["imagegen", "upload"]:
-        # 把一张参考图放进 ComfyUI 的 input 目录，拿回 LoadImage 能用的文件名。
-        #
-        # 两种来源：① 项目里的素材（projectId + fileName），后端直接从数据目录读，
-        # 前端不用把几 MB 图片转 base64 再发一遍；② 临时图（name + data）。
-        try:
-            body = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
-        if not isinstance(body, dict):
-            raise ApiError(400, "请求体必须是一个 JSON 对象")
-        base = comfy_base(str(body.get("base") or ""))
-        try:
-            name = resolve_comfy_ref(ws, base, body)
-        except image_service.ImageGenError as exc:
-            raise ApiError(400, str(exc)) from exc
-        return 200, {"name": name}
-
-    if parts == ["imagegen", "run"]:
-        # 跑一份本地文生图工作流，直接把图当 base64 带回去。
-        #
-        # 为什么不在后端直接写进 assets：图片落库要跟 assets 行一起写，
-        # 那件事前端（registry.addGeneratedKeyframe）本来就做了 —— 后端只负责
-        # 「prompt 进去、图出来」，两边的职责不就串了。
-        try:
-            body = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
-        if not isinstance(body, dict):
-            raise ApiError(400, "请求体必须是一个 JSON 对象")
-
-        def _num(key: str, cast):
-            raw_value = body.get(key)
-            if raw_value is None or raw_value == "":
-                return None
-            try:
-                return cast(raw_value)
-            except (TypeError, ValueError) as exc:
-                raise ApiError(400, f"{key} 不是合法数字：{raw_value}") from exc
-
-        if image_via_hub():
-            # 运行前服务接管：它会先把生图模型搬到卡上（切走时卸掉），
-            # 这里不用管 ComfyUI 在哪、有没有起。
-            hub_input = hub_image_input(ws, body)
-            wait = float(_num("waitSec", float) or 300.0)
-            out = hub_call(
-                "/v1/run",
-                {"capability": "image.generate", "input": hub_input, "timeoutSec": wait},
-                timeout=wait + 180.0,
-            )
-            return 200, hub_image_result(out, str(body.get("prompt") or ""))
-
-        try:
-            refs = resolve_refs(ws, comfy_base(str(body.get("base") or "")), body.get("refs"))
-        except image_service.ImageGenError as exc:
-            raise ApiError(400, str(exc)) from exc
-
-        try:
-            result = image_service.generate(
-                comfy_base(str(body.get("base") or "")),
-                str(body.get("root") or "").strip() or guess_comfy_root(),
-                workflow=str(body.get("workflow") or ""),
-                prompt=str(body.get("prompt") or ""),
-                negative=body.get("negative"),
-                width=_num("width", int),
-                height=_num("height", int),
-                seed=_num("seed", int),
-                steps=_num("steps", int),
-                cfg=_num("cfg", float),
-                refs=refs,
-                wait_sec=float(_num("waitSec", float) or 300.0),
-            )
-        except image_service.ImageGenError as exc:
-            raise ApiError(400, str(exc)) from exc
-
-        return 200, {
-            "image": base64.b64encode(result["image"]).decode("ascii"),
-            "mime": result["mime"],
-            "promptId": result["promptId"],
-            "seconds": result["seconds"],
-            "filename": result.get("filename"),
-            "from": result.get("from"),
-            "report": result["report"],
-        }
-
-    if parts == ["imagegen", "batch"]:
-        # 批量出图：N 条提示词做成一张图提交，加载器与文本编码器只走一遍。
-        # 每条要带 key —— 回来时靠它把图对回"哪一段"，顺序不能靠猜。
-        try:
-            body = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
-        if not isinstance(body, dict):
-            raise ApiError(400, "请求体必须是一个 JSON 对象")
-        raw_items = body.get("items")
-        if not isinstance(raw_items, list) or not raw_items:
-            raise ApiError(400, "items 不能为空：每条要带 key 和 prompt")
-        if image_via_hub():
-            # 整批一次交给运行前服务：N 条支路塞进同一张 ComfyUI 图里，共用一套
-            # 文本编码器 + UNet。逐张调用看着"简单"，实际每换一张就要把 8.9G 的
-            # 编码器和 7.2G 的 UNet 互相挤下卡再装回来 —— 采样 21 秒、装卸 70 秒。
-            hub_items: list[dict] = []
-            for idx, item in enumerate(raw_items):
-                if not isinstance(item, dict):
-                    raise ApiError(400, f"第 {idx + 1} 条格式不对")
-                one = hub_image_input(
-                    ws,
-                    {
-                        "prompt": item.get("prompt"),
-                        "width": body.get("width"),
-                        "height": body.get("height"),
-                        "seed": item.get("seed"),
-                        "steps": body.get("steps"),
-                        "cfg": body.get("cfg"),
-                        "workflow": body.get("workflow"),
-                        "refs": item.get("refs"),
-                    },
-                )
-                one["key"] = str(item.get("key") if item.get("key") is not None else idx)
-                hub_items.append(one)
-
-            wait = float(body.get("waitSec") or max(900.0, 90.0 * len(hub_items)))
-            out = hub_call(
-                "/v1/run",
-                {
-                    "capability": "image.generate",
-                    "input": {
-                        "items": hub_items,
-                        "workflow": body.get("workflow"),
-                        "negative": body.get("negative"),
-                        "width": body.get("width"),
-                        "height": body.get("height"),
-                        "steps": body.get("steps"),
-                        "cfg": body.get("cfg"),
-                        "waitSec": wait,
-                    },
-                    "timeoutSec": wait,
-                },
-                timeout=wait + 180.0,
-            )
-            meta = out.get("meta") or {}
-            return 200, {
-                "images": [
-                    {
-                        "key": it.get("key"),
-                        "image": it.get("image") or "",
-                        "mime": it.get("mime") or "image/png",
-                        "filename": "",
-                    }
-                    for it in (out.get("data") or [])
-                ],
-                "promptId": str(meta.get("promptId") or ""),
-                "seconds": meta.get("seconds"),
-                "secondsPerImage": meta.get("secondsPerImage"),
-                "report": meta.get("report") or {},
-                "engine": "modelhub",
-            }
-
-        items = []
-        base = comfy_base(str(body.get("base") or ""))
-        for idx, item in enumerate(raw_items):
-            if not isinstance(item, dict):
-                raise ApiError(400, f"第 {idx + 1} 条格式不对")
-            seed = item.get("seed")
-            try:
-                item_refs = resolve_refs(ws, base, item.get("refs"))
-            except image_service.ImageGenError as exc:
-                raise ApiError(400, f"第 {idx + 1} 条的参考图：{exc}") from exc
-            items.append(
-                {
-                    "key": str(item.get("key") or idx),
-                    "prompt": str(item.get("prompt") or ""),
-                    "seed": int(seed) if seed not in (None, "") else None,
-                    "refs": item_refs,
-                }
-            )
-
-        def _num(key: str, cast):
-            raw_value = body.get(key)
-            if raw_value is None or raw_value == "":
-                return None
-            try:
-                return cast(raw_value)
-            except (TypeError, ValueError) as exc:
-                raise ApiError(400, f"{key} 不是合法数字：{raw_value}") from exc
-
-        try:
-            result = image_service.generate_batch(
-                comfy_base(str(body.get("base") or "")),
-                str(body.get("root") or "").strip() or guess_comfy_root(),
-                workflow=str(body.get("workflow") or ""),
-                items=items,
-                negative=body.get("negative"),
-                width=_num("width", int),
-                height=_num("height", int),
-                steps=_num("steps", int),
-                cfg=_num("cfg", float),
-                wait_sec=float(_num("waitSec", float) or max(900.0, 120.0 * len(items))),
-            )
-        except image_service.ImageGenError as exc:
-            raise ApiError(400, str(exc)) from exc
-
-        return 200, {
-            "images": [
-                {
-                    "key": img["key"],
-                    "image": base64.b64encode(img["image"]).decode("ascii"),
-                    "mime": img["mime"],
-                    "filename": img.get("filename"),
-                }
-                for img in result["images"]
-            ],
-            "promptId": result["promptId"],
-            "seconds": result["seconds"],
-            "report": result["report"],
-        }
+        except hubwatch.HubWatchError as exc:
+            # 下单就失败（缺 sample 之类）是参数问题，不是服务器错了
+            raise ApiError(exc.status or 400, exc.message) from exc
 
     if parts == ["voice", "speak"]:
         try:
@@ -1477,6 +1421,71 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         )
         return 200, _comfy_json_result(status, ct, data)
 
+    # ---- 运行任务：下单也归后端 ----
+    #
+    # 浏览器把编译好的 API 工作流交给这里，由这里 POST /prompt。原因是 ComfyUI
+    # 只把进度推给**下单时那个 client_id**：前端下单就只能前端听，页面一关，
+    # 这一跑再没人收（产物也永远取不回来）。下单和监听同一个人做才治得了。
+    if parts == ["run", "jobs"]:
+        body = _json_of(raw)
+        meta = dict(body)
+        meta["baseUrl"] = comfy_base(str(body.get("baseUrl") or ""))
+        try:
+            return 200, _watcher().submit(meta)
+        except runwatch.RunWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "interrupt":
+        try:
+            return 200, _watcher().interrupt(unquote(parts[2]))
+        except runwatch.RunWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "refresh":
+        try:
+            return 200, _watcher().refresh(unquote(parts[2]))
+        except runwatch.RunWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if parts == ["run", "clear-finished"]:
+        return 200, {"removed": _watcher().clear_finished()}
+
+    # ---- 聚合模型队列：下单 / 取消 / 清档 ----
+    if parts == ["hub", "jobs"]:
+        try:
+            return 200, _hub_queue().submit(_json_of(raw))
+        except hubwatch.HubWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if parts == ["llm", "models"]:
+        # 模型列表也由后端去连：浏览器直连本机聚合服务会被 CORS / 本机代理挡，
+        # 而且列表和真正发起的那条调用必须走同一个出口。
+        body = _json_of(raw)
+        return 200, hub_list_models(str(body.get("baseUrl") or ""), str(body.get("apiKey") or ""))
+
+    if len(parts) == 4 and parts[:2] == ["hub", "jobs"] and parts[3] == "cancel":
+        try:
+            return 200, _hub_queue().cancel(unquote(parts[2]))
+        except hubwatch.HubWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if len(parts) == 4 and parts[:2] == ["hub", "jobs"] and parts[3] == "applied":
+        # 前端每登记成功一份产物就来打一次勾，后端按文件累计到整条完成。
+        # 老前端不带 body，files=None 仍按「整条打勾」处理。
+        body = _json_of(raw)
+        files = body.get("files")
+        try:
+            return 200, _hub_queue().mark_applied(
+                unquote(parts[2]),
+                files=[str(f) for f in files] if isinstance(files, list) else None,
+                result=bool(body.get("result")),
+            )
+        except hubwatch.HubWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if parts == ["hub", "clear-finished"]:
+        return 200, {"removed": _hub_queue().clear_finished()}
+
     raise ApiError(404, f"未知路径：/{'/'.join(parts)}")
 
 
@@ -1526,6 +1535,19 @@ def route_delete(parts: list[str], body: dict) -> tuple[int, Any]:
         ws.delete_kv(unquote(parts[1]))
         return 200, {"ok": True}
 
+    if len(parts) == 3 and parts[:2] == ["run", "jobs"]:
+        # 只是把这条记录从列表里去掉 —— 不碰 ComfyUI，队列该跑还跑
+        _watcher().forget(unquote(parts[2]))
+        return 200, {"ok": True}
+
+    if len(parts) == 3 and parts[:2] == ["hub", "jobs"]:
+        # 同上：只删剧本台的记录。已经在卡上跑的那条要先取消（跑完会丢结果）
+        try:
+            _hub_queue().forget(unquote(parts[2]))
+        except hubwatch.HubWatchError as exc:
+            raise ApiError(exc.status, exc.message) from exc
+        return 200, {"ok": True}
+
     raise ApiError(404, f"未知路径：/{'/'.join(parts)}")
 
 
@@ -1539,6 +1561,11 @@ MIME_BY_EXT = {
     ".gif": "image/gif",
     ".bmp": "image/bmp",
     ".mp4": "video/mp4",
+    # 故事素材能传上来的视频格式：浏览器录屏常出 webm，手机常出 mov / m4v。
+    # 浏览器能不能解码是另一回事，但 MIME 至少要给对，否则 <video> 直接不播。
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".m4v": "video/x-m4v",
     ".wav": "audio/wav",
     ".mp3": "audio/mpeg",
     # 前端构建产物
@@ -1555,6 +1582,9 @@ MIME_BY_EXT = {
     ".map": "application/json; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
 }
+
+#: 素材静态读取时要走 Range 流式的后缀（和前端 storyMedia.ts 的白名单一致）
+STORY_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
 
 
 def _origin_allowed(origin: str, host_header: str) -> bool:
@@ -1625,6 +1655,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
+        # 素材是「同名覆盖」语义：重拼主体参考图、就地补图都是把新像素写回
+        # 同一个 PictureN.png。没有缓存头时浏览器会做启发式缓存，URL 没变的
+        # <img> / fetch 会一直拿旧图 —— 连带出图用的参考图也是旧的，于是
+        # 「重拼了但别处没变」「重出也是老样子」。前端 assetUrl 会挂 ?v=
+        # 主动破缓存，这里兜住 F5 之后以及不带版本号的直连读取。
+        self.send_header("Cache-Control", "no-store")
         self._cors()
         self.end_headers()
         self.wfile.write(data)
@@ -1773,7 +1809,7 @@ class Handler(BaseHTTPRequestHandler):
         拖进度，也要先把整份下完才出第一帧。
         """
         if not path.is_file():
-            self._send_json(404, {"error": "留档文件不存在"})
+            self._send_json(404, {"error": "文件不存在"})
             return
         size = path.stat().st_size
         ctype = MIME_BY_EXT.get(path.suffix.lower(), "application/octet-stream")
@@ -1845,7 +1881,7 @@ class Handler(BaseHTTPRequestHandler):
 
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            resp = _COMFY_OPENER.open(req, timeout=60)
+            resp = _LOCAL_OPENER.open(req, timeout=60)
         except urllib.error.HTTPError as exc:
             # 404 / 416 这类要原样回传状态码：416 是"你请求的区间不存在"，
             # 浏览器据此重新协商，伪装成 200 反而会把它带进死路。
@@ -2084,8 +2120,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 行缓冲：启动横幅里有「首次启动的初始密码」，被 stdout 缓冲吞掉的话
     # 用户就永远看不到它（双击 bat 时父进程不是终端就会这样）。
+    # errors="replace"：横幅里有 ⚠ 这类 cp936 编不出来的字符。一旦输出被重定向
+    # 到文件（`python server/app.py > log.txt`），Python 改用本地编码写它，
+    # UnicodeEncodeError 会把整个后端挡在启动那一步 —— 警告不该有这种威力。
     try:
-        sys.stdout.reconfigure(line_buffering=True)
+        sys.stdout.reconfigure(line_buffering=True, errors="replace")
     except (AttributeError, ValueError):
         pass
 
@@ -2126,6 +2165,23 @@ def main(argv: list[str] | None = None) -> int:
         except auth_service.AuthError as exc:
             print(f"账号库初始化失败：{exc.message}")
 
+    # 运行任务看守在这里起来：它自己连 ComfyUI 的 /ws、自己记账、自己回收产物。
+    # 路径用 lambda 现取，因为数据目录可以在运行中被 /api/config 改走。
+    watcher = runwatch.init(comfy_call, lambda: HOLDER.ws.root / "run-jobs.json")
+
+    # 聚合模型队列：一次只让一条占卡（单卡装卸权重比采样还贵），产物直接写进
+    # 项目素材目录。参考图先落到 hub-refs/，任务表里只留 file: 指针。
+    # local=_hub_local：配音 / 设计音色 / 固化音色也排进同一条队列（还是那张卡），
+    # 但由后端 voice 模块干活，浏览器不再挂着一条三分钟请求。
+    hub_queue = hubwatch.init(
+        hub_call,
+        lambda: HOLDER.ws.root / "hub-jobs.json",
+        save=lambda pid, name, data: HOLDER.ws.write_asset(pid, name, data),
+        refs_provider=lambda: HOLDER.ws.root / "hub-refs",
+        local=_hub_local,
+        delete=lambda pid, name: HOLDER.ws.delete_asset(pid, name),
+    )
+
     server = _Server((args.host, args.port), Handler)
     print(f"剧本台已启动: http://{args.host}:{args.port}")
     if STATIC_DIR and (STATIC_DIR / "index.html").is_file():
@@ -2156,6 +2212,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        watcher.stop()
         server.server_close()
     return 0
 

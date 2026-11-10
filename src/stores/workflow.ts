@@ -23,7 +23,9 @@ import {
   upscaleParamSpecs,
   valuesFromApi
 } from '@/domain/workflow'
-import type { ApiWorkflow, NodeSpec, ParamValue, WorkflowTemplate } from '@/domain/workflow'
+import { refineParamsWithSchema } from '@/domain/schema'
+import { useSchemaStore } from './schema'
+import type { ApiWorkflow, NodeSpec, ParamValue, TemplateConfig, WorkflowTemplate } from '@/domain/workflow'
 
 const KV_TEMPLATES = 'workflowTemplates'
 const KV_ACTIVE = 'workflowTemplateActive'
@@ -58,29 +60,40 @@ export const useWorkflowStore = defineStore('workflow', () => {
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
 
+  /** 节点定义：参数表的下拉候选要以 ComfyUI 报的为准，不能只靠 API 里那个当前值 */
+  const schemas = useSchemaStore()
+
   const active = computed(
     () => templates.value.find((t) => t.id === activeId.value) ?? templates.value[0] ?? null
   )
 
   const nodes = computed<NodeSpec[]>(() => {
     const api = active.value?.api ?? null
-    if (!api) return fallbackNodeSpecs()
-    const parsed = parseApiWorkflow(api)
-    // 放大节点总是用手写 spec 覆盖自动推断的结果：自动推断只能拿到一个
-    // mode 字符串，拼不出三套子参数。
-    const idx = parsed.findIndex((n) => n.type === 'MiniMaxH3LatentUpscaleModelOpt')
-    const upscale: NodeSpec = {
-      key: 'MiniMaxH3LatentUpscaleModelOpt#0',
-      type: 'MiniMaxH3LatentUpscaleModelOpt',
-      title: '二采放大（Latent Upscaler 3D）',
-      group: 'second',
-      panel: 'upscale',
-      params: upscaleParamSpecs(),
-      present: idx >= 0
+    const list = api ? parseApiWorkflow(api) : fallbackNodeSpecs()
+
+    if (api) {
+      // 放大节点总是用手写 spec 覆盖自动推断的结果：自动推断只能拿到一个
+      // mode 字符串，拼不出几套互斥子参数。
+      const idx = list.findIndex((n) => n.type === 'MiniMaxH3LatentUpscaleModelOpt')
+      const upscale: NodeSpec = {
+        key: 'MiniMaxH3LatentUpscaleModelOpt#0',
+        type: 'MiniMaxH3LatentUpscaleModelOpt',
+        title: '二采放大（Latent Upscaler 3D）',
+        group: 'second',
+        panel: 'upscale',
+        params: upscaleParamSpecs(),
+        present: idx >= 0
+      }
+      if (idx >= 0) list[idx] = upscale
+      else list.unshift(upscale)
     }
-    if (idx >= 0) parsed[idx] = upscale
-    else parsed.unshift(upscale)
-    return parsed
+
+    // 用 ComfyUI 的节点定义补齐枚举候选 / 数值上下限：
+    // 没有这一步，采样器、调度器、任务类型在控制台里都是自由输入框。
+    return list.map((n) => ({
+      ...n,
+      params: refineParamsWithSchema(n.params, schemas.nodeOf(n.type))
+    }))
   })
 
   /** 取某节点某个参数的值（带默认值兜底）。 */
@@ -156,6 +169,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
       desc: api ? '' : '还没有导入 API 工作流，目前只能编辑二采放大参数',
       values,
       api,
+      config: null,
       createdAt: ts,
       updatedAt: ts
     }
@@ -219,6 +233,32 @@ export const useWorkflowStore = defineStore('workflow', () => {
     return t
   }
 
+  /**
+   * 从交付页「另存为模板」：把这一集的节点参数 + 统一运行参数打包成一份
+   * **新的全局模板**，跨集复用、选中即整套生效。
+   *
+   * 不走 duplicate：来源可能是「没绑定模板、只调过运行参数」的集，那时没有
+   * 可复制的模板；而且老模板不带 config，复制过去仍然是半份配置。
+   */
+  function saveAs(
+    name: string,
+    payload: {
+      api: ApiWorkflow | null
+      values: Record<string, ParamValue>
+      config: TemplateConfig | null
+    }
+  ): WorkflowTemplate {
+    const t = create(name)
+    t.desc = '从交付页另存：节点参数 + 统一运行参数'
+    t.api = payload.api ? deepClone(payload.api) : null
+    t.values = deepClone(payload.values)
+    t.config = payload.config ? deepClone(payload.config) : null
+    t.updatedAt = now()
+    templates.value = [...templates.value]
+    void flush()
+    return t
+  }
+
   function remove(id: string) {
     templates.value = templates.value.filter((t) => t.id !== id)
     for (const [ep, tid] of Object.entries(episodeBind.value)) {
@@ -259,7 +299,24 @@ export const useWorkflowStore = defineStore('workflow', () => {
   /* ------------------------------ 参数编辑 ------------------------------ */
 
   function setParam(nodeKey: string, param: string, value: ParamValue) {
-    const t = active.value
+    if (!activeId.value) return
+    setParamOn(activeId.value, nodeKey, param, value)
+  }
+
+  /**
+   * 往**指定模板**写参数。
+   *
+   * 交付页改模型 / LoRA / 加速时必须用这个：那一页认的是「这一集绑定的模板」，
+   * 不一定是当前选中的 active（`setParam` 会写到 active 上，改了另一个模板还
+   * 看不出来 —— 提交时却用的是绑定模板，等于白改）。
+   */
+  function setParamOn(
+    templateId: string,
+    nodeKey: string,
+    param: string,
+    value: ParamValue
+  ) {
+    const t = templates.value.find((x) => x.id === templateId)
     if (!t) return
     t.values[`${nodeKey}.${param}`] = value
     t.updatedAt = now()
@@ -372,10 +429,12 @@ export const useWorkflowStore = defineStore('workflow', () => {
     select,
     create,
     duplicate,
+    saveAs,
     remove,
     rename,
     tidyNames,
     setParam,
+    setParamOn,
     setUpscale,
     resetNode,
     paramValue,

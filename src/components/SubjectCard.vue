@@ -5,11 +5,14 @@
  * 原来这一页是「左窄列表 + 右详情」：想看谁长什么样，得先在左栏点一下，
  * 右栏才出来 —— 一屏永远只有一个主体，判断「这套角色够不够」要来回点 N 次。
  *
- * 卡片只负责「看得出这是谁、齐不齐」：图、名字、类型、S/P 编号、用了几段、
- * 缺什么。深编辑（设定图组、音色包、下发/推送）还是点开抽屉做 ——
- * 那是要动手的地方，塞进卡片只会把卡片撑成一页。
+ * 卡片负责「看得出这是谁、齐不齐」+ 就地删除；深编辑（设定图组、音色包、
+ * 下发/推送）还是点开抽屉做 —— 那是要动手的地方，塞进卡片只会把卡片撑成一页。
+ *
+ * 删除挂在卡上而不是只藏在抽屉底部：抽屉里那颗在右下角灰字，一屏扫下来
+ * 看不出「主体能删」，用户直接在集里就找不到入口。
  */
 import { computed } from 'vue'
+import { NPopconfirm } from 'naive-ui'
 import { ENTITY_TYPE_LABEL } from '@/domain/registry'
 import { refKindOf } from '@/domain/refSheet'
 import type { Entity } from '@/domain/types'
@@ -30,7 +33,7 @@ const props = withDefaults(
   { img: null, mentions: 0, refs: 0, scope: 'episode', used: 0 }
 )
 
-const emit = defineEmits<{ open: [] }>()
+const emit = defineEmits<{ open: []; remove: [] }>()
 
 const desc = computed(() => {
   const t = (props.entity.textDesc ?? '').replace(/\s+/g, ' ').trim()
@@ -46,13 +49,32 @@ const desc = computed(() => {
  */
 const gaps = computed(() => {
   const out: string[] = []
-  if (!props.entity.pictureN) {
-    out.push('缺参考图')
-  } else if (props.entity.type === 'character' && refKindOf(props.entity) !== 'compose') {
-    out.push('参考图未拼接')
+  // 旁白只有声音：它不需要参考图，只缺声音描述
+  if (!props.entity.voiceOnly) {
+    if (!props.entity.pictureN) {
+      out.push('缺参考图')
+    } else if (props.entity.type === 'character' && refKindOf(props.entity) !== 'compose') {
+      out.push('参考图未拼接')
+    }
   }
   if (props.entity.kind === 'speaking' && !(props.entity.voiceDesc ?? '').trim()) out.push('缺声音描述')
   return out
+})
+
+/**
+ * 删除前把「删下去会发生什么」讲清楚，两种作用域后果不一样：
+ *   集层   —— 在用它的片段不会跟着消失，场景 / 说话人会变成「未绑定」；
+ *   项目层 —— 各集已经取走的副本不动，但母版没了，以后取不到。
+ */
+const removeTip = computed(() => {
+  if (props.scope === 'project') {
+    return props.used
+      ? `已被 ${props.used} 集取用：各集里的副本不受影响，但母版删了以后取不到。`
+      : '还没有集取用过，删掉就没有了。'
+  }
+  return props.refs
+    ? `本集 ${props.refs} 段在用：删掉后这些片段的场景 / 说话人会变成未绑定。`
+    : '没有片段在用，参考图与设定图组一并删除。'
 })
 </script>
 
@@ -67,9 +89,20 @@ const gaps = computed(() => {
     </div>
 
     <div class="sbc-main">
-      <div class="sbc-name">{{ entity.name || '未命名' }}<span v-if="entity.kind === 'speaking'" class="sbc-talk">说话</span></div>
+      <div class="sbc-name">
+        {{ entity.name || '未命名' }}
+        <span v-if="entity.voiceOnly" class="sbc-talk" title="旁白 / 画外音：不占 <Subject N>，只用于台词配音">旁白</span>
+        <span v-else-if="entity.kind === 'speaking'" class="sbc-talk">说话</span>
+      </div>
       <div class="sbc-desc" :class="{ empty: !desc }">
-        {{ desc || (entity.type === 'character' ? '还没写长相' : '还没写描述') }}
+        {{
+          desc ||
+          (entity.voiceOnly
+            ? (entity.voiceDesc ? `音色：${entity.voiceDesc}` : '还没写声音描述')
+            : entity.type === 'character'
+              ? '还没写长相'
+              : '还没写描述')
+        }}
       </div>
       <div class="sbc-meta">
         <template v-if="scope === 'episode'">
@@ -82,6 +115,15 @@ const gaps = computed(() => {
           <span v-else class="sbc-tag is-dim">还没有集取用</span>
         </template>
         <span v-for="g in gaps" :key="g" class="sbc-tag is-warn">{{ g }}</span>
+        <n-popconfirm @positive-click="emit('remove')">
+          <template #trigger>
+            <button class="sbc-del" type="button" @click.stop title="删除该主体">删除</button>
+          </template>
+          <div class="sbc-del-tip">
+            <div>删除「{{ entity.name }}」？</div>
+            <div class="sbc-del-sub">{{ removeTip }}</div>
+          </div>
+        </n-popconfirm>
       </div>
     </div>
   </article>
@@ -214,5 +256,40 @@ const gaps = computed(() => {
 .sbc-tag.is-warn {
   background: var(--warn-soft, var(--panel-3));
   color: var(--warn-ink);
+}
+
+/*
+ * 就地删除：常驻可见 + 描边成一颗按钮。
+ * 藏进 hover、或压成一行灰字，就又回到「这一页没有删除按钮」——
+ * 用户整页扫完只看见标签，看不见「可以删」。
+ * 点下去先弹确认，误点不会直接删。
+ */
+.sbc-del {
+  margin-left: auto;
+  flex: none;
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 17px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  cursor: pointer;
+}
+.sbc-del:hover {
+  color: var(--warn-ink);
+  border-color: var(--warn-ink);
+  background: var(--warn-soft, var(--panel-3));
+}
+.sbc-del-tip {
+  max-width: 240px;
+  font-size: 12px;
+  line-height: 1.7;
+}
+.sbc-del-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
 }
 </style>

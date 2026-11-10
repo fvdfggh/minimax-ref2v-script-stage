@@ -13,7 +13,7 @@
  *   3. 不引入原文之外的人物 / 道具 / 剧情。
  */
 
-import type { EntityType, Lang } from '@/domain/types'
+import type { EntityType, Lang, VoiceMode } from '@/domain/types'
 import { BEAT_KIND_LABEL } from '@/domain/beats'
 import { BASE_SYSTEM } from './prompts'
 import type { ChatMessage } from './types'
@@ -42,6 +42,8 @@ export interface BeatWriteInput {
     title: string
     kind: string
     dialogue?: string
+    /** 台词方式：画外音 / 内心话的画面里，嘴唇不动 */
+    voiceMode?: VoiceMode
     frames: number
     fps: number
     /** 当前值：让模型知道"在改哪一句"，而不是从零重写 */
@@ -59,10 +61,11 @@ export interface BeatWriteInput {
 
 const DIRECTION_RULES = `【镜头描述】只写机位语言，不写人物与剧情。
 必须写到：景别（特写 / 近景 / 中景 / 全景 …）+ 机位角度（平视 / 俯拍 / 仰拍 / 过肩 …）
-+ 一个运镜（固定 / 缓推 / 拉远 / 横移 / 跟拍 / 手持）。
+- 默认固定机位：大多数镜头只写景别与角度，不写运镜 —— 切镜本身就是最常用的镜头语言。
+- 只有这一拍确实需要镜头移动时才加一个运镜（缓推 / 拉远 / 横移 / 跟拍 / 手持）。
 - 一次只给一个运镜：写"推近 + 横移 + 升起"这种叠三层的，下游根本执行不了。
 - 不写动作、表情、台词、环境细节、光线 —— 那些属于画面描述，重复写会互相打架。
-- 台词拍优先固定机位或极慢的推近：说话时大幅运动会让口型对不上。
+- 台词拍用固定机位：说话时运动会让口型对不上。
 - 不写镜头编号、时间码、"第几拍"这类元信息。`
 
 const VISUAL_RULES = `【画面描述】只写画面上看得见的东西，不写怎么拍。
@@ -121,7 +124,13 @@ ${rules}
     {
       role: 'user',
       content: `【这一拍】${b.title || '（未命名）'} · ${BEAT_KIND_LABEL[b.kind as keyof typeof BEAT_KIND_LABEL] ?? b.kind} · ${b.frames} 帧（${sec}s）
-${b.dialogue ? `【台词】${b.dialogue}\n` : ''}${input.scene ? `【场景】${input.scene}\n` : ''}${
+${b.dialogue ? `【台词】${b.dialogue}${b.voiceMode === 'inner' ? '（内心话）' : b.voiceMode === 'voiceover' ? '（画外音）' : ''}\n` : ''}${
+        b.voiceMode === 'inner'
+          ? '【台词方式】内心话：说话人在画面里，嘴唇不动，只写表情与视线，不要写说话动作。\n'
+          : b.voiceMode === 'voiceover'
+            ? '【台词方式】画外音：这一拍不是他张嘴说的，画面里的人物嘴唇不动，不要写说话动作。\n'
+            : ''
+      }${input.scene ? `【场景】${input.scene}\n` : ''}${
         input.prevTitle ? `【上一拍】${input.prevTitle}\n` : ''
       }${input.nextTitle ? `【下一拍】${input.nextTitle}\n` : ''}
 【出场】
@@ -300,6 +309,60 @@ ${e.textDesc ? `【已有长相】${e.textDesc}\n` : ''}${
         current ? `\n【当前写法】${current}\n` : ''
       }${input.requirement ? `\n【我的要求】${input.requirement}\n` : ''}
 请直接输出${label}。`
+    }
+  ]
+}
+
+/* ------------------------------------------------------------------ *
+ * 设定图 · 三视图提示词
+ *
+ * 三视图那一步要喂给图像模型的是一句**英文出图提示词**（模型吃英文最稳）。
+ * 界面上默认给的是模板拼出来的那句；用户嫌模板死板、想按这个主体的具体
+ * 长相 / 服装 / 造型变体让模型现写一句，就走这里。
+ *
+ * 输入只带这一组的上下文：主体名字 + 长相 + 服装 + 造型变体。输出直接落进
+ * 出图弹窗的提示词框，用户还能再手改 —— 所以要求它"只输出一句提示词正文"。
+ * ------------------------------------------------------------------ */
+
+export interface SheetPromptInput {
+  name: string
+  /** 长相（textDesc，中文底稿） */
+  look?: string | null
+  /** 服装与身形（costumeDesc，中文底稿） */
+  costume?: string | null
+  /** 这一组的造型变体（可空） */
+  variant?: string
+  /** 用户补的一句要求（可空） */
+  requirement?: string
+}
+
+export function buildSheetPromptMessages(input: SheetPromptInput): ChatMessage[] {
+  const e = input
+  return [
+    {
+      role: 'system',
+      content: `${BASE_SYSTEM}
+
+现在是【为一个人物的"三视图设定图"写一句出图提示词】。
+下游把这句直接喂给图像生成模型，画的是**同一张脸的全身转身图：正 / 侧 / 背三个视角并排**。
+
+硬性要求：
+1. **只输出这一句提示词正文**：不要标题、不要引号、不要 Markdown、不要解释。
+2. 用**英文**写（图像模型吃英文最稳），一到三句话，具体到颜色、材质、款式、体型。
+3. 内容必须覆盖：同一张脸（face / hair 保持一致）、全身服装与身形（costume / build）、
+   三个视角并排（front / side / back turnaround）。
+4. 长相和服装**分开写清**：脸只描述头面，衣服只描述穿着与体型，别混成一句。
+5. 不许写动作、表情、剧情、镜头语言；不许引入第二个人物或道具。
+6. 有【造型变体】时，把变体落到**头部造型**（发型 / 胡须 / 妆 / 头饰）上，身体服装不变。
+7. 已有信息的以原文为准；没写的按名字和身份合理设定，要"能画"，别写空话。`
+    },
+    {
+      role: 'user',
+      content: `【主体】${e.name}
+${e.look ? `【长相】${e.look}\n` : ''}${e.costume ? `【服装与身形】${e.costume}\n` : ''}${
+        e.variant ? `\n【造型变体】${e.variant}\n` : ''
+      }${input.requirement ? `\n【我的要求】${input.requirement}\n` : ''}
+请直接输出这句三视图出图提示词（英文）。`
     }
   ]
 }

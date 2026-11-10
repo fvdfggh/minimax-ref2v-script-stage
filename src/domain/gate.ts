@@ -34,6 +34,7 @@ import { beatIssueLabel } from './beats'
 import { fieldName } from './fieldLabels'
 import { materialsCoverage } from './materials'
 import { refProblemOf } from './refSheet'
+import { auditSubjectRefs, subjectGapMessage } from './subjectRefs'
 import type { RuleIssue } from './rules'
 import type { ResultState } from './insertion'
 import type { Assembly, Asset, Beat, Entity, FieldSchema, ID, ProjectSettings } from './types'
@@ -186,6 +187,15 @@ function splitGate(input: GateInput): { errors: string[]; warns: string[] } {
     .filter(({ b }) => !filled(b.title) && !filled(b.dialogue))
     .map(({ i }) => i)
   if (blank.length) errors.push(`${blank.length} 个片段既没有标题也没有台词（${beatsLabel(blank)}）`)
+
+  /*
+   * 删主体时刻意不动片段绑定，让引用以「未绑定」显形 —— 但"显形"必须有人报。
+   * 只删实体、片段不报，②③④⑤ 看起来全都正常，直到出图才发现那几拍少人。
+   * 所以这里把它算成 ① 的结构错误：文案点名拍号与字段，下游 tab 也会因为它
+   * 带上「上游没做完」的提醒；出图 / 出片则直接按这条拦下。
+   */
+  const gap = auditSubjectRefs(input.beats, input.entities)
+  if (gap.missing.length) errors.push(subjectGapMessage(gap))
 
   return { errors, warns }
 }

@@ -49,11 +49,12 @@ out/
 coverage
 *.lcov
 
-# Misc lock files
-*.lock
+# 锁文件必须入库：新机器只有照着它装才能装出同一套依赖。
+# （曾经这里把 pnpm-lock.yaml 也忽略掉，结果 package.json 加了 three，
+#   锁文件里却一条都没有 —— clone 下来装出来的依赖是错的。）
+# npm / yarn 没用，它们的锁文件不进库，免得和 pnpm 打架。
 package-lock.json
 yarn.lock
-pnpm-lock.yaml
 
 # Demo video frames (Ref2VA workflow)
 shared_params/*.png
@@ -77,3 +78,17 @@ __pycache__/
 
 # 临时调试脚本（_ 前缀 = 一次性排障 / E2E 抓取，不入库）
 scripts/_*
+
+# 一次性补丁脚本：跑完就该删，留在库里只会被下一次 clone 误执行
+_fix*.py
+
+# 打包备份：仓库里不该出现整个项目的副本
+*.zip
+*.bak
+*.pinbak
+
+# WorkBuddy 会话记忆（属于工具，不属于这个项目）
+.workbuddy/
+
+# 后端后台进程的日志（重定向产生）
+server/.backend-*.log

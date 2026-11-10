@@ -303,31 +303,57 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, out)
 
     def _images(self, body: dict[str, Any]) -> None:
+        items = body.get("items")
+        batch = isinstance(items, list) and bool(items)
         prompt = str(body.get("prompt") or "").strip()
-        if not prompt:
+        if not batch and not prompt:
             raise HubError("prompt 不能为空", status=400)
         width, height = _parse_size(str(body.get("size") or ""))
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "negative": body.get("negative"),
+            "width": width,
+            "height": height,
+            "seed": body.get("seed"),
+            "steps": body.get("steps"),
+            "cfg": body.get("cfg"),
+            "workflow": body.get("workflow"),
+            "refs": body.get("refs"),
+            "images": body.get("images"),
+            "waitSec": body.get("waitSec"),
+        }
+        if batch:
+            payload["items"] = items
+        # OpenAI 的形状里没有「编辑」这个开关，只有图：给了图就是编辑。
+        # 生图与编辑是同一份权重的两条能力（config.GROUP_OF 里同组），
+        # 所以按图路由不会多一次装载 —— 反过来，把它们当两个模型才是错的。
+        cap = "image.edit" if _has_ref_images(payload) else "image.generate"
         res = self.hub.run(
-            "image.generate",
-            {
-                "prompt": prompt,
-                "negative": body.get("negative"),
-                "width": width,
-                "height": height,
-                "seed": body.get("seed"),
-                "steps": body.get("steps"),
-                "cfg": body.get("cfg"),
-                "workflow": body.get("workflow"),
-                "refs": body.get("refs"),
-                "images": body.get("images"),
-                "waitSec": body.get("waitSec"),
-            },
+            cap,
+            payload,
             timeout=float(body["timeoutSec"]) if body.get("timeoutSec") else None,
         )
+        created = _frag(int(time.time()))
+        if batch:
+            # 批量回多个 data 项，key 带回去让调用方对得上是哪一格
+            rows = res["data"] if isinstance(res["data"], list) else []
+            pieces: list[Any] = [b'{"created":' + created + b',"data":[']
+            for i, it in enumerate(rows):
+                if i:
+                    pieces.append(b",")
+                pieces.append(b'{"b64_json":"')
+                pieces.append((bytes(it.get("image") or b""),))
+                pieces.append(
+                    b'","key":' + _frag(it.get("key")) + b',"mime":'
+                    + _frag(it.get("mime") or "image/png") + b"}"
+                )
+            pieces.append(b'],"model":' + _frag(res["model"]) + b',"meta":' + _frag(res["meta"]) + b"}")
+            self._json_stream(200, pieces)
+            return
         self._json_stream(
             200,
             [
-                b'{"created":' + _frag(int(time.time())) + b',"data":[{"b64_json":"',
+                b'{"created":' + created + b',"data":[{"b64_json":"',
                 (bytes(res["data"]),),
                 b'","revised_prompt":' + _frag(prompt) + b'}],"model":'
                 + _frag(res["model"]) + b',"meta":' + _frag(res["meta"]) + b"}",
@@ -502,6 +528,20 @@ def _parse_size(size: str) -> tuple[int | None, int | None]:
         return int(a), int(b)
     except ValueError:
         return None, None
+
+
+def _has_ref_images(payload: dict[str, Any]) -> bool:
+    """这一份请求里到底带没带图：base64（images）或 input 目录里的文件名（refs）。
+
+    批量看每一条 —— 八条里只有一条挂了人物图，那一条也确实是「按图编辑」，
+    整批得走编辑能力，不然那一张的参考图会被执行器直接丢掉。
+    """
+    if payload.get("refs") or payload.get("images"):
+        return True
+    items = payload.get("items")
+    if isinstance(items, list):
+        return any(isinstance(it, dict) and (it.get("refs") or it.get("images")) for it in items)
+    return False
 
 
 def make_server(hub: Hub, host: str | None = None, port: int | None = None) -> ThreadingHTTPServer:

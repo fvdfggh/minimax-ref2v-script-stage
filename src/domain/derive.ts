@@ -14,7 +14,8 @@ import type {
   ProjectSettings,
   SeamAnalysis
 } from './types'
-import { AUTO_KINDS, DEFAULT_SETTINGS } from './types'
+import { AUTO_KINDS, DEFAULT_SETTINGS, isVoiceOnly } from './types'
+import { voiceModeOf } from './voiceMode'
 
 /* ------------------------------------------------------------------ *
  * 字段派生 —— 字段 Schema 数据驱动
@@ -62,7 +63,8 @@ export function deriveSubjectDefinitions(beats: Beat[], ctx: DeriveContext): str
   const ids = collectEntities(beats.filter((b) => !AUTO_KINDS.includes(b.kind)))
   const entities = ids
     .map((id) => ctx.entityById.get(id))
-    .filter((e): e is Entity => !!e)
+    // 只有声音的主体（旁白）不进 subject_definitions
+    .filter((e): e is Entity => !!e && !isVoiceOnly(e))
   return buildSubjectDefinitions(entities, langOf(ctx.settings))
 }
 
@@ -76,18 +78,21 @@ export function deriveRetentionAnalysis(beats: Beat[], ctx: DeriveContext): stri
   let shotNo = 0
   for (const b of beats) {
     shotNo++
-    const focus = resolveSubjectId(b)
+    const focus = resolveSubjectId(b, ctx.entityById)
     if (!focus) continue
     const list = shotsOf.get(focus) ?? []
     list.push(shotNo)
     shotsOf.set(focus, list)
     if (b.kind === 'dialogue') {
-      // 台词镜头同时也体现说话人
-      const speaker = b.speakerId
-      if (speaker && speaker !== focus) {
-        const l2 = shotsOf.get(speaker) ?? []
+      // 台词镜头同时也体现说话人；旁白不进画面，不参与 retention
+      const speaker = b.speakerId ? ctx.entityById.get(b.speakerId) : undefined
+      // 画外音且人不在这一拍：声音归他，但画面里没有他，别写"appears in"
+      const offScreen =
+        voiceModeOf(b) === 'voiceover' && !!speaker && !b.entities.includes(speaker.id)
+      if (speaker && !isVoiceOnly(speaker) && !offScreen && speaker.id !== focus) {
+        const l2 = shotsOf.get(speaker.id) ?? []
         l2.push(shotNo)
-        shotsOf.set(speaker, l2)
+        shotsOf.set(speaker.id, l2)
       }
     }
   }
@@ -112,7 +117,7 @@ export function deriveDetailedDescription(beats: Beat[], ctx: DeriveContext): st
   let cursor = 0
   beats.forEach((b, i) => {
     lines.push(
-      beatShotLine(b, i + 1, cursor, { settings: ctx.settings }, seeder.nameOf, seeder.subjectTagOf, seeder.sxTagOf)
+      beatShotLine(b, i + 1, cursor, { settings: ctx.settings, entityById: ctx.entityById }, seeder.nameOf, seeder.subjectTagOf, seeder.sxTagOf)
     )
     // 副帧一并计入，保证时间戳和实际段时长对得上
     cursor += paddedBeatFrames(b, ctx.settings, ctx.pad)
@@ -130,8 +135,8 @@ export const DERIVERS: Record<string, (beats: Beat[], ctx: DeriveContext) => str
 
 /**
  * 只派生 source === 'derived' 的字段。
- * `existing` 里存在的 key 视为「人工锁定」，不再自动覆盖
- * （通过「重置派生字段」移除锁定后即可恢复自动派生）。
+ * `existing` 里存在的 key 视为「有存稿」（手改或 AI 写），不再自动覆盖
+ * （在交付页点「恢复自动」清掉存稿后即可恢复自动派生）。
  */
 export function deriveFields(
   schema: FieldSchema[],

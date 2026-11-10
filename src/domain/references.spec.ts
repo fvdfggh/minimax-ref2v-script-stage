@@ -556,6 +556,21 @@ describe('refClause', () => {
     expect(s).not.toMatch(/identit/i)
     expect(s).not.toMatch(/face/i)
   })
+
+  it('有底图时编号从 2 起：底图占掉 image_1，参考图不能顶着它的号', () => {
+    const s = refClause([{ label: '林岚' }, { label: '周野' }], 2)
+    expect(s).toContain('<image2> is 林岚')
+    expect(s).toContain('<image3> is 周野')
+    expect(s).not.toContain('<image1>')
+  })
+
+  it('上传的图只说"一张参考图"，不硬安一个主体名', () => {
+    const s = refClause([{ label: 'IMG_2034', kind: 'other' }])
+    expect(s).toContain('<image1> is a reference image')
+    expect(s).not.toContain('IMG_2034')
+    // 来路不明的图没有"谁是谁"可换
+    expect(s).not.toMatch(/identit/i)
+  })
 })
 
 /**

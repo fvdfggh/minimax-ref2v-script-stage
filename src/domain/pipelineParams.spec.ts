@@ -321,10 +321,10 @@ describe('画布：像素密度 ↔ 宽高', () => {
     }
   })
 
-  it('默认画布 864×480 = 0.415 MP、比例 1.8', () => {
-    expect(canvasMegapixels(864, 480)).toBe(0.415)
+  it('默认画布 864×480 = 0.396 MP、比例 1.8（按 1024² 算，和节点口径一致）', () => {
+    expect(canvasMegapixels(864, 480)).toBe(0.396)
     expect(canvasRatio(864, 480)).toBeCloseTo(1.8, 5)
-    const back = canvasFromMegapixels(0.41472, 1.8)
+    const back = canvasFromMegapixels(0.396, 1.8)
     expect(back).toEqual({ width: 864, height: 480 })
   })
 

@@ -69,6 +69,52 @@ export function kindsForParam(paramName: string): ModelKind[] {
   return []
 }
 
+/**
+ * 对应后端 app.py 的 MODEL_DIR_KINDS 目录名侧。
+ *
+ * 旧版本扫描返回的是相对 `models/` 的路径（`vae/xxx.safetensors`），
+ * 而 ComfyUI 节点要的是相对**类别目录**的值（`xxx.safetensors`）。
+ * 这个集合只用来剥掉那一段历史前缀，不参与新的候选生成。
+ */
+const MODEL_DIR_NAMES = new Set([
+  'checkpoints',
+  'unet',
+  'diffusion_models',
+  'loras',
+  'vae',
+  'clip',
+  'text_encoders',
+  'clip_vision',
+  'latent_upscale_models',
+  'upscale_models',
+  'controlnet',
+  'model_patches',
+  'audio_encoders',
+  'moss_transcribe_diarize'
+])
+
+/**
+ * 把本机扫描候选归一成 ComfyUI 认的值。
+ *
+ * 之前下拉里同一个文件会出现两次：一次是 `vae/xxx.safetensors`（读盘），
+ * 一次是 `xxx.safetensors`（object_info 或工作流当前值）—— 前者还选了不生效。
+ * 剥掉类别目录名后两边对齐，顺带去重。真正的子目录（`sub/xxx.safetensors`）
+ * 必须保留，那是节点认的合法值。
+ */
+export function normalizeModelNames(list: string[]): string[] {
+  const out: string[] = []
+  for (const raw of list) {
+    const name = raw.replace(/\\/g, '/')
+    const slash = name.indexOf('/')
+    const value =
+      slash > 0 && MODEL_DIR_NAMES.has(name.slice(0, slash).toLowerCase())
+        ? name.slice(slash + 1)
+        : name
+    if (value && !out.includes(value)) out.push(value)
+  }
+  return out
+}
+
 export const useLocalStore = defineStore('local', () => {
   const root = ref('')
   const models = ref<LocalModels | null>(null)
@@ -88,16 +134,8 @@ export const useLocalStore = defineStore('local', () => {
   function candidatesFor(paramName: string): string[] {
     const kinds = kindsForParam(paramName)
     if (!kinds.length) return []
-    const out: string[] = []
-    for (const k of kinds) {
-      const list = filesOf(k)
-      // 节点里填的是相对 models/ 的路径，但很多自定义节点只认文件名，
-      // 所以两份都给，用户按节点实际行为挑。
-      for (const f of list) {
-        if (!out.includes(f)) out.push(f)
-      }
-    }
-    return out
+    // 值必须和 ComfyUI 的 Combo 一致（相对类别目录），否则选了也加载不到文件。
+    return normalizeModelNames(kinds.flatMap((k) => filesOf(k)))
   }
 
   async function load() {

@@ -60,7 +60,9 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
         >
           {{ result.state === 'voided' ? '成片已失效' : '待重跑' }}
         </n-tag>
-        <span v-if="row && !hasAnyClip" class="pb-none-inline">
+        <!-- 还在探测时不能说"缓存里还没有成片"：那是把"还没问"说成"问过了没有" -->
+        <span v-if="loading" class="pb-none-inline">正在读缓存…</span>
+        <span v-else-if="row && !hasAnyClip" class="pb-none-inline">
           缓存里还没有成片 · 先跑一采
         </span>
         <span class="muted mono" style="font-size: 11px">
@@ -83,11 +85,13 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
         <n-button
           size="tiny"
           quaternary
-          :disabled="!row"
+          :disabled="!row || loading"
           :title="
-            row
-              ? '把这一个段的成片写到导出目录（只复制缓存，不重新渲染）'
-              : '这一段现在没有成片：先跑一采，或检查缓存目录'
+            loading
+              ? '正在探测这一段的产物'
+              : row
+                ? '把这一个段的成片写到导出目录（只复制缓存，不重新渲染）'
+                : '这一段现在没有成片：先跑一采，或检查缓存目录'
           "
           @click="$emit('export')"
         >

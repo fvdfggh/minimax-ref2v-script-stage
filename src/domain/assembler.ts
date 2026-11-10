@@ -23,7 +23,7 @@ import type {
 import { DEFAULT_SETTINGS } from './types'
 
 /* ------------------------------------------------------------------ *
- * 组合引擎 —— 把 Beat 序列切成若干 ≤141 帧的段
+ * 组合引擎 —— 把 Beat 序列切成若干 ≤ maxSegmentFrames 帧的段
  *
  * 内置四种策略，代价函数加权：
  *   waste   : 剩余帧浪费

@@ -1,9 +1,28 @@
 import type { Provider } from '@/domain/types'
 
+/** 普通文本消息：项目里绝大多数 LLM 调用都是这一种，签名保持不变 */
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
   content: string
 }
+
+/**
+ * OpenAI 兼容的多模态 content part。
+ *
+ * 只有「按素材写故事原文」会带 image_url：视频先抽成关键帧，和图片一起按
+ * 顺序塞进来。直连和后端队列都只是把这个数组原样 JSON.stringify 出去。
+ */
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'low' | 'high' | 'auto' } }
+
+/** 带图消息。单独一个类型，免得把纯文本链路里写死 content:string 的地方全改一遍 */
+export interface VisionChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: ChatContentPart[]
+}
+
+export type AnyChatMessage = ChatMessage | VisionChatMessage
 
 export interface ChatParams {
   temperature?: number

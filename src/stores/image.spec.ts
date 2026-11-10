@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { db, setDbImpl, setKvImpl } from '@/db'
 import { createMemoryDb, createMemoryKv } from '@/db/memory'
-import { useImageStore, sizeToWH } from './images'
+import { useImageStore } from './images'
 import { useRegistryStore } from './registry'
 import { useBeatStore } from './beats'
 import type { Beat, Entity } from '@/domain/types'
@@ -71,7 +71,7 @@ describe('imageStore 提示词构造', () => {
   })
 })
 
-describe('关键帧提示词（本地工作流出图同样靠这一段文字）', () => {
+describe('关键帧提示词（出图时和参考图一起发出去）', () => {
   async function seed() {
     await db.entities.bulkPut([
       ent({ id: 'e1', name: '阿明', nameEn: 'Aming', type: 'character', textDesc: '黑发青年，灰外套' }),
@@ -116,18 +116,5 @@ describe('关键帧提示词（本地工作流出图同样靠这一段文字）'
     expect(p).toContain('Characters on screen: 路人')
     expect(p).not.toContain('路人 (')
     expect(p).not.toContain('Character design')
-  })
-})
-
-describe('尺寸换算（给 ComfyUI 的 width/height）', () => {
-  it('解析 1024x576 这类写法，认 × 与 *', () => {
-    expect(sizeToWH('1024x576')).toEqual({ width: 1024, height: 576 })
-    expect(sizeToWH('1024×576')).toEqual({ width: 1024, height: 576 })
-    expect(sizeToWH(' 512 * 512 ')).toEqual({ width: 512, height: 512 })
-  })
-
-  it('认不出来就留空，让工作流用回自己的尺寸', () => {
-    expect(sizeToWH(undefined)).toEqual({})
-    expect(sizeToWH('big')).toEqual({})
   })
 })

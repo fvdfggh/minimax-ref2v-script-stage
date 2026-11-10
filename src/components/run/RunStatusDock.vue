@@ -2,7 +2,7 @@
 /**
  * 全局运行状态浮窗。
  *
- * 为什么要有它：运行是一跑几十分钟的事，人不可能一直守在「运行」页 —
+ * 为什么要有它：运行是一跑几十分钟的事，人不可能一直守在「运行台」 —
  * 实际动线是提交完就回剧本台改下一集。以前回去之后**状态就彻底消失了**，
  * 想知道跑完没有只能反复切页面。这个浮窗把同一份 `run.jobs` 挂在右下角，
  * 在任何页面都能看到「第几段 / 多少 % / 跑了多久」。
@@ -10,10 +10,11 @@
  * 几条刻意的克制：
  *   - 只在有活时出现。空闲、或者结束超过 2 分钟，就整块消失 ——
  *     常驻一个"上次运行 3 天前"的角标，很快就会被当成噪音忽略。
- *   - 运行页不出现。那一页整块就是运行台，右下角再挂一个小的纯属重复。
- *   - 不自己起轮询。数据来自 run store 的 ws 推送 + 7 秒对账（store 里已有）；
- *     这里只负责显示，不新增一条会和它抢状态的数据源。
- *   - 未登录不读 kv。登录页也会挂载 App，这时候去读任务是必然 401 的。
+ *   - 运行台整页不出现（2026-11-05 三页合一后是同一个 `studio` 路由）：
+ *     那一页的页头和「运行状态」块就是进度台，右下角再挂一个小的纯属重复。
+ *   - 不自己起轮询。数据来自 run store 读的那份**后端任务表**（store 里按
+ *     有没有活跃任务自适应 2s / 20s）；这里只负责显示，不新增一条会和它抢状态的数据源。
+ *   - 未登录不读任务表。登录页也会挂载 App，这时候去读任务是必然 401 的。
  *
  * 只有"当前时刻"是这里自己的：每秒 +1，让耗时和「N 秒前」会自己动。
  */
@@ -21,13 +22,19 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton } from 'naive-ui'
 import { useRunStore, type RunJob } from '@/stores/run'
+import { useHubStore } from '@/stores/hub'
 import { useAuthStore } from '@/stores/auth'
 import { aggregate, isActiveStatus, recentFinish } from '@/domain/runStatus'
+import { hubIsActive } from '@/domain/hubStatus'
+import type { HubJob } from '@/domain/hubJob'
+import { serverByUrl, shortHost } from '@/domain/comfyServer'
 import RunJobRow from './RunJobRow.vue'
+import HubJobRow from './HubJobRow.vue'
 
 const route = useRoute()
 const router = useRouter()
 const run = useRunStore()
+const hub = useHubStore()
 const auth = useAuthStore()
 
 /** 展开 / 收起。默认收起 —— 它是个角标，不是面板 */
@@ -36,13 +43,28 @@ const open = ref(false)
 const now = ref(Date.now())
 let timer: ReturnType<typeof setInterval> | null = null
 
-const visible = computed(() => route.name !== 'login' && route.name !== 'run')
+const visible = computed(() => route.name !== 'login' && route.name !== 'studio')
 const agg = computed(() => aggregate(run.jobs))
 const activeJobs = computed(() => run.jobs.filter((j) => isActiveStatus(j.status)))
 const justDone = computed(() => (agg.value.count ? null : recentFinish(run.jobs, now.value)))
+/**
+ * 聚合队列里在排/在跑的那几条。
+ *
+ * 出图、写提示词也挂进这个角标：它们的活儿同样是"后端在干、浏览器只是看一眼"，
+ * 用户提交完就会回剧本台改下一集 —— 这时候右下角那句话是唯一还能看见的痕迹。
+ * 只列在排的，不列留档：几十张图的批量跑完后留一堆绿勾反而盖掉真正在跑的。
+ */
+const activeHub = computed(() => hub.jobs.filter(hubIsActive))
+const headHub = computed(() => activeHub.value[0] ?? null)
 
 /** 收起时只报最要紧的那一条：谁在跑 / 到哪了 */
 const head = computed(() => (activeJobs.value[0] as RunJob | undefined) ?? null)
+/** 多台机器时，收起态也要说清「哪台在跑」 */
+const headServerName = computed(() =>
+  head.value && run.servers.length > 1
+    ? serverByUrl(run.servers, head.value.baseUrl)?.name || shortHost(head.value.baseUrl)
+    : ''
+)
 
 /** 展开时列哪些：优先在跑的，没有就列刚结束的那一条 */
 const listJobs = computed<RunJob[]>(() => {
@@ -50,8 +72,33 @@ const listJobs = computed<RunJob[]>(() => {
   return justDone.value ? [justDone.value] : []
 })
 
+/**
+ * 按机器分组。
+ *
+ * 几台 ComfyUI 并行的时候，「3 个任务在跑」这种汇总没有意义 —— 用户要知道的是
+ * 「4090 上跑了两个、A100 空着」。只有一台机器时不出组标题，免得给常规场景
+ * 平白加一行噪音。
+ */
+const jobGroups = computed(() => {
+  const map = new Map<string, { key: string; name: string; jobs: RunJob[] }>()
+  for (const job of listJobs.value) {
+    const key = job.baseUrl || ''
+    let g = map.get(key)
+    if (!g) {
+      const server = serverByUrl(run.servers, key)
+      g = { key, name: server?.name || shortHost(key) || '未知服务', jobs: [] }
+      map.set(key, g)
+    }
+    g.jobs.push(job)
+  }
+  return [...map.values()]
+})
+const multiServer = computed(() => jobGroups.value.length > 1)
+
 /** 有活、或刚结束（2 分钟内），才露头 */
-const show = computed(() => visible.value && (agg.value.count > 0 || !!justDone.value))
+const show = computed(
+  () => visible.value && (agg.value.count > 0 || !!justDone.value || activeHub.value.length > 0)
+)
 
 function startTimer() {
   if (timer) return
@@ -68,24 +115,26 @@ function stopTimer() {
 
 function openRun(episodeId?: string) {
   if (episodeId) router.push(`/p/${episodeId}`)
-  else router.push('/run')
+  else router.push('/studio?view=comfy')
 }
-function toRunPage() {
-  void router.push('/run')
+/** 展开态底部那个入口：去运行台的 ComfyUI 任务列表（跨集，含看守状态） */
+function toStatusPage() {
+  void router.push('/studio?view=comfy')
 }
 
 /**
- * 挂载即接上：只有登录之后才去读任务表。
+ * 挂载即读一次任务表：只有登录之后才读（未登录必然 401）。
  * 路由守卫会在首屏导航时刷新登录态，所以这里 watch 而不是 onMounted 里读一次 ——
  * 首次挂载时 isLoggedIn 往往还是 false。
+ *
+ * `run.load()` 顺手把轮询起起来了：有活跃任务 2 秒读一次，全静了 20 秒。
+ * 刷新页面不再有"运行中 0%"的假象 —— 任务表在后端，读回来就是真实状态。
  */
 watch(
   () => auth.isLoggedIn,
   async (yes) => {
     if (!yes) return
     await run.load()
-    // load() 里如果发现还有活跃任务，会自己补连 ws 并立即对账，
-    // 这一步是刷新页面后能把"运行中 0%"拉回真实状态的关键。
     startTimer()
   },
   { immediate: true }
@@ -117,13 +166,15 @@ const BASE_TITLE = '剧本台'
 const originalTitle = typeof document === 'undefined' ? BASE_TITLE : document.title
 
 watch(
-  [() => agg.value.percent, () => agg.value.count, show],
+  [() => agg.value.percent, () => agg.value.count, () => activeHub.value.length, show],
   () => {
     if (typeof document === 'undefined') return
     if (show.value && agg.value.count) {
       document.title = agg.value.known
         ? `[${agg.value.percent}%] 运行中 · ${BASE_TITLE}`
         : `[排队] 运行中 · ${BASE_TITLE}`
+    } else if (show.value && activeHub.value.length) {
+      document.title = `[队列 ${activeHub.value.length}] ${headHub.value?.label || '模型调用'} · ${BASE_TITLE}`
     } else if (show.value && justDone.value) {
       document.title = `[完成] ${BASE_TITLE}`
     } else {
@@ -137,6 +188,14 @@ async function stop(job: RunJob) {
   await run.interrupt(job.id)
 }
 
+async function cancelHub(job: HubJob) {
+  try {
+    await hub.cancel(job.id)
+  } catch {
+    /* 取消失败由控制台页说，角标不弹窗 */
+  }
+}
+
 onUnmounted(() => {
   stopTimer()
   if (typeof document !== 'undefined') document.title = originalTitle
@@ -147,12 +206,20 @@ onUnmounted(() => {
   <div v-if="show" class="dock" :class="{ open }">
     <!-- 收起态：一条任务的一句话 -->
     <button v-if="!open" type="button" class="dock-pill" title="点开看运行详情" @click="open = true">
-      <span class="dock-dot" :class="{ pulse: agg.running, done: !agg.count }" />
+      <span
+        class="dock-dot"
+        :class="{ pulse: agg.running || activeHub.length, done: !agg.count && !activeHub.length }"
+      />
       <span class="dock-body">
         <span class="dock-line1">
           <template v-if="agg.count">
             <b>{{ agg.running ? '运行中' : '排队中' }}</b>
             <span class="muted"> · {{ head?.episodeName || head?.episodeId || '任务' }}</span>
+            <span v-if="headServerName" class="muted"> · {{ headServerName }}</span>
+          </template>
+          <template v-else-if="activeHub.length">
+            <b>{{ headHub?.status === 'running' ? '正在出图' : '排队出图' }}</b>
+            <span class="muted"> · {{ headHub?.label || '模型调用' }}</span>
           </template>
           <template v-else>
             <b>刚刚{{ justDone?.status === 'error' ? '出错' : '完成' }}</b>
@@ -162,6 +229,11 @@ onUnmounted(() => {
           <template v-if="agg.count">
             {{ agg.known ? `${agg.percent}%` : `${agg.count} 个待开跑` }}
             <template v-if="agg.count > 1"> · {{ agg.count }} 个任务</template>
+          </template>
+          <template v-else-if="activeHub.length">
+            <template v-if="headHub?.status === 'queued'">排第 {{ headHub.queuePosition || 1 }} 位</template>
+            <template v-else>{{ headHub?.progress?.phaseLabel || '正在跑' }}</template>
+            · 共 {{ activeHub.length }} 条 · 关掉页面也照跑
           </template>
           <template v-else>{{ justDone?.outputs?.length ?? 0 }} 个产物 · 点开看</template>
         </span>
@@ -174,24 +246,41 @@ onUnmounted(() => {
     <div v-else class="dock-card">
       <header class="dock-head">
         <span class="dock-title">
-          {{ agg.count ? `运行台 · ${agg.count} 个在跑` : '最近一次运行' }}
+          {{ agg.count ? `运行中 · ${agg.count} 个任务` : activeHub.length ? `聚合队列 · ${activeHub.length} 条` : '最近一次运行' }}
         </span>
         <button type="button" class="dock-x" title="收起" @click="open = false">×</button>
       </header>
       <div class="dock-list">
-        <RunJobRow
-          v-for="job in listJobs"
+        <HubJobRow
+          v-for="job in activeHub"
           :key="job.id"
           :job="job"
           :now="now"
           compact
           @open="openRun(job.episodeId)"
-          @stop="stop(job)"
+          @stop="cancelHub(job)"
+          @apply="hub.retryApply(job.id)"
+          @forget="hub.forget(job.id)"
         />
+        <template v-for="g in jobGroups" :key="g.key">
+          <div v-if="multiServer" class="dock-group">
+            <span class="dock-group-name">{{ g.name }}</span>
+            <span class="muted">{{ g.jobs.length }} 条</span>
+          </div>
+          <RunJobRow
+            v-for="job in g.jobs"
+            :key="job.id"
+            :job="job"
+            :now="now"
+            compact
+            @open="openRun(job.episodeId)"
+            @stop="stop(job)"
+          />
+        </template>
       </div>
       <footer class="dock-foot">
-        <n-button size="tiny" quaternary @click="toRunPage">打开运行台</n-button>
-        <span class="muted dock-src">ComfyUI 推送</span>
+        <n-button size="tiny" quaternary @click="toStatusPage">任务列表</n-button>
+        <span class="muted dock-src">后端在盯 · 关掉页面也照跑</span>
       </footer>
     </div>
   </div>
@@ -324,6 +413,19 @@ onUnmounted(() => {
   padding: 4px 8px;
   max-height: 260px;
   overflow-y: auto;
+}
+/* 多台机器时的分组小标题：只在该分组不是唯一一组时出现 */
+.dock-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 4px 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.dock-group-name {
+  font-weight: 600;
+  color: var(--text);
 }
 .dock-foot {
   display: flex;

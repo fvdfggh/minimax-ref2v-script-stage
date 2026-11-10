@@ -6,7 +6,7 @@
  * 一个只有当前值、点不开的下拉。
  */
 import { describe, expect, it } from 'vitest'
-import { kindsForParam } from './local'
+import { kindsForParam, normalizeModelNames } from './local'
 
 describe('kindsForParam —— 参数名 → 模型类别', () => {
   it('主模型类参数归到 model', () => {
@@ -39,5 +39,39 @@ describe('kindsForParam —— 参数名 → 模型类别', () => {
     expect(kindsForParam('model')).toEqual(['model'])
     expect(kindsForParam('audio_vae')).toEqual(['vae'])
     expect(kindsForParam('asr_model_path')).toEqual(['audio'])
+  })
+})
+
+describe('normalizeModelNames —— 模型候选归一', () => {
+  it('剥掉类别目录前缀，和 object_info 的值对齐后只留一份', () => {
+    expect(
+      normalizeModelNames([
+        'vae/minimax_h3_audio_vae_fp32.safetensors',
+        'minimax_h3_audio_vae_fp32.safetensors'
+      ])
+    ).toEqual(['minimax_h3_audio_vae_fp32.safetensors'])
+  })
+
+  it('真正的子目录要保留，那是 ComfyUI 认的合法值', () => {
+    expect(normalizeModelNames(['vae/taesd/taesdxl.safetensors'])).toEqual([
+      'taesd/taesdxl.safetensors'
+    ])
+  })
+
+  it('各类别目录名都认，Windows 反斜杠也归一', () => {
+    expect(
+      normalizeModelNames([
+        'diffusion_models\\h3.safetensors',
+        'text_encoders/t5.safetensors',
+        'loras\\x.safetensors'
+      ])
+    ).toEqual(['h3.safetensors', 't5.safetensors', 'x.safetensors'])
+  })
+
+  it('纯文件名、无关路径不动；空串丢掉', () => {
+    expect(normalizeModelNames(['h3.safetensors', 'other/h3.safetensors', ''])).toEqual([
+      'h3.safetensors',
+      'other/h3.safetensors'
+    ])
   })
 })

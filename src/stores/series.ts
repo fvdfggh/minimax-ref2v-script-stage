@@ -4,7 +4,7 @@ import { db, deleteProjectDeep, deleteSeriesDeep, kvGet, kvSet, saveOne } from '
 import { backendAssetUrl, backendUploadAsset, getBackendProject, setBackendProject } from '@/core/backend'
 import { uid, now } from '@/core/id'
 import { DEFAULT_FIELD_SCHEMA, DEFAULT_SETTINGS, isSeries, normalizeEntityType } from '@/domain/types'
-import type { Asset, Entity, ID, Project, RefSheet } from '@/domain/types'
+import type { Asset, Entity, ID, Project, ProjectSettings, RefSheet } from '@/domain/types'
 import { sheetOf } from '@/domain/refSheet'
 
 /** 项目层空主体的占位备注：被拆解结果回填时可以被替换 */
@@ -140,6 +140,28 @@ export const useSeriesStore = defineStore('series', () => {
     e.name = name
     e.updatedAt = now()
     await saveOne(db.projects, { ...e })
+  }
+
+  /**
+   * 写某一集的项目设置（比如「拼接版式」）。
+   *
+   * ★ 拼接配置 `compose` 的存储就在这一处——每集一份，用户改某一集的版式只落到
+   *   本集，不污染别的集。基于合并后的 settings 写回，顺手补齐老项目缺的键；
+   *   读的时候由 registry / SubjectManager 统一从 `settings.compose` 取（单一来源）。
+   */
+  async function updateEpisodeSettings(id: ID, changes: Partial<ProjectSettings>) {
+    const e = episodes.value.find((x) => x.id === id) ?? seriesList.value.find((x) => x.id === id)
+    if (!e) return
+    // 基于合并后的 settings 写回，顺手把老项目缺的键补齐
+    const next = { ...DEFAULT_SETTINGS, ...(e.settings ?? {}), ...changes }
+    e.settings = next
+    e.updatedAt = now()
+    await saveOne(db.projects, { ...e })
+    // 同步到 seriesList / episodes 的内存态，别让界面停在旧值
+    const inSeries = seriesList.value.find((x) => x.id === id)
+    if (inSeries) Object.assign(inSeries, next)
+    const inEpisodes = episodes.value.find((x) => x.id === id)
+    if (inEpisodes) Object.assign(inEpisodes, next)
   }
 
   /**
@@ -462,6 +484,7 @@ export const useSeriesStore = defineStore('series', () => {
       voiceDesc: srcEnt.voiceDesc ?? null,
       textDesc: srcEnt.textDesc ?? null,
       costumeDesc: srcEnt.costumeDesc ?? null,
+      previs: srcEnt.previs ?? null,
       nameEn: srcEnt.nameEn ?? null,
       voiceDescEn: srcEnt.voiceDescEn ?? null,
       textDescEn: srcEnt.textDescEn ?? null,
@@ -559,6 +582,7 @@ export const useSeriesStore = defineStore('series', () => {
       voiceDesc: srcEnt.voiceDesc ?? null,
       textDesc: srcEnt.textDesc ?? null,
       costumeDesc: srcEnt.costumeDesc ?? null,
+      previs: srcEnt.previs ?? null,
       nameEn: srcEnt.nameEn ?? null,
       voiceDescEn: srcEnt.voiceDescEn ?? null,
       textDescEn: srcEnt.textDescEn ?? null,
@@ -715,6 +739,7 @@ export const useSeriesStore = defineStore('series', () => {
     subjectsOf,
     addBlankSubject,
     fillBlankSubject,
+    updateEpisodeSettings,
     copyEntity,
     injectToEpisode,
     publishToEpisode,

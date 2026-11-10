@@ -384,9 +384,11 @@ export const useAdviceStore = defineStore('advice', () => {
         skipped.push(`修改段字段：段号 ${p.segment} 超出范围`)
         continue
       }
-      // ④ 的意见改中文工作稿，交付页的意见改英文终稿 —— 不能一律写中文侧
-      if (p.key === 'summary') await assembly.setSummary(pid, gid, p.value, lang)
-      else await assembly.setField(pid, gid, p.key, p.value, lang)
+      // ④ 的意见改中文工作稿，交付页的意见改英文终稿 —— 不能一律写中文侧。
+      // 同步页会按条指定写哪一侧，补丁自己带了 lang 就以它为准。
+      const side: Lang = p.lang ?? lang
+      if (p.key === 'summary') await assembly.setSummary(pid, gid, p.value, side, 'ai')
+      else await assembly.setField(pid, gid, p.key, p.value, side, 'ai')
       out.updated++
     }
     return out

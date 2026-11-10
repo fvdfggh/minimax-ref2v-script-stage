@@ -80,7 +80,7 @@ export function useSpeechStyle() {
         brief: opts.brief?.trim(),
         current: opts.current?.trim()
       }),
-      { temperature: 0.5 }
+      { temperature: 0.5, label: '定这句的念法' }
     )
 
     const style = normalizeSpeechStyle(raw)

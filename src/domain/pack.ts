@@ -6,6 +6,7 @@ import {
   extOf,
   visualNoiseAugOf
 } from './references'
+import { isVoiceOnly } from './types'
 import type { Asset, AssetActAs, Entity, ID, KeyframeRole, ProjectSettings } from './types'
 
 /* ------------------------------------------------------------------ *
@@ -25,8 +26,12 @@ import type { Asset, AssetActAs, Entity, ID, KeyframeRole, ProjectSettings } fro
  *   · editMode 必须是 "segment"，否则后端拿 global.prompt 当唯一提示词跑
  *   · refs 必须写在每个 segment 上，global.refs 只在 commonEnabled 时合并
  *
- * 帧长度：H3 只有 17k+5 一条网格（frame_align.minimax_align_frame_count），
- * 剧本台的「引用上段 17k」家族对面表示不了，导出时向上对齐并给出警告。
+ * 帧长度：对面 frame_align.minimax_align_frame_count(n, continuity) 有两条网格 ——
+ *   不引用上段：17k+5（5, 22, … 90, 107, 124, 141）
+ *   引用上段　：17k　（17, 34, … 85, 102, 119, 136）—— 少 5 帧
+ * 「引用上段」必须同时落到帧长家族、段 continuityFromPrev 和 output.continuityEnabled
+ * 三处：对面 ensureImageBatchTimeline 会按 continuity 从 durationSec 重算 frameCount，
+ * 少写一处 17k 就会被重新算回 17k+5。三者由 buildDirectorPack 统一从 refPrev 推出。
  * ------------------------------------------------------------------ */
 
 export const PACK_FORMAT = 'minimax-h3-director-pack'
@@ -51,19 +56,29 @@ const NAME_SAFE_RE = /[^A-Za-z0-9_-]+/g
 
 /* --------------------------- 帧长度 --------------------------- */
 
-/** 向上对齐到 H3 唯一的网格 17k+5（最小 5） */
-export function alignMiniMaxFrameCount(frames: number): number {
-  let n = Math.max(FRAME_OFFSET, Math.round(Number(frames) || FRAME_OFFSET))
-  while (n % FRAME_STEP !== FRAME_OFFSET) n += 1
+/**
+ * 向上对齐到 H3 网格。对面 frame_align.minimax_align_frame_count 的等价实现：
+ * continuity=true（引用上段）落 17k、offset=0 且最小 17；否则 17k+5、offset=5。
+ */
+export function alignMiniMaxFrameCount(frames: number, continuity = false): number {
+  const min = continuity ? FRAME_STEP : FRAME_OFFSET
+  const offset = continuity ? 0 : FRAME_OFFSET
+  let n = Math.max(min, Math.round(Number(frames) || min))
+  while ((((n - offset) % FRAME_STEP) + FRAME_STEP) % FRAME_STEP !== 0) n += 1
   return n
 }
 
-/** 对面 minimax_gen_timeline.durationToMiniMaxFrames 的等价实现 */
-export function durationToMiniMaxFrames(seconds: number, fps = PACK_FPS): number {
+/** 对面 minimax_gen_timeline.durationToMiniMaxFrames 的等价实现（含 continuity 网格） */
+export function durationToMiniMaxFrames(
+  seconds: number,
+  fps = PACK_FPS,
+  continuity = false
+): number {
   const a = Math.max(0.1, Number(seconds) || 0.1)
   const n = Math.max(FRAME_OFFSET, Math.round(a * fps))
-  const rem = (((FRAME_OFFSET - (n % FRAME_STEP)) % FRAME_STEP) + FRAME_STEP) % FRAME_STEP
-  return n + rem
+  const offset = continuity ? 0 : FRAME_OFFSET
+  const rem = (((offset - (n % FRAME_STEP)) % FRAME_STEP) + FRAME_STEP) % FRAME_STEP
+  return Math.max(continuity ? FRAME_STEP : FRAME_OFFSET, n + rem)
 }
 
 function roundDurationSec(seconds: number): number {
@@ -77,20 +92,37 @@ function roundDurationSec(seconds: number): number {
  * 重算 frameCount 并覆盖我们写的值，所以 durationSec 不是给后端看的，
  * 是给对面 UI 看的 —— 必须取那个「能被算回原帧数」的秒数。
  * 例：141 帧 → 5.6（写 5.875 会被算成 158）。
+ *
+ * 引用上段走 17k，帧数往往不是整秒或 0.1 秒的倍数（如 136f = 5.67s），
+ * 所以这一支再多扫一档 0.01 秒 —— 对面 quantizeDurationSec 也是两位小数。
  */
-export function preferredDurationSecFromFrames(frames: number, fps = PACK_FPS): number {
-  const f = Math.max(FRAME_OFFSET, Math.round(Number(frames) || FRAME_OFFSET))
+export function preferredDurationSecFromFrames(
+  frames: number,
+  fps = PACK_FPS,
+  continuity = false
+): number {
+  const min = continuity ? FRAME_STEP : FRAME_OFFSET
+  const f = Math.max(min, Math.round(Number(frames) || min))
   const rough = f / Math.max(fps, 0.001)
+  const matches = (s: number) => durationToMiniMaxFrames(s, fps, continuity) === f
+
   const intLo = Math.max(1, Math.floor(rough) - 1)
   const intHi = Math.ceil(rough) + 1
   for (let s = intLo; s <= intHi; s++) {
-    if (durationToMiniMaxFrames(s, fps) === f) return s
+    if (matches(s)) return s
   }
   const dLo = Math.max(1, Math.floor(rough * 10) - 2)
   const dHi = Math.ceil(rough * 10) + 2
   for (let t = dLo; t <= dHi; t++) {
     const s = roundDurationSec(t / 10)
-    if (durationToMiniMaxFrames(s, fps) === f) return s
+    if (matches(s)) return s
+  }
+  // 17k 家族：两位小数（对端 quantizeDurationSec 的精度）
+  const cLo = Math.max(1, Math.floor(rough * 100) - 20)
+  const cHi = Math.ceil(rough * 100) + 20
+  for (let t = cLo; t <= cHi; t++) {
+    const s = Math.round(t) / 100
+    if (matches(s)) return s
   }
   return roundDurationSec(rough)
 }
@@ -109,8 +141,17 @@ export interface PackSegmentInput {
   frames: number
   /** 六段式全文，即 composeSegmentText 的结果 */
   prompt: string
+  /**
+   * 「引用上段」—— 打包层唯一的连接真相源：帧长家族、段 continuityFromPrev、
+   * output.continuityEnabled 三处全由它推出来。首段会被强制按独立段处理。
+   */
   refPrev: boolean
+  /**
+   * 接缝自动判定 / 出片冻结值。保留给其它消费方与老数据兼容，
+   * buildDirectorPack **不读它**：写进 timeline 的 continuityFromPrev 以 refPrev 为准。
+   */
   continuityFromPrev: boolean
+  /** 「对齐下段」段级意图；只有 weldSeams=true 时才真的写进包里 */
   continuityToNext: boolean
   /** 本段出场实体，用于挑参考图；为空则只认提示词里的 <Picture N> */
   entities?: Entity[]
@@ -183,12 +224,15 @@ export interface PackBuildInput {
   width?: number
   height?: number
   /**
-   * 是否焊接接缝（把「本段尾帧要不要接下一段首帧」写进包里）。
+   * 「对齐下段」总开关：允许把段级 continuityToNext 写进包里。
    *
-   * 缺省 false，和 ComfyUI 导演节点一致（那边叫「对齐下段」，默认就是关）。
-   * 焊接要求下一段已有首帧视频缓存（frames_ht），新时间线首跑不存在那个缓存，
+   * 缺省 false，和 ComfyUI 导演节点的段级 continuityToNext 一致（默认关）。
+   * 它要求下一段已有首帧视频缓存（frames_ht），新时间线首跑没有那个缓存，
    * 导演节点会在 Phase 1 之前直接中止（"有片段没有可钉的下一段首帧缓存"）。
    * 只有重抽某段、要把它接到已出片的下一段上时，调用方才显式传 true。
+   *
+   * 注意：它**不是**段间引导（引用上段 / continuityEnabled）的开关。
+   * 后者由每段 refPrev 决定，见 buildDirectorPack；两者互不影响。
    */
   weldSeams?: boolean
 }
@@ -216,6 +260,7 @@ export function extractPictureNumbers(text: string): number[] {
 function usedPictures(seg: PackSegmentInput): number[] {
   const set = new Set(extractPictureNumbers(seg.prompt))
   for (const e of seg.entities ?? []) {
+    if (isVoiceOnly(e)) continue
     if (e.pictureN != null && e.pictureN > 0) set.add(e.pictureN)
   }
   return [...set].sort((a, b) => a - b)
@@ -381,15 +426,27 @@ export function buildDirectorPack(input: PackBuildInput): PackBuildResult {
   let cursor = 0
 
   input.segments.forEach((seg, i) => {
-    const rawFrames = Math.max(FRAME_OFFSET, Math.round(seg.frames))
-    const frames = alignMiniMaxFrameCount(rawFrames)
+    /**
+     * 「引用上段」= 对面的段间引导（continuity），同时决定三件事：
+     *   ① 帧长家族 17k（比独立段少 5 帧）
+     *   ② 段 continuityFromPrev（钉上一段尾帧）
+     *   ③ output.continuityEnabled（对面据此选网格，并从 durationSec 重算 frameCount）
+     * 三者必须一致：少写一处，对面 ensureImageBatchTimeline 就会把 17k 算回 17k+5。
+     * 首段没有上一段，强制按独立段处理。
+     */
+    const continuity = i > 0 && seg.refPrev === true
+    const minFrames = continuity ? FRAME_STEP : FRAME_OFFSET
+    const rawFrames = Math.max(minFrames, Math.round(seg.frames))
+    const frames = alignMiniMaxFrameCount(rawFrames, continuity)
     if (frames !== rawFrames) {
       warnings.push(
-        `seg${String(i + 1).padStart(2, '0')} 帧数 ${rawFrames} 不在 H3 的 17k+5 网格上，已对齐为 ${frames}。`
+        `seg${String(i + 1).padStart(2, '0')} 帧数 ${rawFrames} 不在 H3 的 ${continuity ? '17k' : '17k+5'} 网格上，已对齐为 ${frames}。`
       )
     }
 
     for (const e of seg.entities ?? []) {
+      // 旁白没有脸，不该出现在「这些主体还没有参考图」的清单里
+      if (isVoiceOnly(e)) continue
       const hasPic = !!e.pictureN && e.pictureN > 0 && assetByPicture.has(e.pictureN)
       if (!hasPic) noPicEntities.add(e.name)
     }
@@ -403,11 +460,13 @@ export function buildDirectorPack(input: PackBuildInput): PackBuildResult {
       if (n <= MAX_REFERENCE_IMAGES && !packNameByPicture.has(n)) missing.add(n)
     }
 
+    // 「引用上段」由 refPrev 一锤定音，不再被接缝自动判定或焊接开关改写。
+    // 「对齐下段」仍是独立的重抽开关：要下一段首帧缓存，首跑必须关。
     const weld = input.weldSeams === true
-    const continuityFromPrev = weld && i > 0 && seg.continuityFromPrev === true
+    const continuityFromPrev = continuity
     const continuityToNext = weld && seg.continuityToNext === true
     const id = `seg${String(i + 1).padStart(2, '0')}`
-    const durationSec = preferredDurationSecFromFrames(frames, PACK_FPS)
+    const durationSec = preferredDurationSecFromFrames(frames, PACK_FPS, continuity)
     const prompt = (seg.prompt ?? '').trim()
 
     /*
@@ -705,13 +764,13 @@ export function buildDirectorPack(input: PackBuildInput): PackBuildResult {
     )
   }
 
-  /* 「对齐下段」是重抽专用的：它要求下一段已有首帧视频缓存，新时间线首跑必然没有。
-   * 导演节点那边的默认值就是关，所以打包默认也不写 —— 只有重抽某段、明确要求焊接时
-   * 才由调用方显式传 weldSeams: true。 */
-  const continuityEnabled =
-    input.weldSeams === true &&
-    input.segments.length >= 2 &&
-    segments.some((s) => s.continuityFromPrev === true || s.continuityToNext === true)
+  /**
+   * 段间引导总开关：从第二段起只要有一段「引用上段」就打开。
+   * 对面 usesContinuityFrameGrid 靠它选 17k 网格；开着它只表示「钉上一段尾帧」，
+   * 顺序出片天然满足，首跑安全。真正要求下一段缓存的是 continuityToNext，
+   * 由独立的总开关 weldSeams 管（见 PackBuildInput），两者互不影响。
+   */
+  const continuityEnabled = segments.some((s) => s.continuityFromPrev === true)
 
   const packJson: Record<string, unknown> = {
     format: PACK_FORMAT,

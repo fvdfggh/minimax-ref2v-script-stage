@@ -22,7 +22,9 @@
  */
 import { computed, ref, watch } from 'vue'
 import { NButton, NInput, NModal, NSelect, useMessage } from 'naive-ui'
+import AiWrite from './common/AiWrite.vue'
 import { useImageStore } from '@/stores/images'
+import { useProviderStore } from '@/stores/provider'
 import { useRegistryStore } from '@/stores/registry'
 import { useSpeechStyle } from '@/composables/useSpeechStyle'
 import { normalizeSpeechStyle, speechStyleTags } from '@/domain/voiceStyle'
@@ -70,6 +72,7 @@ const emit = defineEmits<{
 
 const images = useImageStore()
 const registry = useRegistryStore()
+const provider = useProviderStore()
 const message = useMessage()
 
 const isAudio = computed(() => props.media === 'audio')
@@ -83,14 +86,11 @@ const prompt = ref('')
 const brief = ref('')
 /** 勾上的参考图（素材 id） */
 const picked = ref<Set<ID>>(new Set())
-/** AI 正在写提示词 */
-const writing = ref(false)
 const voiceText = ref('')
 /** 这句怎么念（s2-pro 的方括号标签）；空 = 不带情绪，按默认语气念 */
 const voiceStyle = ref('')
 /** 生成提示词时用户给的那句要求 */
 const styleBrief = ref('')
-const styling = ref(false)
 const speakerId = ref<ID | null>(null)
 const speechStyle = useSpeechStyle()
 
@@ -170,18 +170,17 @@ function toggleRef(id: ID): void {
 }
 
 /** 一键 AI 写提示词：把一句人话 + 勾选的参考图交给文本模型 */
-async function aiWrite(): Promise<void> {
-  if (writing.value) return
-  if (!brief.value.trim()) {
+async function aiWrite(brief: string): Promise<void> {
+  const trimmed = (brief ?? '').trim()
+  if (!trimmed) {
     err.value = '先写一句要求，AI 才知道要画什么（例如「雨夜街头，他回头看」）'
     return
   }
-  writing.value = true
   err.value = ''
   try {
     prompt.value = await images.suggestAssetPrompt({
       beatId: props.beat.id,
-      brief: brief.value,
+      brief: trimmed,
       refAssetIds: [...picked.value],
       asReference: isRef.value
     })
@@ -192,8 +191,6 @@ async function aiWrite(): Promise<void> {
     err.value = /fetch|network|ECONNREFUSED|timeout/i.test(raw)
       ? '连不上文本模型：先确认「模型设置」里的服务在跑（本地 llama 起没起），再点一次'
       : raw || '生成提示词失败'
-  } finally {
-    writing.value = false
   }
 }
 
@@ -204,19 +201,18 @@ async function aiWrite(): Promise<void> {
  * 出来就是平的。这一步就是把"他在压着火"翻成 `[angry] [low voice] [slow]`。
  * 生成了也允许手改 —— 模型不知道的，往往是导演心里那一层。
  */
-async function aiStyle(): Promise<void> {
-  if (styling.value) return
+/** 一键 AI 定念法：把台词 + 前后句 + 画面 + 说话人一起交给文本模型。 */
+async function aiStyle(brief: string): Promise<void> {
   const text = voiceText.value.trim()
   if (!text) {
     err.value = '先写下这一句要念什么，AI 才知道该怎么念'
     return
   }
-  styling.value = true
   err.value = ''
   try {
     voiceStyle.value = await speechStyle.suggest(props.beat, {
       text,
-      brief: styleBrief.value,
+      brief: (brief ?? '').trim(),
       current: voiceStyle.value
     })
     message.success('说话提示词已生成，可以再手改')
@@ -225,8 +221,6 @@ async function aiStyle(): Promise<void> {
     err.value = /fetch|network|ECONNREFUSED|timeout/i.test(raw)
       ? '连不上文本模型：先确认「模型设置」里的服务在跑，再点一次'
       : raw || '生成说话提示词失败'
-  } finally {
-    styling.value = false
   }
 }
 
@@ -365,15 +359,17 @@ function submit(andRun: boolean): void {
 
         <!-- 一句人话 → AI 写成画面语言：「主体 / 场景 / 机位」它会从这一段和勾选图里读 -->
         <div class="scd-ai">
-          <n-input
-            v-model:value="brief"
-            size="small"
-            placeholder="一句要求，例如：雨夜街头，他回头看，霓虹在湿地上反光"
-            @keydown.enter.prevent="aiWrite"
+          <AiWrite
+            title="生成这一帧的合成提示词"
+            hint="给一句要求，AI 从这一段和勾上的参考图写成画面语言。留空也能生成，但效果差很多。"
+            :presets="['雨夜街头霓虹反光', '白天改为黄昏', '换个机位']"
+            :busy="false"
+            :disabled="!provider.ready"
+            :disabled-reason="provider.ready ? '' : '还没配置文本模型'"
+            placement="bottom-start"
+            label="AI 写提示词"
+            @run="(b: string) => { brief = b; aiWrite(b) }"
           />
-          <n-button size="small" type="primary" ghost :loading="writing" @click="aiWrite">
-            AI 写提示词
-          </n-button>
           <button
             type="button"
             class="scd-link"
@@ -474,15 +470,17 @@ function submit(andRun: boolean): void {
           @blur="voiceStyle = normalizeSpeechStyle(voiceStyle)"
         />
         <div class="scd-ai">
-          <n-input
-            v-model:value="styleBrief"
-            size="small"
-            placeholder="一句要求，例如：他在压着火，说得又慢又低"
-            @keydown.enter.prevent="aiStyle"
+          <AiWrite
+            title="生成「这句怎么念」的说话提示词"
+            hint="给一句要求，AI 从台词、前后句和画面写情绪标签。留空也能生成，但效果差很多。"
+            :presets="['他压着火，又慢又低', '激动得近乎喊叫', '强忍哽咽']"
+            :busy="false"
+            :disabled="!provider.ready"
+            :disabled-reason="provider.ready ? '' : '还没配置文本模型'"
+            placement="bottom-start"
+            label="AI 写念法"
+            @run="(b: string) => { styleBrief = b; aiStyle(b) }"
           />
-          <n-button size="small" type="primary" ghost :loading="styling" @click="aiStyle">
-            AI 写念法
-          </n-button>
         </div>
         <div class="scd-sub">
           <template v-if="styleTags.length">
@@ -606,11 +604,6 @@ function submit(andRun: boolean): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-}
-.scd-ai :deep(.n-input) {
-  flex: 1;
-  min-width: 0;
 }
 .scd-link {
   flex: none;

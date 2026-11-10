@@ -1,7 +1,19 @@
 import specText from '../../../说明.txt?raw'
-import type { Asset, Beat, Entity, EntityKind, EntityType, FieldSchema, Lang, SeamAnalysis } from '@/domain/types'
+import type {
+  Asset,
+  Beat,
+  Entity,
+  EntityKind,
+  EntityType,
+  FieldSchema,
+  Lang,
+  SeamAnalysis,
+  VoiceMode
+} from '@/domain/types'
+import { isVoiceOnly } from '@/domain/types'
 import { subjectTag, sxTag } from '@/domain/registry'
 import { BEAT_KIND_LABEL, resolveSubjectId } from '@/domain/beats'
+import { VOICE_MODE_LABEL, voiceModeOf } from '@/domain/voiceMode'
 import { SPEECH_STYLE_TAGS } from '@/domain/voiceStyle'
 import type { ChatMessage } from './types'
 
@@ -58,6 +70,11 @@ export interface Stage1Beat {
   entities?: string[]
   /** 台词片段的说话人实体名 */
   speaker?: string
+  /**
+   * 台词方式：原文明确写成内心话 / 画外音时才给。
+   * 缺省 = 对白（说话人在画面里正常对口型）。
+   */
+  voice?: VoiceMode
   /**
    * 这一拍是「在时间上不连续地进入」（次日 / 三年后 / 闪回 / 梦境）。
    * 场景没变也标 —— 装配阶段判转场只认结构化字段，不猜文本。
@@ -121,7 +138,32 @@ export interface Stage1Options {
   batch?: Stage1Batch
   /** 项目层（母版）已有的主体：可引用、不许重复定义 */
   projectSubjects?: ProjectSubjectBrief[]
+  /** 原文下面「要求」模块里用户写的话；跟着原文一起进每一批拆解 */
+  requirement?: string
 }
+
+/**
+ * 用户补充要求块。
+ *
+ * 原文本身只说「发生了什么」，说不了「想怎么被拆」。这段话随原文一起进提示词，
+ * 但必须画好边界：它是取向，不是新的事实来源，也不能顶掉拆解/登记的硬性规则。
+ * system 里讲边界，user 里再贴一次原文，长提示词下不至于被稀释掉。
+ */
+function requirementBlock(text: string | undefined, boundary: string): string {
+  const t = (text ?? '').trim()
+  if (!t) return ''
+  return `\n── 用户补充要求（跟着故事原文一起给出）──\n${t}\n${boundary}`
+}
+
+function requirementUserLine(text: string | undefined): string {
+  const t = (text ?? '').trim()
+  if (!t) return ''
+  return `\n【我的要求】${t}\n（按系统提示词里的「用户补充要求」处理；这是取向说明，不是故事正文，不要把它写进片段内容）\n`
+}
+
+const STAGE1_REQUIREMENT_BOUNDARY =
+  '在不违反上面任何硬性规则的前提下优先满足：它只改变拆解的粗细、节奏、视角、保留与省略等取向；' +
+  '不能让台词拍合并动作、不能臆造原文没有的情节、不能改变输出 JSON 的字段结构。'
 
 /** 描述太长会挤占拆解本身的注意力，截断到一句半即可 */
 function clipDesc(s: string | null | undefined, max = 120): string {
@@ -255,6 +297,11 @@ export function buildStage1Messages(
    - entities 可以为空数组：纯场景镜（空镜、环境铺垫、换场）没有角色是允许的。
    - 不要把场景名重复写进 entities。
 17. 台词 Beat 必须额外给出 speaker，它的值必须同时出现在 entities 里，且该实体必须是 kind = speaking。
+    - voice：只有原文**明确**写成「心里想 / 内心独白 / OS / 暗想」时才给 "inner"；
+      明确写成「画外音 / 画外说」且说话人确定时给 "voiceover"；其余一律省略（对白）。
+      不要凭语气猜——没标就按对白处理。
+    - 原文是纯旁白、没有具体说话人时，不要硬造一个 speaker；那种声音交给主体登记里的
+      「只有声音」主体，拆解阶段不替它编人。
 18. 实体名必须与"已知实体"或你在 newEntities 里声明的名字完全一致，不允许出现第三种写法。
 19. 会说话的角色：只要在故事里发过声，kind 填 speaking，并必须给出固定音色描述 voiceDesc：
     - ${free}，一句话，形如${lang === 'zh' ? '"青年男声，略带沙哑，疲惫但坚定"' : '"speaking with a young male voice, slightly hoarse, tired but determined"'}
@@ -277,12 +324,14 @@ export function buildStage1Messages(
 ── B2. 外部项目主体（跨集复用的母版，优先复用）──
 - 下面是本集所属项目已有的主体（母版）。故事里出现它们时**直接按清单里的名字引用**
   （scene / entities / speaker 都可以用），不要因为本集还没有就另起一种写法，
-  也不要写进 newEntities —— 系统会自动把它们取用到本集。
+  也不要写进 newEntities —— 拆解只负责引用，取用到本集是「主体登记」页的事；
+  还没取用时这些引用会以未绑定显形，不要替它新建副本。
 - 只有清单里确实没有的主体，才登记进 newEntities。
 - 命中的主体沿用母版的设定，不要在本集重新描述它的长相 / 服装 / 音色。
 清单：
 ${projectSubjectBlock(options.projectSubjects)}
 ${batchRule}
+${requirementBlock(options.requirement, STAGE1_REQUIREMENT_BOUNDARY)}
 
 本集已有实体（可直接引用，不要重复放进 newEntities）：
 ${knownEntityNames.length ? knownEntityNames.join('、') : '（暂无）'}
@@ -297,6 +346,7 @@ ${knownEntityNames.length ? knownEntityNames.join('、') : '（暂无）'}
       "scene": "场景实体名，必填",
       "entities": ["其他主体实体名，可为空数组"],
       "speaker": "实体名，仅台词片段需要",
+      "voice": "inner|voiceover，仅原文明确标注时给出，其余省略",
       "transition": "true，仅时间跳跃进入的片段需要，其余省略"
     }
   ],
@@ -321,13 +371,13 @@ ${knownEntityNames.length ? knownEntityNames.join('、') : '（暂无）'}
 要求：每个片段都必须归属到一个场景；只输出本批范围内的片段。
 拆到一句话一个镜头：动作各自成拍，**台词拍只说话**，说话前的动作一律放在前面单独的片段里。
 ${scaleHint}
-
+${requirementUserLine(options.requirement)}
 <本批原文>
 ${story}`
         : `请拆解以下故事，并登记其中的实体（注意：每个片段都必须归属到一个场景）。
 拆到一句话一个镜头：动作各自成拍，**台词拍只说话**，说话前的动作一律放在前面单独的片段里。
 ${scaleHint}
-
+${requirementUserLine(options.requirement)}
 ${story}`
     }
   ]
@@ -345,10 +395,20 @@ ${titles.map((t) => `- ${t}`).join('\n')}
 
 /* ---------------- 只梳理实体（不拆片段） ---------------- */
 
+/** 实体梳理只认人，要求里讲拆解 / 节奏的部分对它无效 */
+const ENTITY_EXTRACT_REQUIREMENT_BOUNDARY =
+  '在不违反上面任何硬性规则的前提下优先满足：只采用与「认谁 / 主体命名 / 外观设定」有关的部分；' +
+  '涉及拆镜、节奏、镜头的要求与本步骤无关，直接忽略；不许据此臆造原文里没有的主体。'
+
 export function buildEntityExtractMessages(
   story: string,
   knownEntityNames: string[],
-  options: { language?: Lang; projectSubjects?: ProjectSubjectBrief[] } = {}
+  options: {
+    language?: Lang
+    projectSubjects?: ProjectSubjectBrief[]
+    /** 原文下面「要求」模块的内容 */
+    requirement?: string
+  } = {}
 ): ChatMessage[] {
   const free = (options.language ?? 'zh') === 'zh' ? '中文' : '英文'
   return [
@@ -371,6 +431,7 @@ export function buildEntityExtractMessages(
 
 ── 外部项目主体（跨集母版，直接引用，不要重复登记）──
 ${projectSubjectBlock(options.projectSubjects)}
+${requirementBlock(options.requirement, ENTITY_EXTRACT_REQUIREMENT_BOUNDARY)}
 
 本集已有实体：
 ${knownEntityNames.length ? knownEntityNames.join('、') : '（暂无）'}
@@ -385,7 +446,7 @@ ${knownEntityNames.length ? knownEntityNames.join('、') : '（暂无）'}
     },
     {
       role: 'user',
-      content: `故事原文：\n\n${story}`
+      content: `故事原文：\n\n${story}${requirementUserLine(options.requirement)}`
     }
   ]
 }
@@ -423,14 +484,20 @@ export function buildStage2Messages(
   const refNotes = referenceNotes(options.assets)
   const entityTable = entities
     .map((e) => {
+      const voiceOnly = isVoiceOnly(e)
       const parts = [
         `- name: ${e.name}`,
         `type: ${e.type}`,
         `kind: ${e.kind}`,
-        e.pictureN != null ? `picture: <Picture ${e.pictureN}>` : 'picture: 无（纯文本描述）',
+        voiceOnly ? 'only-voice: 是（旁白 / 画外音：只有声音，不进画面，不占主体编号）' : '',
+        voiceOnly
+          ? ''
+          : e.pictureN != null
+            ? `picture: <Picture ${e.pictureN}>`
+            : 'picture: 无（纯文本描述）',
         e.voiceDesc ? `voice: ${e.voiceDesc}` : '',
-        e.textDesc ? `visual: ${e.textDesc}` : '',
-        e.costumeDesc ? `costume: ${e.costumeDesc}` : ''
+        voiceOnly ? '' : e.textDesc ? `visual: ${e.textDesc}` : '',
+        voiceOnly ? '' : e.costumeDesc ? `costume: ${e.costumeDesc}` : ''
       ].filter(Boolean)
       return parts.join(' | ')
     })
@@ -439,11 +506,16 @@ export function buildStage2Messages(
   const beatTable = beats
     .map((b) => {
       const base = [`id: ${b.id}`, `kind: ${b.kind}`, `title: ${b.title}`]
-      if (b.kind === 'dialogue') base.push(`dialogue: ${b.dialogue ?? ''}`)
+      if (b.kind === 'dialogue') {
+        base.push(`dialogue: ${b.dialogue ?? ''}`)
+        const mode = voiceModeOf(b)
+        if (mode !== 'spoken') base.push(`voice: ${VOICE_MODE_LABEL[mode]}（${mode}）`)
+      }
       base.push(`当前场景: ${b.sceneId ? (entities.find((e) => e.id === b.sceneId)?.name ?? '未知') : '（未指定，必须补上）'}`)
       const sub = (b.entities ?? [])
-        .map((id) => entities.find((e) => e.id === id)?.name)
-        .filter(Boolean)
+        .map((id) => entities.find((e) => e.id === id))
+        .filter((e): e is Entity => !!e && !isVoiceOnly(e))
+        .map((e) => e.name)
         .join('+')
       base.push(`当前主体: ${sub || '（无，纯场景镜）'}`)
       return `- ${base.join(' | ')}`
@@ -472,21 +544,31 @@ export function buildStage2Messages(
 3. entities 必须是已知实体名单中的 name，用数组给出，可以为空数组（纯场景镜）；
    - 不要把场景名写进 entities。
 4. dialogue 类型的 Beat 的 speaker 必须是 kind 为 speaking 的实体，并出现在 entities 里。
-5. focus 是本镜头聚焦的主体。优先取 speaker；纯场景镜取场景名。
-6. direction 写景别与运镜，${free}，简短，例如 "${free === '中文' ? '中景，缓慢推近' : 'medium shot, slow push in'}"。
+   例外一：speaker 若是 only-voice 主体（旁白 / 画外音），speaker 照常填它的名字，
+   但**不要**把它写进 entities，也不要把它当 focus —— 它不进画面。
+   例外二：voice 标为 voiceover（画外音）时，speaker 可以不在 entities 里 —— 声音在画外，
+   人本来就可以不出镜；只有人在画面里（inner 内心话，或这一拍就是拍他）时才放进 entities。
+5. focus 是本镜头聚焦的主体。优先取 speaker（speaker 是 only-voice 时跳过）；
+   纯场景镜取场景名。
+6. direction 只写景别与机位角度，${free}，简短，例如 "${free === '中文' ? '中景，平视' : 'medium shot, eye level'}"。
+   ★ 默认是固定机位的切镜：绝大多数镜头**不写运镜**，换景别 / 换角度就够了。
+   只有这一拍的剧情明确需要镜头移动时才加**一个**运镜（缓推 / 拉远 / 横移 / 跟拍 / 手持），
+   例如 "${free === '中文' ? '特写，缓慢推近' : 'close-up, slow push in'}"；不要连着几拍都在动。
 7. visualDesc 写画面内容，${free}，简短，描述保留参考图中的哪些特征。
 8. ★ dialogue 类型的 Beat，visualDesc 只写**说话这一瞬间**：景别、构图、说话人的表情与视线。
    - 不得写身体动作（抬头 / 转身 / 伸手 / 递 / 推 / 走 / 坐 / 擦 / 握 / 拿 / 放下…）：
      那些动作在这一拍之前的镜头里已经做完了，写进来就等于「一边动一边说」。
    - 也不要把听者的反应写进台词拍 —— 反应属于它自己的 reaction Beat。
+   - voice 为 inner / voiceover 时，画面里的人在「说话」这件事上不张嘴：
+     只写表情、视线与口型闭合，不要写说话、张嘴、念白这类动作。
    - 非台词 Beat 不受此限，照常写动作。
 9. 不得引入名单外的实体；不得改动 Beat 的 kind 与顺序；不得编造新剧情。
 10. 必须为每一个输入的 Beat id 返回一条结果，id 原样返回。${
         batched
           ? `
 11. 本批只输出下面列出的 Beat id，不要多、不要少、不要复述上一批。
-12. 下面会给上一批已填好的几条细节，只用来对齐运镜与画面的措辞风格与粒度，
-    不要把它们的实体绑定或场景套到本批。`
+12. 下面会给上一批已填好的几条细节，只用来对齐景别 / 机位与画面的措辞风格与粒度，
+    它们写了运镜不代表本批也要写；不要把它们的实体绑定或场景套到本批。`
           : ''
       }
 
@@ -618,11 +700,15 @@ export function buildSegmentFillMessages(input: SegmentFillInput): ChatMessage[]
     .filter((e): e is Entity => !!e)
     .sort((a, b) => (a.subjectN ?? 999) - (b.subjectN ?? 999))
     .map((e) => {
+      const voice = e.voiceDesc ? `音色：${e.voiceDesc}` : '不说话'
+      if (isVoiceOnly(e)) {
+        // 旁白：只有声音。不要给它套 <Subject N>，也别让它去占 <Picture N>
+        return `- ${e.name} — 旁白（只有声音，不进画面，不占 <Subject N> / <Picture N>）；${voice}`
+      }
       const src =
         e.pictureN != null
           ? `参考图 <Picture ${e.pictureN}>`
           : '无参考图，按 subject_definitions 的文本描述'
-      const voice = e.voiceDesc ? `音色：${e.voiceDesc}` : '不说话'
       const tag = `${subjectTag(e)}${e.sx != null ? ` ${sxTag(e)}` : ''}`
       return `- ${tag} ${e.name} — ${src}；${voice}`
     })
@@ -630,8 +716,18 @@ export function buildSegmentFillMessages(input: SegmentFillInput): ChatMessage[]
 
   const structure = groupBeats
     .map((b, i) => {
-      const who = nameOf(b.speakerId) || nameOf(resolveSubjectId(b)) || '—'
-      const body = b.kind === 'dialogue' ? `says: ${b.dialogue ?? ''}` : b.visualDesc || b.title
+      const speaker = b.speakerId ? entityById.get(b.speakerId) : undefined
+      const who =
+        (speaker ? `${speaker.name}${isVoiceOnly(speaker) ? '（旁白）' : ''}` : '') ||
+        nameOf(resolveSubjectId(b, entityById)) ||
+        '—'
+      const mode = voiceModeOf(b)
+      const body =
+        b.kind === 'dialogue'
+          ? mode === 'spoken'
+            ? `says: ${b.dialogue ?? ''}`
+            : `${VOICE_MODE_LABEL[mode]}（says in an off-screen voiceover）: ${b.dialogue ?? ''}`
+          : b.visualDesc || b.title
       return `${String(i + 1).padStart(2, '0')}. [${BEAT_KIND_LABEL[b.kind]}] ${who} — ${body}`
     })
     .join('\n')
@@ -780,8 +876,11 @@ export function buildFixMessages(input: FixInput): ChatMessage[] {
     .map((id) => entityById.get(id))
     .filter((e): e is Entity => !!e)
     .map((e) => {
-      const pic = e.pictureN != null ? `<Picture ${e.pictureN}>` : '无参考图'
       const voice = e.voiceDesc ? `音色：${e.voiceDesc}` : '不说话'
+      if (isVoiceOnly(e)) {
+        return `- ${e.name} — 旁白（只有声音，不进画面，不占 <Subject N> / <Picture N>）；${voice}`
+      }
+      const pic = e.pictureN != null ? `<Picture ${e.pictureN}>` : '无参考图'
       const tag = `${subjectTag(e)}${e.sx != null ? ` ${sxTag(e)}` : ''}`
       return `- ${tag} ${e.name} — ${pic}；${voice}`
     })
@@ -789,8 +888,18 @@ export function buildFixMessages(input: FixInput): ChatMessage[] {
 
   const structure = groupBeats
     .map((b, i) => {
-      const who = nameOf(b.speakerId) || nameOf(resolveSubjectId(b)) || '—'
-      const body = b.kind === 'dialogue' ? `says: ${b.dialogue ?? ''}` : b.visualDesc || b.title
+      const speaker = b.speakerId ? entityById.get(b.speakerId) : undefined
+      const who =
+        (speaker ? `${speaker.name}${isVoiceOnly(speaker) ? '（旁白）' : ''}` : '') ||
+        nameOf(resolveSubjectId(b, entityById)) ||
+        '—'
+      const mode = voiceModeOf(b)
+      const body =
+        b.kind === 'dialogue'
+          ? mode === 'spoken'
+            ? `says: ${b.dialogue ?? ''}`
+            : `${VOICE_MODE_LABEL[mode]}（says in an off-screen voiceover）: ${b.dialogue ?? ''}`
+          : b.visualDesc || b.title
       return `${String(i + 1).padStart(2, '0')}. [${BEAT_KIND_LABEL[b.kind]}] ${who} — ${body}`
     })
     .join('\n')
@@ -830,8 +939,11 @@ export function buildFixMessages(input: FixInput): ChatMessage[] {
 5. 只把确实被修改过的字段放进 patches；没改的字段不要出现。
 6. 如果你的判断是某个问题靠改字段根本修不掉，把它写进 unfixable 数组并说明原因，不要硬改。
 7. 值为 1 的字段必须保留 <Subject N> 与 (Sx) 的严格对应；音色描述必须与给定的音色完全一致（含结尾的句号，之后跟 (Sx)）。
-8. 无配乐时 non_diegetic_music 只填 N/A。
-9. 输出必须是合法 JSON，不要输出解释文字或 Markdown 代码块标记。
+8. 旁白 / 画外音（only-voice 主体）只作为台词归属人：不要给它分配 <Subject N> / <Picture N>，也不要把它写进画面描述里。
+9. 画外音 / 内心话的台词行必须保留 says in an off-screen voiceover: 这个完整短语；
+   人在画面里时还要保留 while …'s lips remain completely closed。不得改写成普通的 says:。
+10. 无配乐时 non_diegetic_music 只填 N/A。
+11. 输出必须是合法 JSON，不要输出解释文字或 Markdown 代码块标记。
 
 输出 JSON 结构：
 ${jsonShape}`

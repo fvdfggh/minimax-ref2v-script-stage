@@ -96,10 +96,29 @@ describe('帧长度换算', () => {
     expect(durationToMiniMaxFrames(5.875)).toBe(141)
   })
 
-  it('引用上段（17k）家族会被向上对齐到 17k+5', () => {
+  it('独立段落 17k+5；引用上段落 17k（少 5 帧），两条网格互不串', () => {
     expect(alignMiniMaxFrameCount(136)).toBe(141)
     expect(alignMiniMaxFrameCount(141)).toBe(141)
     expect(alignMiniMaxFrameCount(3)).toBe(5)
+    expect(alignMiniMaxFrameCount(136, true)).toBe(136)
+    expect(alignMiniMaxFrameCount(141, true)).toBe(153)
+    expect(alignMiniMaxFrameCount(3, true)).toBe(17)
+  })
+
+  it('durationToMiniMaxFrames 按 continuity 选择网格', () => {
+    for (let s = 0.2; s <= 6; s += 0.1) {
+      expect(durationToMiniMaxFrames(s, 24, false) % 17).toBe(5)
+      expect(durationToMiniMaxFrames(s, 24, true) % 17).toBe(0)
+      expect(durationToMiniMaxFrames(s, 24, true)).toBeGreaterThanOrEqual(17)
+    }
+  })
+
+  it('17k 家族的 durationSec 能被对面按 continuity 算回原帧数', () => {
+    for (let k = 1; k <= 9; k++) {
+      const frames = 17 * k
+      const sec = preferredDurationSecFromFrames(frames, 24, true)
+      expect(durationToMiniMaxFrames(sec, 24, true)).toBe(frames)
+    }
   })
 })
 
@@ -191,32 +210,79 @@ describe('buildDirectorPack', () => {
     expect(res.warnings.some((w) => w.includes(String(MAX_REFERENCE_IMAGES)))).toBe(true)
   })
 
-  it('segments 的帧数落在 17k+5 上，durationSec 能算回来', () => {
+  it('引用上段的段保留 17k（不再被 +5），两段的 durationSec 各自算得回来', () => {
     const res = buildDirectorPack({
       settings: DEFAULT_SETTINGS,
-      segments: [seg({ frames: 136 }), seg({ id: 'g2', frames: 141 })],
+      segments: [seg({ frames: 141 }), seg({ id: 'g2', frames: 136, refPrev: true })],
       assets: [asset(1)]
     })
     const segments = res.timeline.segments as Array<Record<string, any>>
-    for (const s of segments) {
-      expect(s.frameCount % 17).toBe(5)
-      expect(durationToMiniMaxFrames(s.durationSec)).toBe(s.frameCount)
-    }
-    expect(res.warnings.some((w) => w.includes('136'))).toBe(true)
+    // 独立段：17k+5
+    expect(segments[0].frameCount).toBe(141)
+    expect(segments[0].continuityFromPrev).toBe(false)
+    expect(durationToMiniMaxFrames(segments[0].durationSec, 24, false)).toBe(141)
+    // 引用上段：17k，帧长原样进包，段间引导同步打开
+    expect(segments[1].frameCount).toBe(136)
+    expect(segments[1].continuityFromPrev).toBe(true)
+    expect(durationToMiniMaxFrames(segments[1].durationSec, 24, true)).toBe(136)
+    expect((res.timeline.output as any).continuityEnabled).toBe(true)
+    expect((res.packJson.output as any).continuityEnabled).toBe(true)
+    expect(res.timeline.totalFrames).toBe(277)
+    expect(res.warnings.some((w) => w.includes('136'))).toBe(false)
   })
 
-  it('连续性默认不焊（对齐下段默认关）；只有显式 weldSeams 才打开总开关', () => {
-    const segments = [seg(), seg({ id: 'g2', continuityFromPrev: true, continuityToNext: true })]
+  it('日志里那 6 段：引用上段的 5 段各少 5 帧，总长 693 → 668', () => {
+    // 15:10 提交日志原本是 90/124/124/107/141/107，全被对齐到 17k+5；
+    // 剧本台引用上段后本地帧长是 90/119/119/102/136/102，导出必须原样保留。
+    const local = [90, 119, 119, 102, 136, 102]
+    const res = buildDirectorPack({
+      settings: DEFAULT_SETTINGS,
+      segments: local.map((frames, i) =>
+        seg({ id: `g${i}`, frames, refPrev: i > 0 })
+      ),
+      assets: []
+    })
+    const segs = res.timeline.segments as Array<Record<string, any>>
+    expect(segs.map((s) => s.frameCount)).toEqual(local)
+    expect(res.timeline.totalFrames).toBe(668)
+    expect((res.timeline.output as any).continuityEnabled).toBe(true)
+    expect(segs.map((s) => s.continuityFromPrev)).toEqual([false, true, true, true, true, true])
+    // 每段的 durationSec 都必须能被对面按自己的网格算回原帧数
+    segs.forEach((s, i) => {
+      expect(durationToMiniMaxFrames(s.durationSec, 24, i > 0)).toBe(s.frameCount)
+    })
+    expect(res.warnings.some((w) => w.includes('网格上'))).toBe(false)
+  })
 
-    // 首跑/普通出片：导演节点的「对齐下段」默认关，包里也不写 —— 否则会因
-    // "下一段没有首帧缓存"在 Phase 1 之前直接中止。
+  it('首段即使标了 refPrev 也按独立段处理（没有上一段可钉）', () => {
+    const res = buildDirectorPack({
+      settings: DEFAULT_SETTINGS,
+      segments: [seg({ frames: 136, refPrev: true })],
+      assets: []
+    })
+    const s = (res.timeline.segments as Array<Record<string, any>>)[0]
+    expect(s.frameCount).toBe(141)
+    expect(s.continuityFromPrev).toBe(false)
+    expect((res.timeline.output as any).continuityEnabled).toBe(false)
+  })
+
+  it('段间引导由「引用上段」驱动；「对齐下段」只由 weldSeams 驱动，两者互不影响', () => {
+    const segments = [
+      seg({ frames: 141 }),
+      seg({ id: 'g2', frames: 136, refPrev: true, continuityToNext: true })
+    ]
+
+    // 没勾对齐下段：段间引导照开（第二段引用上段），但 continuityToNext 一个都不写
+    // —— 首跑不会因为"缺下一段首帧缓存"在 Phase 1 之前中止。
     const plain = buildDirectorPack({ settings: DEFAULT_SETTINGS, segments, assets: [] })
-    expect((plain.timeline.output as any).continuityEnabled).toBe(false)
+    expect((plain.timeline.output as any).continuityEnabled).toBe(true)
     const plainSegs = plain.timeline.segments as Array<Record<string, any>>
     expect(plainSegs[0].continuityFromPrev).toBe(false)
-    expect(plainSegs[1].continuityFromPrev).toBe(false)
+    expect(plainSegs[1].continuityFromPrev).toBe(true)
+    expect(plainSegs[1].frameCount).toBe(136)
+    expect(plainSegs.map((s) => s.continuityToNext)).toEqual([false, false])
 
-    // 重抽某段、要接到已出片的下一段时才显式焊接。
+    // 显式焊接：只放开 continuityToNext，段间引导仍是同一份状态
     const welded = buildDirectorPack({
       settings: DEFAULT_SETTINGS,
       segments,
@@ -225,9 +291,9 @@ describe('buildDirectorPack', () => {
     })
     expect((welded.timeline.output as any).continuityEnabled).toBe(true)
     const weldedSegs = welded.timeline.segments as Array<Record<string, any>>
-    expect(weldedSegs[0].continuityFromPrev).toBe(false)
-    expect(weldedSegs[1].continuityFromPrev).toBe(true)
+    expect(weldedSegs.map((s) => s.continuityToNext)).toEqual([false, true])
 
+    // 全片没有引用上段：段间引导保持关，即便显式焊接也只写 continuityToNext
     const one = buildDirectorPack({
       settings: DEFAULT_SETTINGS,
       segments: [seg({ continuityToNext: true })],
@@ -235,6 +301,7 @@ describe('buildDirectorPack', () => {
       weldSeams: true
     })
     expect((one.timeline.output as any).continuityEnabled).toBe(false)
+    expect((one.timeline.segments as Array<Record<string, any>>)[0].continuityToNext).toBe(true)
   })
 
   it('pack.json 用对面的 format 与任务类型标签', () => {
@@ -333,8 +400,7 @@ describe('段级参考素材（关键帧 / 音视频）', () => {
   it('链内段又挂了段首关键帧：提醒"上段尾帧 + 本段首帧"两个起点会打架', () => {
     const res = buildDirectorPack({
       settings: DEFAULT_SETTINGS,
-      // 只有显式焊接（weldSeams）时，continuityFromPrev 才真的当"链内"
-      weldSeams: true,
+      // 引用上段（链内）就能触发这条提醒，与 weldSeams 无关
       segments: [
         seg({ id: 'g1', frames: 141 }),
         seg({

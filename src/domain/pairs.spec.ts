@@ -79,6 +79,27 @@ describe('字段双语：写入', () => {
   })
 })
 
+describe('字段双语：写入来源', () => {
+  it('记下这一侧是手改还是 AI 写，互不影响', () => {
+    const p = withSide(undefined, 'zh', '手写', 1, 'user')
+    const q = withSide(p, 'en', 'ai text', 2, 'ai')
+    expect(q.zh?.by).toBe('user')
+    expect(q.en?.by).toBe('ai')
+  })
+
+  it('不传来源（程序同步）时沿用这一侧原有标记', () => {
+    const p = withSide(undefined, 'zh', '手写', 1, 'user')
+    const q = withSide(p, 'zh', '程序重排', 2)
+    expect(q.zh?.by).toBe('user')
+  })
+
+  it('早期数据没有来源，写入后也不会凭空变成手改', () => {
+    const legacy: FieldPair = { zh: { v: '旧稿', at: 0 } }
+    const q = withSide(legacy, 'zh', '程序重排', 2)
+    expect(q.zh?.by).toBeUndefined()
+  })
+})
+
 describe('字段双语：旧数据迁移', () => {
   it('含中文的归中文，纯英文的归英文', () => {
     const out = migrateLegacyPairs(
@@ -146,11 +167,49 @@ describe('字段双语：三方基线', () => {
     expect(isBehind('src-newer', 'en')).toBe(true)
   })
 
+  it('★ 没有基线 + 整段过期 → src-newer，不再按时间戳挑一侧', () => {
+    const p: FieldPair = {
+      zh: { v: '雨夜的便利店', at: 200 },
+      en: { v: 'a rainy convenience store', at: 100 }
+    }
+    expect(syncOf(p, 'src1', true)).toBe('src-newer')
+    // 有基线时整段过期只是兜底，基线说的算
+    expect(syncOf(synced('雨夜', 'rainy night', 'src1'), 'src1', true)).toBe('both')
+  })
+
   it('两侧都改过 → conflict，不能自动决定听谁的', () => {
     const p = synced('雨夜', 'rainy night', 'src1')
     const a = withSide(p, 'zh', '雨夜的便利店', 30)
     const b = withSide(a, 'en', 'a rainy store', 31)
     expect(syncOf(b, 'src1')).toBe('conflict')
+  })
+
+  it('★ 两份都改过、引用也变了 → 仍是 conflict，引用不改变结论', () => {
+    const p = synced('雨夜', 'rainy night', 'src1')
+    const a = withSide(p, 'zh', '雨夜的便利店', 30)
+    const b = withSide(a, 'en', 'a rainy store', 31)
+    expect(syncOf(b, 'src2')).toBe('conflict')
+  })
+
+  it('保留差异：三方都没动 → kept，不再算待同步', () => {
+    const p = synced('雨夜', 'rainy night', 'src1')
+    const kept = { ...p, ignored: baselineOf(p, 'src1', 40) }
+    expect(syncOf(kept, 'src1')).toBe('kept')
+    expect(isBehind('kept', 'zh')).toBe(false)
+    expect(isBehind('kept', 'en')).toBe(false)
+  })
+
+  it('★ 保留差异不是静音：任一侧再改就回到待判定', () => {
+    const p = synced('雨夜', 'rainy night', 'src1')
+    const kept = { ...p, ignored: baselineOf(p, 'src1', 40) }
+    const next = withSide(kept, 'zh', '雨夜的便利店', 50)
+    expect(syncOf(next, 'src1')).toBe('zh-newer')
+  })
+
+  it('★ 保留差异后引用再变 → 回到 src-newer', () => {
+    const p = synced('雨夜', 'rainy night', 'src1')
+    const kept = { ...p, ignored: baselineOf(p, 'src1', 40) }
+    expect(syncOf(kept, 'src2')).toBe('src-newer')
   })
 
   it('没给引用指纹时，不把引用当成变了', () => {

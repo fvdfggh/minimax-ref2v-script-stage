@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import json
+import queue
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -21,7 +23,13 @@ from modelhub.config import (
     estimate_vram_mb,
     load_config,
 )
-from modelhub.drivers import InvokeResult, Loaded
+from modelhub.drivers import (
+    DriverError,
+    InvokeResult,
+    Loaded,
+    Qwen21InprocDriver,
+    _read_line,
+)
 from modelhub.gpu import GpuProc, GpuStats
 from modelhub.scheduler import Hub, HubError
 
@@ -743,8 +751,14 @@ class RunStreamedResponseTest(unittest.TestCase):
 
         from modelhub.http_api import make_server
 
+        # 记下每次 hub.run 的能力名：别名路由（生图 vs 编辑）只看得到这一处，
+        # 响应 JSON 里是不带的。注意要在 class 外面取好 —— 方法里的 self 是 Stub。
+        calls: list[tuple[str, dict]] = []
+        self.calls = calls
+
         class Stub:
             def run(self, cap, payload, *, model_id=None, timeout=None):
+                calls.append((cap, payload))
                 return dict(result, capability=cap, model=model_id or "m", ok=True)
 
         srv = make_server(Stub(), "127.0.0.1", 0)
@@ -810,6 +824,63 @@ class RunStreamedResponseTest(unittest.TestCase):
         doc = self._post(port, "/v1/images/generations", {"prompt": "猫"})
         self.assertEqual(base64.b64decode(doc["data"][0]["b64_json"]), self.PNG)
         self.assertEqual(doc["data"][0]["revised_prompt"], "猫")
+        # 没带图 = 从零生成
+        self.assertEqual(self.calls[0][0], "image.generate")
+
+    def test_images_alias_routes_ref_images_to_edit(self):
+        """OpenAI 的形状里没有「编辑」这个开关，只有图：给了图就是编辑。
+
+        前端（出图弹窗 / 批量关键帧）只会发 `images: [dataURL]`，它不知道也
+        不该知道这边有两条能力。要是这里继续固定 `image.generate`，挂载的
+        参考图会被不认图的工作流直接丢掉 —— 用户看到的是一张「和参考图
+        完全无关」的新图，而接口是 200，什么都查不出来。
+        """
+        port = self._serve(
+            {"kind": "image", "data": self.PNG, "mime": "image/png", "meta": {}}
+        )
+        self._post(
+            port,
+            "/v1/images/generations",
+            {"prompt": "猫", "images": ["data:image/png;base64,AAAA"]},
+        )
+        self.assertEqual(self.calls[0][0], "image.edit")
+        self.assertEqual(self.calls[0][1]["images"], ["data:image/png;base64,AAAA"])
+
+        # refs（已经在 input 目录里的文件名）算同一条路
+        self._post(port, "/v1/images/generations", {"prompt": "猫", "refs": ["a.png"]})
+        self.assertEqual(self.calls[1][0], "image.edit")
+
+    def test_images_alias_batch_returns_one_data_row_per_item(self):
+        """一次提交 N 张：`data` 里每条带 `key`，调用方按 key 对回自己的格子。
+
+        `key` 拼错/漏掉是整批对不上号 —— 表现是「图挂到了另一段上」，
+        比报错更难查。
+        """
+        import base64
+
+        blobs = [self.PNG + bytes([i]) for i in range(2)]
+        port = self._serve(
+            {
+                "kind": "images",
+                "data": [
+                    {"key": str(i), "image": b, "mime": "image/png"}
+                    for i, b in enumerate(blobs)
+                ],
+                "mime": "image/png",
+                "meta": {"count": 2},
+            }
+        )
+        doc = self._post(
+            port,
+            "/v1/images/generations",
+            {"items": [{"key": "b1#1", "prompt": "p1"}, {"key": "b2#2", "prompt": "p2"}]},
+        )
+        self.assertEqual([r["key"] for r in doc["data"]], ["0", "1"])
+        for row, blob in zip(doc["data"], blobs):
+            self.assertEqual(base64.b64decode(row["b64_json"]), blob)
+        self.assertEqual(doc["meta"]["count"], 2)
+        # 批量：items 原样进 payload，顶层不要因为没有 prompt 就 400
+        self.assertEqual([i["key"] for i in self.calls[0][1]["items"]], ["b1#1", "b2#2"])
 
     def test_raw_flag_returns_the_bytes_untouched(self):
         """raw=true 是不编码的那条路：字节必须一模一样。"""
@@ -993,6 +1064,329 @@ class TaskGroupTest(unittest.TestCase):
             self.assertEqual(g["voice.design"], g["voice.synthesize"])
             self.assertEqual(g["image.generate"], g["image.edit"])
             self.assertNotEqual(g["image.generate"], g["text.generate"])
+
+
+class LoadWatchdogTest(unittest.TestCase):
+    """加载卡死不能再拖垮后续请求。
+
+    2026-11-10 现场：11/09 18:37 一次 ``load.start`` 之后再没有任何事件，
+    comfy-edit 槽永久停在 loading、加载锁被卡住的线程攥着；此后每一次带
+    参考图的生图都挂到剧本台 900s 超时。这里把「能自愈」钉死。
+    """
+
+    def _hub(self, d: str):
+        gpu = FakeGpu()
+        gpu.available = False  # 跳过 _bring_up 里那 0.6s 的显存实测等待
+        cfg = HubConfig(
+            gpu=GpuConfig(index=0, reserve_mb=768, min_free_mb=384,
+                          exclusive=True, swap_wait=0.0),
+            models=(make_spec("comfy-edit", "image.edit", vram=4000),),
+            runtime_dir=d, gc_interval=0, load_timeout=5.0,
+        )
+        drv = FakeDriver(gpu)
+        hub = Hub(cfg, gpu=gpu, drivers={"fake": drv})
+        hub.start()
+        return hub, drv
+
+    def test_卡死的加载会被复位_同一请求立刻重新拉起(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, drv = self._hub(d)
+            old_gate = hub._load_lock
+            old_gate.acquire()  # 模拟卡住的那条线程一直攥着加载锁
+            try:
+                slot = hub._slots["comfy-edit"]
+                with hub._cond:
+                    slot.state = "loading"
+                    slot.loading_since = time.monotonic() - 10.0
+                loaded = hub.acquire("image.edit", "comfy-edit", timeout=3.0)
+                self.assertEqual(slot.state, "ready")
+                self.assertIs(slot.loaded, loaded)
+                self.assertEqual(drv.started, ["comfy-edit"])
+                self.assertEqual(hub._load_generation, 1)
+                self.assertIsNot(hub._load_lock, old_gate, "旧锁必须被换掉")
+                watchdog = [e for e in hub.events() if e.get("watchdog")]
+                self.assertEqual(len(watchdog), 1)
+                self.assertEqual(watchdog[0]["kind"], "load.error")
+            finally:
+                old_gate.release()
+                hub.close()
+
+    def test_等加载锁有超时_不会无限挂(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, _drv = self._hub(d)
+            gate = hub._load_lock
+            gate.acquire()
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(HubError) as ctx:
+                    hub.acquire("image.edit", "comfy-edit", timeout=0.3)
+                self.assertLess(time.monotonic() - t0, 2.0, "不能挂着等几百秒")
+                self.assertEqual(ctx.exception.status, 503)
+                self.assertIn("加载锁", str(ctx.exception))
+                self.assertEqual(hub._slots["comfy-edit"].state, "error")
+            finally:
+                gate.release()
+                hub.close()
+
+    def test_上一代加载失败不能覆盖新一代的_ready(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, _drv = self._hub(d)
+            try:
+                slot = hub._slots["comfy-edit"]
+                with hub._cond:
+                    slot.state = "ready"
+                    slot.loaded = Loaded(pid=77, port=0, meta={})
+                    slot.refs = 1
+                hub._load_generation = 1
+                hub._fail_load(slot, 0, "上一代这才超时")
+                self.assertEqual(slot.state, "ready")
+                self.assertEqual(slot.refs, 1)
+                self.assertIsNotNone(slot.loaded)
+            finally:
+                hub.close()
+
+    def test_没卡够时间不复位_后台巡检会清掉僵尸并暴露耗时(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, _drv = self._hub(d)
+            try:
+                slot = hub._slots["comfy-edit"]
+                with hub._cond:
+                    slot.state = "loading"
+                    slot.loading_since = time.monotonic()
+                    self.assertFalse(hub._reset_if_stuck(slot))
+                self.assertEqual(hub._load_generation, 0)
+
+                with hub._cond:
+                    slot.loading_since = time.monotonic() - 12.0
+                st = hub.status()
+                self.assertGreaterEqual(st["resident"][0]["loadingSec"], 11)
+                self.assertEqual(st["resident"][0]["state"], "loading")
+                self.assertEqual(st["rotation"]["watchdogSec"], 5.0)
+
+                hub._watchdog_tick()
+                self.assertEqual(slot.state, "error")
+                self.assertEqual(hub._load_generation, 1)
+                self.assertIn("看门狗", slot.error)
+            finally:
+                hub.close()
+
+    def test_qwen21_worker_锁等不到时明确报错(self):
+        """worker 锁原来无限等：一次握手卡住，后面所有生图都僵在锁上。"""
+        drv = Qwen21InprocDriver()
+        drv._rpc_lock.acquire()
+        try:
+            spec = ModelSpec(
+                id="comfy-edit", capability="image.edit", driver="qwen21",
+                title="Qwen 编辑", extra={"rpcLockSec": 0.15},
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(DriverError) as ctx:
+                drv.start(spec, None, None)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertIn("worker 锁", str(ctx.exception))
+        finally:
+            drv._rpc_lock.release()
+
+
+class SharedRuntimeTest(unittest.TestCase):
+    """image.generate / image.edit 共用一份 qwen21 worker，不能再各加载一次。
+
+    2026-11-10 现场：给一张参考图 → 路由到 image.edit → comfy-edit 槽 idle
+    → 对同一个活着的 worker 发起第二次「加载」→ 那次加载卡住 → 之后所有
+    生图都挂到剧本台 900s 超时。这里把「不再有第二次加载」钉死。
+    """
+
+    def _hub(self, d: str, extra: tuple = ()):
+        gpu = FakeGpu()
+        gpu.available = False  # 跳过 _bring_up 里的显存实测等待
+        specs = [
+            make_spec("comfy-image", "image.generate", group="image"),
+            make_spec("comfy-edit", "image.edit", group="image"),
+            *extra,
+        ]
+        hub, drv = make_hub(specs, gpu, d)
+        drv.shared_runtime = True  # 一个驱动实例服务两个能力
+        return hub, drv
+
+    def test_带参考图不再触发第二次加载(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, drv = self._hub(d)
+            try:
+                a = hub.acquire("image.generate")
+                b = hub.acquire("image.edit")
+                self.assertIs(a, b, "必须是同一份运行时")
+                self.assertEqual(drv.started, ["comfy-image"], "编辑不该再拉一次 worker")
+                self.assertEqual(drv.stopped, [])
+                kinds = [e.get("kind") for e in hub.events()]
+                self.assertEqual(kinds.count("load.start"), 1)
+                self.assertIn("load.reuse", kinds)
+                reuse = [e for e in hub.events() if e.get("kind") == "load.reuse"][0]
+                self.assertEqual(reuse.get("from_"), "comfy-image")
+                self.assertEqual(reuse.get("model"), "comfy-edit")
+                self.assertEqual(hub._slots["comfy-edit"].state, "ready")
+            finally:
+                hub.close()
+
+    def test_共享运行时只卸载一次_兄弟槽一起清空(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, drv = self._hub(d)
+            try:
+                hub.acquire("image.generate")
+                hub.acquire("image.edit")
+                res = hub.unload("comfy-image", force=True, reason="测试")
+                self.assertTrue(res["unloaded"])
+                self.assertEqual(len(drv.stopped), 1, "两个槽指向同一个进程，只能停一次")
+                for sid in ("comfy-image", "comfy-edit"):
+                    self.assertIsNone(hub._slots[sid].loaded, f"{sid} 不该残留死 pid")
+                    self.assertEqual(hub._slots[sid].state, "idle")
+            finally:
+                hub.close()
+
+    def test_换组时共享运行时只算一次显存和一次stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            gpu = FakeGpu()
+            gpu.available = False
+            specs = [
+                make_spec("comfy-image", "image.generate", group="image"),
+                make_spec("comfy-edit", "image.edit", group="image"),
+                make_spec("llm", "text.generate", group="llm"),
+            ]
+            hub, drv = make_hub(specs, gpu, d)
+            drv.shared_runtime = True
+            try:
+                hub.acquire("image.generate")
+                hub.release("comfy-image")
+                hub.acquire("image.edit")
+                hub.release("comfy-edit")
+                hub.acquire("text.generate")
+                self.assertEqual(len(drv.stopped), 1, "共享运行时不能被 stop 两次")
+                self.assertIn(drv.stopped[0], ("comfy-image", "comfy-edit"))
+            finally:
+                hub.close()
+
+
+class FatalDriver(FakeDriver):
+    fatal = False
+
+    def invoke(self, spec, loaded, payload, cfg):
+        exc = DriverError("worker 中途退出（1）")
+        exc.fatal = self.fatal
+        raise exc
+
+
+class RuntimeInvalidationTest(unittest.TestCase):
+    """worker 死了之后槽位必须立刻失效，不能让后面的请求复用死 pid。"""
+
+    def _hub(self, d: str, fatal: bool):
+        gpu = FakeGpu()
+        gpu.available = False
+        cfg = HubConfig(
+            gpu=GpuConfig(index=0, reserve_mb=768, min_free_mb=384,
+                          exclusive=True, swap_wait=0.0),
+            models=(make_spec("shot", "image.generate"),),
+            runtime_dir=d, gc_interval=0,
+        )
+        drv = FatalDriver(gpu)
+        drv.fatal = fatal
+        hub = Hub(cfg, gpu=gpu, drivers={"fake": drv})
+        hub.start()
+        return hub, drv
+
+    def test_致命故障后下一次请求重新加载(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, drv = self._hub(d, True)
+            try:
+                with self.assertRaises(HubError):
+                    hub.run("image.generate", {"prompt": "x"})
+                slot = hub._slots["shot"]
+                self.assertIsNone(slot.loaded)
+                self.assertEqual(slot.state, "error")
+                kinds = [e.get("kind") for e in hub.events()]
+                self.assertIn("runtime.invalidated", kinds)
+                hub.acquire("image.generate")
+                self.assertEqual(len(drv.started), 2, "必须重新拉起 worker")
+            finally:
+                hub.close()
+
+    def test_业务错误不让worker失效(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub, drv = self._hub(d, False)
+            try:
+                with self.assertRaises(HubError):
+                    hub.run("image.generate", {"prompt": "x"})
+                self.assertEqual(hub._slots["shot"].state, "ready")
+                hub.acquire("image.generate")
+                self.assertEqual(len(drv.started), 1, "worker 还活着，不该重装")
+            finally:
+                hub.close()
+
+
+class _BlockingStream:
+    """readline 会一直阻塞，直到有人往队列里放一行。"""
+
+    def __init__(self):
+        self.q: queue.Queue = queue.Queue()
+
+    def readline(self):
+        return self.q.get()
+
+    def close(self):
+        pass
+
+
+class _FakeWorker:
+    def __init__(self):
+        self.stdout = _BlockingStream()
+        self.stdin = None
+
+    def poll(self):
+        return None
+
+    def kill(self):
+        pass
+
+
+class _FakeStdin:
+    def write(self, text):
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class WorkerIoTest(unittest.TestCase):
+    """一次 RPC 超时不能污染后续请求，也不能留下指向死进程的引用。"""
+
+    def test_超时后响应不丢_只有一个读线程(self):
+        proc = _FakeWorker()
+        self.assertIsNone(_read_line(proc, 0.12))
+        readers = [t for t in threading.enumerate() if t.name == "qwen21-reader"]
+        self.assertEqual(len(readers), 1, "每次 RPC 都另起读线程会抢同一行")
+        proc.stdout.q.put('{"ok":true}\n')
+        self.assertEqual((_read_line(proc, 1.0) or "").strip(), '{"ok":true}')
+        self.assertEqual(
+            len([t for t in threading.enumerate() if t.name == "qwen21-reader"]), 1
+        )
+        proc.stdout.q.put("")  # EOF，让读线程自然退出
+        self.assertEqual(_read_line(proc, 1.0), "")
+
+    def test_rpc故障后丢弃死worker并标记为fatal(self):
+        drv = Qwen21InprocDriver()
+        proc = _FakeWorker()
+        proc.stdin = _FakeStdin()
+        drv._popen = proc
+        drv._worker_key = "worker-key"
+        try:
+            with self.assertRaises(DriverError) as ctx:
+                drv._rpc(proc, {"op": "ping"}, 0.1)
+            self.assertTrue(ctx.exception.fatal)
+            self.assertIsNone(drv._popen, "下一次请求必须直接重起，不能再对死进程发 quit")
+            self.assertEqual(drv._worker_key, "")
+        finally:
+            proc.stdout.q.put("")
 
 
 if __name__ == "__main__":

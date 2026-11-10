@@ -38,11 +38,28 @@ export const useCacheBindStore = defineStore('cacheBind', () => {
   const scannedBase = ref('')
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
+  /** 正在进行的读盘：并发调用共用同一次，别各读各的再互相覆盖 */
+  let loading: Promise<void> | null = null
 
   async function load() {
     if (loaded.value) return
-    binds.value = await kvGet<Record<string, CacheBinding>>(KV_BINDS, {})
-    loaded.value = true
+    if (loading) return loading
+    loading = (async () => {
+      const remote = await kvGet<Record<string, CacheBinding>>(KV_BINDS, {})
+      /*
+       * 本地已有的键优先。
+       *
+       * 读盘是异步的，而「提交成功 → autoBind」可能在它返回之前就发生了。
+       * 以前这里直接 `binds.value = remote`：刚写进去的绑定被一份更旧的快照
+       * 盖掉，300ms 后这份空表又写回盘 —— 绑定就这么静默消失了，
+       * 下一次探测只能退回本地现编时间线。
+       */
+      binds.value = { ...remote, ...binds.value }
+      loaded.value = true
+    })().finally(() => {
+      loading = null
+    })
+    return loading
   }
 
   function scheduleSave() {

@@ -190,13 +190,15 @@ describe('级联：段内容指纹', () => {
     expect(segmentSourceHash(base, [{ ...ents[0], name: 'Chuci' }])).not.toBe(h)
   })
 
-  it('★ 英文词条变了同样要变指纹（英文终稿下派生字段用英文词条渲染）', () => {
+  it('★ 英文词条变了**不**变指纹（v4：翻译不是"改内容"，避免补字段→翻译→stale 死循环）', () => {
     const h = segmentSourceHash(base, ents)
-    expect(segmentSourceHash(base, [{ ...ents[0], nameEn: 'Chuci' }])).not.toBe(h)
-    expect(segmentSourceHash(base, [{ ...ents[0], voiceDescEn: 'a young male voice' }])).not.toBe(h)
-    expect(segmentSourceHash(base, [{ ...ents[0], textDescEn: 'dark robe, pale skin' }])).not.toBe(h)
+    // 实体英文词条变化不影响指纹
+    expect(segmentSourceHash(base, [{ ...ents[0], nameEn: 'Chuci' }])).toBe(h)
+    expect(segmentSourceHash(base, [{ ...ents[0], voiceDescEn: 'a young male voice' }])).toBe(h)
+    expect(segmentSourceHash(base, [{ ...ents[0], textDescEn: 'dark robe, pale skin' }])).toBe(h)
+    // 片段英文词条变化不影响指纹
     const withEn = [beat('a', 0, { title: '动作', sceneId: 'e1', entities: ['e1'], titleEn: 'Action shot' })]
-    expect(segmentSourceHash(withEn, ents)).not.toBe(h)
+    expect(segmentSourceHash(withEn, ents)).toBe(h)
   })
 
   it('片段顺序变了也算变了', () => {
@@ -314,8 +316,9 @@ describe('指纹口径：服装不该让段字段过期', () => {
   it('历史口径（含服装）的指纹在 legacy 里，老记录不会因口径升级被误判', () => {
     const legacy = legacySegmentSourceHashes(list, ents)
     expect(legacy).toContain(segmentSourceHash(list, ents, 3))
-    // 现行口径不在 legacy 里：否则升级后所有记录都会"永远没过期"
-    expect(legacy).not.toContain(segmentSourceHash(list, ents, FINGERPRINT_VERSION))
+    // v4（现行）在无英文内容时与 v2 等价：用 v2 生成的老记录应与现行口径匹配，
+    // 不会被误判为 stale（这正是断死循环的关键）。
+    expect(legacy).toContain(segmentSourceHash(list, ents, FINGERPRINT_VERSION))
   })
 
   it('只有服装不同的两份内容，在旧口径下指纹确实不同（证明兼容层在起作用）', () => {

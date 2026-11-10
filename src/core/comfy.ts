@@ -128,6 +128,13 @@ export async function comfyPing(base: string): Promise<{
   }
 }
 
+export interface ComfyQueueCounts {
+  /** 正在跑的那条 */
+  running: number
+  /** 排在前面的（含剧本台之外提交的） */
+  pending: number
+}
+
 export interface PromptSubmitResult {
   prompt_id?: string
   node_errors?: Record<string, unknown>
@@ -156,6 +163,25 @@ export interface ComfyQueue {
 
 export function comfyQueue(base: string): Promise<ComfyResult<ComfyQueue>> {
   return comfyProxy<ComfyQueue>(base, 'GET', '/queue', undefined, 10)
+}
+
+/**
+ * ComfyUI 自己的队列长度。
+ *
+ * 和剧本台的「任务表」是两件事：任务表只记我们提交的那些，`/queue` 是那台机器
+ * 上**所有人**排的队 —— 手动在 ComfyUI 界面点过一张图，也会算在这里。多台并行
+ * 的时候，判断"这台是不是空着、能不能再塞一跑"只能看这个。
+ *
+ * 读不出来就抛：调用方自己决定「不知道」怎么显示，别悄悄当成 0 条。
+ */
+export async function comfyQueueCounts(base: string): Promise<ComfyQueueCounts> {
+  const res = await comfyQueue(base)
+  if (!res.ok) throw new Error(`/queue 返回 HTTP ${res.status}`)
+  const body = res.json ?? {}
+  return {
+    running: Array.isArray(body.queue_running) ? body.queue_running.length : 0,
+    pending: Array.isArray(body.queue_pending) ? body.queue_pending.length : 0
+  }
 }
 
 export interface ComfyHistoryEntry {

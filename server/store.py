@@ -53,6 +53,17 @@ CONFIG_NAME = "config.json"
 INDEX_NAME = "index.json"
 PROVIDERS_NAME = "providers.json"
 
+#: 全局 kv 的目录名：**一个键一份文件**。
+#:
+#: 以前所有键挤在一个 kv.json 里，``get_kv`` 为了拿一个键要把整份解析一遍。
+#: 那份文件涨到 4.13MB（光是 ComfyUI 的 object_info 快照就 2.1MB），实测单次
+#: 读 105–134ms、写 251ms —— 而一次页面加载要读十几个键，光 JS 的 JSON.parse
+#: 就吃掉一秒多，且全压在那一个写锁上。拆开之后读一个键只碰它自己那份。
+KV_DIR_NAME = "kv"
+#: 老的单文件 kv。拆完改名成这个，不再是"活文件"，也留了后悔的余地。
+KV_LEGACY_NAME = "kv.json"
+KV_LEGACY_DONE = "kv.json.migrated"
+
 
 class WorkspaceError(Exception):
     """数据目录层面的可预期错误（id 非法、数据损坏、zip 不认）。"""
@@ -63,6 +74,16 @@ def _stamp() -> str:
 
 
 _WRITE_LOCK = threading.Lock()
+#: kv 拆键迁移的锁：第一次读键时可能有好几个线程同时进来，只能拆一次
+_KV_LOCK = threading.Lock()
+#: 集合的「读—改—写」锁。
+#:
+#: ``put_rows`` / ``delete_rows`` 是 read-modify-write：先把整张表读出来，改几行，
+#: 再整张写回去。``_atomic_write_json`` 只保证「这一次写」不会留下半个文件，
+#: 保证不了「两次改动不互相覆盖」—— 两个标签页同时保存、AI 修复和手改撞在一起，
+#: 后写的那份会把先写的那几行整行抹掉，而且谁都不会收到错误。
+#: 所以粒度是「整个集合操作」，用可重入锁（内部还会调 ``_atomic_write_json``）。
+_MUTATE_LOCK = threading.RLock()
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -122,6 +143,18 @@ def _atomic_write_json(path: Path, data: Any) -> None:
             return
         except OSError:
             raise last if last is not None else RuntimeError(f"写不进 {path}")
+
+
+def _safe_rename(src: Path, dst: Path) -> bool:
+    """改名，失败不抛（Windows 上文件被扫毒/索引器开着时 ``os.replace`` 会拒）。
+
+    返回是否真的改成功了：调用方据此决定"下次还要不要重试"。
+    """
+    try:
+        os.replace(src, dst)
+        return True
+    except OSError:
+        return False
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -297,20 +330,23 @@ class Workspace:
         incoming = [r for r in rows if isinstance(r, dict) and r.get("id")]
         if not incoming:
             return
-        current = self.get_collection(project_id, name)
-        by_id = {str(r.get("id")): r for r in current}
-        for row in incoming:
-            by_id[str(row.get("id"))] = row
-        _atomic_write_json(self._collection_path(project_id, name), list(by_id.values()))
+        with _MUTATE_LOCK:
+            current = self.get_collection(project_id, name)
+            by_id = {str(r.get("id")): r for r in current}
+            for row in incoming:
+                by_id[str(row.get("id"))] = row
+            _atomic_write_json(self._collection_path(project_id, name), list(by_id.values()))
 
     def delete_rows(self, project_id: str, name: str, ids: Iterable[str]) -> None:
         drop = {str(i) for i in ids}
         if not drop:
             return
-        rows = self.get_collection(project_id, name)
-        removed = [r for r in rows if str(r.get("id")) in drop]
-        kept = [r for r in rows if str(r.get("id")) not in drop]
-        _atomic_write_json(self._collection_path(project_id, name), kept)
+        with _MUTATE_LOCK:
+            rows = self.get_collection(project_id, name)
+            removed = [r for r in rows if str(r.get("id")) in drop]
+            kept = [r for r in rows if str(r.get("id")) not in drop]
+            _atomic_write_json(self._collection_path(project_id, name), kept)
+        # 删文件放在锁外：unlink 可能被占用/被杀毒软件拖着，没必要挡住别的写请求。
         # 素材行删了，文件也要跟着删：否则"移除参考图"只是在库里消失，
         # 磁盘上还留着一份，换图换几次就攒出一堆没人引用的文件。
         if name == "assets":
@@ -365,25 +401,69 @@ class Workspace:
         _atomic_write_json(self.project_dir(project_id) / "meta.json", meta)
 
     # ------------------------------ 全局 kv ------------------------------
+    #
+    # 一个键一份文件。键里带 ``:``、中文、项目 id，不能直接当文件名：
+    # 清洗成 ``[A-Za-z0-9._-]`` 再拼一段 sha1 前缀，既不会撞名也还认得出来。
+    # 同一份键的并发写在 ``_atomic_write_json`` 里已经串行化了。
+
+    def _kv_dir(self) -> Path:
+        return self.root / KV_DIR_NAME
+
+    def _kv_path(self, key: str) -> Path:
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", key).strip("._-")[:48] or "k"
+        return self._kv_dir() / f"{stem}-{digest}.json"
+
+    def _migrate_legacy_kv(self) -> None:
+        """把老的单个 kv.json 拆成键文件，只做一次。
+
+        老文件是**权威快照**：它在的时候，kv/ 下只可能是"上一次拆到一半"的残留，
+        两者内容同源；而老版本后端（或从备份还原）随时可能整份重写它，那份才是
+        最新的。所以这里按老文件覆盖写，不做"已有就跳过" —— 否则升级那一刻的
+        设置改动会丢。
+
+        迁移是"尽力而为"：写完再把老文件改名，改名失败也无所谓 —— 下次进来会
+        重跑一遍（幂等），只是多花一次解析。老文件坏了就改名成 ``.corrupt`` 留证：
+        留着它只会让每次读键都白解析一个 4MB 的坏文件。
+        """
+        with _KV_LOCK:
+            legacy = self.root / KV_LEGACY_NAME
+            if not legacy.is_file():
+                return
+            try:
+                data = _read_json(legacy, {})
+            except WorkspaceError:
+                _safe_rename(legacy, self.root / f"{KV_LEGACY_NAME}.corrupt")
+                return
+            bag = data if isinstance(data, dict) else {}
+            for key, value in bag.items():
+                try:
+                    _atomic_write_json(self._kv_path(str(key)), value)
+                except OSError:
+                    # 单个键写不进去就别改名老文件：至少数据还在原地
+                    return
+            _safe_rename(legacy, self.root / KV_LEGACY_DONE)
 
     def get_kv(self, key: str) -> tuple[bool, Any]:
         """不属于任何项目的零散键（当前项目 id、当前供应商 id）。"""
-        data = _read_json(self.root / "kv.json", {})
-        bag = data if isinstance(data, dict) else {}
-        return (key in bag), bag.get(key)
+        self._migrate_legacy_kv()
+        path = self._kv_path(key)
+        if not path.is_file():
+            return (False, None)
+        return (True, _read_json(path, None))
 
     def put_kv(self, key: str, value: Any) -> None:
-        data = _read_json(self.root / "kv.json", {})
-        bag = data if isinstance(data, dict) else {}
-        bag[key] = value
-        _atomic_write_json(self.root / "kv.json", bag)
+        self._migrate_legacy_kv()
+        _atomic_write_json(self._kv_path(key), value)
 
     def delete_kv(self, key: str) -> None:
-        data = _read_json(self.root / "kv.json", {})
-        bag = data if isinstance(data, dict) else {}
-        if key in bag:
-            del bag[key]
-            _atomic_write_json(self.root / "kv.json", bag)
+        self._migrate_legacy_kv()
+        try:
+            self._kv_path(key).unlink()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise WorkspaceError(f"删除失败 kv/{key}: {exc}") from exc
 
     # ------------------------------ 供应商 ------------------------------
 

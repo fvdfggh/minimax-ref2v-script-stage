@@ -400,6 +400,37 @@ describe('意见补丁：应用与级联', () => {
     expect(res.beats.updated).toBe(0)
     expect(s.beats.ordered.map((b) => b.title).join('|')).toBe(before)
   })
+
+  /* ---------------- 同步：一条补丁只写一侧 ---------------- */
+
+  it('★ 每条段字段补丁按自己的 lang 写，中英两侧互不覆盖', async () => {
+    const s = await seed()
+    const gid = s.groupIds()[0]
+    const res = await s.advice.apply(
+      {
+        fields: [
+          { segment: 1, key: 'summary', value: '中文新稿', lang: 'zh' },
+          { segment: 1, key: 'summary', value: 'English draft', lang: 'en' }
+        ]
+      },
+      s.groupIds()
+    )
+    expect(res.fields.updated).toBe(2)
+    expect(s.assembly.getSummary(gid, 'zh')).toBe('中文新稿')
+    expect(s.assembly.getSummary(gid, 'en')).toBe('English draft')
+  })
+
+  it('没写 lang 的补丁跟随调用方指定的那一侧', async () => {
+    const s = await seed()
+    const gid = s.groupIds()[0]
+    await s.advice.apply(
+      { fields: [{ segment: 1, key: 'summary', value: '只写英文' }] },
+      s.groupIds(),
+      'en'
+    )
+    expect(s.assembly.getSummary(gid, 'en')).toBe('只写英文')
+    expect(s.assembly.getSummary(gid, 'zh')).toBe('')
+  })
 })
 
 /* ------------------------------------------------------------------ *
@@ -488,6 +519,18 @@ describe('模型补丁清洗', () => {
     ).toHaveLength(1)
   })
 
+  it('段字段的 lang 只接受 zh / en，其它值归一成「按阶段默认」', () => {
+    const out = normalizeAdvice({
+      fields: [
+        { segment: 1, key: 'summary', value: 'x', lang: 'en' },
+        { segment: 1, key: 'summary', value: 'y', lang: 'fr' as never }
+      ]
+    })
+    expect(out.fields).toHaveLength(2)
+    expect(out.fields![0].lang).toBe('en')
+    expect(out.fields![1].lang).toBeUndefined()
+  })
+
   it('分组与段字段补丁的必填项缺失时被丢弃', () => {
     const out = normalizeAdvice({
       groups: [
@@ -502,5 +545,71 @@ describe('模型补丁清洗', () => {
     expect(out.groups![0].atBeatIndex).toBe(7)
     expect(out.fields).toHaveLength(1)
     expect(out.fields![0].segment).toBe(2)
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * 白模预演补丁清洗
+ *
+ * 预演补丁里全是坐标、秒数和角度：取整会把 0.6 秒的走位变成 1 秒，
+ * 缺分量的坐标写进去就是 NaN。宁可不套用，也不能写坏预演记录。
+ * ------------------------------------------------------------------ */
+
+describe('预演补丁清洗', () => {
+  it('合法的机位 / 站位 / 动作补丁原样保留，秒数不取整', () => {
+    const out = normalizeAdvice({
+      previs: [
+        { op: 'camera', shot: 1, cameraPosition: [0, 1.6, 4], cameraTarget: [0, 1, 0], fov: 32, cameraMove: 'push' },
+        { op: 'blocking', shot: 2, who: '林晚', position: [1, 0, 2], rotationY: -30 },
+        { op: 'action-insert', shot: 2, who: '林晚', actionId: 'walk', startSec: 0.6, durationSec: 1.4, distance: -0.8 },
+        { op: 'action-update', shot: 2, who: '林晚', action: 1, durationSec: 0.9 },
+        { op: 'action-delete', shot: 2, who: '林晚', action: 2 }
+      ]
+    })
+    expect(out.previs).toHaveLength(5)
+    expect(out.previs![0].fov).toBe(32)
+    expect(out.previs![0].cameraPosition).toEqual([0, 1.6, 4])
+    expect(out.previs![1].rotationY).toBe(-30)
+    expect(out.previs![2].startSec).toBe(0.6)
+    expect(out.previs![2].durationSec).toBe(1.4)
+    expect(out.previs![2].distance).toBe(-0.8)
+  })
+
+  it('action-insert 没给开始时间时补 0', () => {
+    const out = normalizeAdvice({
+      previs: [{ op: 'action-insert', shot: 1, who: '林晚', actionId: 'nod' }]
+    })
+    expect(out.previs![0].startSec).toBe(0)
+  })
+
+  it('缺定位 / 坐标分量不全 / 未知 op 的补丁被丢弃', () => {
+    const out = normalizeAdvice({
+      previs: [
+        { op: 'camera', shot: 1 },
+        { op: 'blocking', shot: 1, who: '', position: [1, 0, 2] },
+        { op: 'blocking', shot: 1, who: '林晚' },
+        { op: 'blocking', shot: 0, who: '林晚', position: [1, 0, 2] },
+        { op: 'action-insert', shot: 1, who: '林晚' },
+        { op: 'action-update', shot: 1, who: '林晚', action: 1 },
+        { op: 'action-delete', shot: 1, who: '林晚' },
+        { op: 'fly', shot: 1 } as never,
+        { op: 'camera', shot: 1, cameraPosition: [0, 1] as never },
+        { op: 'camera', shot: 1, fov: 40, cameraMove: '' }
+      ]
+    })
+    expect(out.previs).toHaveLength(1)
+    expect(out.previs![0].op).toBe('camera')
+    expect(out.previs![0].fov).toBe(40)
+  })
+
+  it('时长 <= 0、动作序号 < 1、坐标含 NaN 的补丁被丢弃', () => {
+    const out = normalizeAdvice({
+      previs: [
+        { op: 'action-insert', shot: 1, who: '林晚', actionId: 'walk', durationSec: 0 },
+        { op: 'action-delete', shot: 1, who: '林晚', action: 0 },
+        { op: 'blocking', shot: 1, who: '林晚', position: [0, Number.NaN, 1] as never }
+      ]
+    })
+    expect(out.previs).toHaveLength(0)
   })
 })

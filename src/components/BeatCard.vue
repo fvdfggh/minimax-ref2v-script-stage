@@ -18,7 +18,7 @@ import { NButton, NCheckbox, NDropdown, NInput, NInputNumber, NSelect, NTag } fr
 import { BEAT_KIND_COLOR, BEAT_KIND_LABEL, beatIssueLabel } from '@/domain/beats'
 import { beatFrames, countHanzi, dialogueFrames, secondsFromFrames } from '@/domain/timing'
 import type { Beat, BeatKind, Entity, ID, ProjectSettings } from '@/domain/types'
-import { AUTO_KINDS } from '@/domain/types'
+import { AUTO_KINDS, isVoiceOnly } from '@/domain/types'
 
 const props = defineProps<{
   beat: Beat
@@ -62,7 +62,14 @@ const frames = computed(() => beatFrames(props.beat, props.settings))
 const seconds = computed(() => secondsFromFrames(frames.value, props.settings.fps))
 const autoFrames = computed(() => dialogueFrames(props.beat.dialogue, props.settings.fps))
 const hanziCount = computed(() => countHanzi(props.beat.dialogue))
-const issue = computed(() => beatIssueLabel(props.beat))
+const issue = computed(() => beatIssueLabel(props.beat, props.entityById))
+/**
+ * 「主体」下拉只列画面主体。旁白会被 normalizeBeat 塞进 entities 里（为了保住
+ * speaker 绑定），但它不该以裸 id 出现在这个多选框里 —— 选项表里也没有它。
+ */
+const visualEntities = computed(() =>
+  (props.beat.entities ?? []).filter((id) => !isVoiceOnly(props.entityById.get(id) ?? {}))
+)
 const isAuto = computed(() => AUTO_KINDS.includes(props.beat.kind))
 const kindColor = computed(() => BEAT_KIND_COLOR[props.beat.kind as BeatKind] ?? '#6b7280')
 
@@ -346,7 +353,7 @@ function onDrop(e: DragEvent) {
         <n-select
           size="small"
           multiple
-          :value="beat.entities ?? []"
+          :value="visualEntities"
           :options="entityOptions"
           placeholder="角色 / 道具，纯场景镜可留空"
           :max-tag-count="2"

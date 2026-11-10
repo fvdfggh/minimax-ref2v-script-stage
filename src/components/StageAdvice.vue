@@ -15,13 +15,23 @@ import { usePipelineStore } from '@/stores/pipeline'
 import { useProjectStore } from '@/stores/project'
 import { useProviderStore } from '@/stores/provider'
 import { useRegistryStore } from '@/stores/registry'
-import { ADVICE_STAGE_LABEL } from '@/core/llm/advice'
+import {
+  ADVICE_BEAT_BLOCKS,
+  ADVICE_BEAT_BLOCK_KEYS,
+  ADVICE_STAGE_LABEL,
+  limitAdviceToFocus
+} from '@/core/llm/advice'
 import type {
+  AdviceBeatBlock,
+  AdviceFocus,
+  AdvicePrevisBrief,
+  AdvicePrevisPatch,
   AdviceStage,
   AdviceInput,
   AdviceSegmentBrief,
   StageAdvice
 } from '@/core/llm/advice'
+import type { PrevisPatchRow } from '@/previs/advice'
 import type { Beat, Entity } from '@/domain/types'
 import DetailModal from './DetailModal.vue'
 import InfoTip from './common/InfoTip.vue'
@@ -40,6 +50,22 @@ const props = defineProps<{
    * 两个悬浮球会叠在右下角 —— 一个压着另一个，谁也点不准。
    */
   inline?: boolean
+  /**
+   * 白模预演阶段专用：预演记录不在库里，补丁由页面自己读写。
+   * 清单给模型、explain 做预览、apply 落盘。
+   */
+  previs?: {
+    brief: AdvicePrevisBrief
+    explain: (patch: AdvicePrevisPatch) => PrevisPatchRow[]
+    apply: (patch: AdvicePrevisPatch) => { applied: number; skipped: string[] }
+  }
+  /**
+   * ② 细节填充的「分块选中」：调用方（勾选片段模式）传进来的一批 beat id 快照。
+   * 只在用户切到「选中的 N 块」时才生效；不传 / 空 = 这个页面没有分块能力。
+   */
+  focusBeatIds?: string[]
+  /** 是否显示「要改哪些字段块」chips：目前只有细节填充开 */
+  blockPicker?: boolean
 }>()
 
 const emit = defineEmits<{ applied: [] }>()
@@ -66,8 +92,84 @@ const report = ref<string[]>([])
 const ordered = computed(() => beats.ordered)
 const settings = computed(() => project.settings)
 
-/** 需要分组/段字段的阶段才算视图，前面的阶段没必要付这份开销 */
-const withSegments = computed(() => props.stage !== 'split' && props.stage !== 'enrich')
+/* --------------------------- 分块选中 --------------------------- */
+
+/**
+ * 「先选块，再提意见」。
+ *
+ * 只把选中的**片段**和**字段块**交给模型是不够的：提示词是"请"，模型偶尔会
+ * 顺手改没勾的片段。所以 activeFocus 同时喂给提示词和 limitAdviceToFocus ——
+ * 回来之后按同一份范围再裁一遍，预览里看到的就一定是能落盘的那几条。
+ */
+const focusOnly = ref(false)
+const blocks = ref<Set<AdviceBeatBlock>>(new Set(ADVICE_BEAT_BLOCK_KEYS))
+
+/** beat id → 全片清单序号（1 起）。清单是模型看到的编号口径，不是 id */
+const focusIndexes = computed(() => {
+  const ids = new Set(props.focusBeatIds ?? [])
+  if (!ids.size) return []
+  const out: number[] = []
+  ordered.value.forEach((b, i) => {
+    if (ids.has(b.id)) out.push(i + 1)
+  })
+  return out
+})
+
+const hasFocus = computed(() => focusOnly.value && focusIndexes.value.length > 0)
+
+/** 悬在「选中的 N 块」上能看清到底是哪几块，不用回列表数描边 */
+const focusTitles = computed(() =>
+  focusIndexes.value
+    .map((n) => `${n}. ${ordered.value[n - 1]?.title || '（无标题）'}`)
+    .join('\n')
+)
+
+const activeFocus = computed<AdviceFocus | undefined>(() => {
+  const beatIndexes = hasFocus.value ? focusIndexes.value : undefined
+  const beatBlocks =
+    props.blockPicker && blocks.value.size < ADVICE_BEAT_BLOCK_KEYS.length
+      ? ADVICE_BEAT_BLOCK_KEYS.filter((k) => blocks.value.has(k))
+      : undefined
+  if (!beatIndexes?.length && !beatBlocks?.length) return undefined
+  return { beatIndexes, beatBlocks }
+})
+
+const scopeText = computed(() => {
+  const where = hasFocus.value ? `选中的 ${focusIndexes.value.length} 块` : '全片片段'
+  const what =
+    props.blockPicker && blocks.value.size < ADVICE_BEAT_BLOCK_KEYS.length
+      ? ` · ${ADVICE_BEAT_BLOCKS.filter((b) => blocks.value.has(b.key))
+          .map((b) => b.label)
+          .join(' / ')}`
+      : ''
+  return where + what
+})
+
+function toggleBlock(key: AdviceBeatBlock) {
+  const next = new Set(blocks.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  blocks.value = next
+}
+
+/** 从工具条的「提意见修改 N」进来：直接落在「选中的块」上 */
+function openWithFocus() {
+  focusOnly.value = true
+  panelOpen.value = true
+}
+
+/** 右下角悬浮球进来：按全片打开，想收窄在抽屉里自己切 */
+function openPanel() {
+  focusOnly.value = false
+  panelOpen.value = true
+}
+
+defineExpose({ openWithFocus })
+
+/** 需要分组/段字段的阶段才算视图，主体登记与预演不碰段，没必要付这份开销 */
+const withSegments = computed(
+  () => !['split', 'enrich', 'subjects', 'previs'].includes(props.stage)
+)
 
 const views = computed(() => {
   if (!withSegments.value) return []
@@ -84,7 +186,14 @@ const views = computed(() => {
 })
 
 const segmentBriefs = computed<AdviceSegmentBrief[]>(() =>
-  views.value.map((v, i) => ({ index: i + 1, beats: v.beats, fields: v.delivery, stale: v.stale }))
+  views.value.map((v, i) => ({
+    index: i + 1,
+    beats: v.beats,
+    // 同步页要同时看中英两侧才知道该改哪边；其它阶段仍按交付口径给一份
+    fields: props.stage === 'sync' ? v.fields : v.delivery,
+    fieldsEn: props.stage === 'sync' ? v.fieldsEn : undefined,
+    stale: v.stale
+  }))
 )
 
 const groupIds = computed(() => views.value.map((v) => v.group.id))
@@ -93,11 +202,13 @@ const groupIds = computed(() => views.value.map((v) => v.group.id))
 
 interface ChangeRow {
   key: string
-  kind: '实体' | '片段' | '分段' | '字段'
+  kind: '实体' | '片段' | '分段' | '字段' | '预演'
   op: string
   target: string
   changes: Array<{ label: string; before: string; after: string }>
   reason?: string
+  /** 定位不到 / 参数非法：能看但不能勾 */
+  blocked?: boolean
 }
 
 const OP_LABEL: Record<string, string> = {
@@ -106,8 +217,31 @@ const OP_LABEL: Record<string, string> = {
   delete: '删除',
   split: '切开',
   merge: '合并',
-  refPrev: '引用上段'
+  refPrev: '引用上段',
+  camera: '改机位',
+  blocking: '改站位',
+  'action-insert': '加动作',
+  'action-update': '改动作',
+  'action-delete': '删动作'
 }
+
+/**
+ * 每个阶段只认自己那一类补丁。
+ *
+ * 模型偶尔会越界（在主体页回分镜补丁、在预演页回段字段），
+ * 越界的一律不渲染也不应用 —— 各阶段的写入口本来就该分开。
+ */
+const allows = computed(() => {
+  const stage = props.stage
+  const structural = !['subjects', 'sync', 'previs'].includes(stage)
+  return {
+    entities: stage === 'subjects' || !['sync', 'previs'].includes(stage),
+    beats: structural,
+    groups: structural,
+    fields: stage !== 'subjects' && stage !== 'previs',
+    previs: stage === 'previs'
+  }
+})
 
 function beatAt(n?: number): Beat | undefined {
   if (!n || n < 1) return undefined
@@ -135,33 +269,44 @@ function diff(
   return { label, before: b || '（空）', after: after === null ? '（清空）' : a || '（空）' }
 }
 
+/**
+ * 拆解阶段只按已有主体引用，不在这里增删改主体 ——
+ * 主体只从「主体登记」页控制。模型顺带给的主体补丁一律不渲染、不应用。
+ */
+const splitBlocksEntities = computed(() => props.stage === 'split')
+const splitSkippedEntities = computed(() =>
+  splitBlocksEntities.value ? (result.value?.entities ?? []).length : 0
+)
+
 const rows = computed<ChangeRow[]>(() => {
   const a = result.value
   if (!a) return []
   const out: ChangeRow[] = []
 
-  ;(a.entities ?? []).forEach((p, i) => {
-    const cur = entityOf(p.name)
-    const changes = [
-      diff('类型', cur?.type, p.type),
-      diff('说话', cur?.kind, p.kind),
-      diff('音色', cur?.voiceDesc ?? undefined, p.voiceDesc),
-      diff('外观', cur?.textDesc ?? undefined, p.textDesc),
-      diff('英文名', cur?.nameEn ?? undefined, p.nameEn),
-      diff('英文音色', cur?.voiceDescEn ?? undefined, p.voiceDescEn),
-      diff('英文外观', cur?.textDescEn ?? undefined, p.textDescEn)
-    ].filter(Boolean)
-    out.push({
-      key: `e${i}`,
-      kind: '实体',
-      op: p.op,
-      target: `${p.name}${cur ? '' : '（新建）'}`,
-      changes: changes as ChangeRow['changes'],
-      reason: p.reason
+  if (allows.value.entities && !splitBlocksEntities.value) {
+    ;(a.entities ?? []).forEach((p, i) => {
+      const cur = entityOf(p.name)
+      const changes = [
+        diff('类型', cur?.type, p.type),
+        diff('说话', cur?.kind, p.kind),
+        diff('音色', cur?.voiceDesc ?? undefined, p.voiceDesc),
+        diff('外观', cur?.textDesc ?? undefined, p.textDesc),
+        diff('英文名', cur?.nameEn ?? undefined, p.nameEn),
+        diff('英文音色', cur?.voiceDescEn ?? undefined, p.voiceDescEn),
+        diff('英文外观', cur?.textDescEn ?? undefined, p.textDescEn)
+      ].filter(Boolean)
+      out.push({
+        key: `e${i}`,
+        kind: '实体',
+        op: p.op,
+        target: `${p.name}${cur ? '' : '（新建）'}`,
+        changes: changes as ChangeRow['changes'],
+        reason: p.reason
+      })
     })
-  })
+  }
 
-  ;(a.beats ?? []).forEach((p, i) => {
+  if (allows.value.beats) (a.beats ?? []).forEach((p, i) => {
     const cur = p.op === 'insert' ? undefined : beatAt(p.index)
     const label = p.op === 'insert' ? `插到 #${p.afterIndex ?? 0} 之后` : `#${p.index}`
     const changes = [
@@ -194,7 +339,7 @@ const rows = computed<ChangeRow[]>(() => {
     })
   })
 
-  ;(a.groups ?? []).forEach((p, i) => {
+  if (allows.value.groups) (a.groups ?? []).forEach((p, i) => {
     const target =
       p.op === 'split'
         ? `在片段 #${p.atBeatIndex} 之前切开`
@@ -206,22 +351,49 @@ const rows = computed<ChangeRow[]>(() => {
     out.push({ key: `g${i}`, kind: '分段', op: p.op, target, changes, reason: p.reason })
   })
 
-  ;(a.fields ?? []).forEach((p, i) => {
-    const cur = views.value[p.segment - 1]?.delivery[p.key] ?? ''
+  if (allows.value.fields) (a.fields ?? []).forEach((p, i) => {
+    const view = views.value[p.segment - 1]
+    // 同步页按补丁自己说的那一侧取原值；其它阶段仍读交付口径
+    const side = p.lang ?? (props.stage === 'deliver' ? 'en' : 'zh')
+    const cur = (side === 'en' ? view?.fieldsEn[p.key] : view?.fields[p.key]) ?? ''
+    const sideLabel = props.stage === 'sync' ? (side === 'en' ? '英文' : '中文') : ''
     out.push({
       key: `f${i}`,
       kind: '字段',
       op: 'update',
-      target: `第 ${p.segment} 段 · ${p.key}`,
+      target: `第 ${p.segment} 段 · ${p.key}${sideLabel ? ` · ${sideLabel}` : ''}`,
       changes: [{ label: p.key, before: cur.trim() || '（空）', after: p.value.trim() || '（空）' }],
       reason: p.reason
     })
   })
 
+  if (allows.value.previs && props.previs) {
+    ;(a.previs ?? []).forEach((p, i) => {
+      const parts = props.previs!.explain(p)
+      const blocked = parts.some((r) => !!r.warn)
+      const notes = parts.map((r) => r.warn ?? r.note).filter((x): x is string => !!x)
+      out.push({
+        key: `p${i}`,
+        kind: '预演',
+        op: p.op,
+        target: parts[0]?.label ?? `第 ${p.shot} 镜`,
+        changes: parts.map((r, j) => ({
+          label: j === 0 ? '现状' : '',
+          before: r.before,
+          after: r.after
+        })),
+        reason: [p.reason, ...notes].filter(Boolean).join('；') || undefined,
+        blocked
+      })
+    })
+  }
+
   return out
 })
 
-const skippedRows = computed(() => rows.value.filter((r) => r.changes.length === 0 && r.kind !== '分段'))
+const skippedRows = computed(() =>
+  rows.value.filter((r) => r.changes.length === 0 && r.kind !== '分段' && r.op !== 'delete')
+)
 
 /* --------------------------- 交互 --------------------------- */
 
@@ -235,6 +407,14 @@ async function ask() {
     message.warning('请先在模型设置里配置好供应商')
     return
   }
+  if (props.stage === 'previs' && !props.previs) {
+    message.warning('预演还没生成，先点「重新从分镜生成」')
+    return
+  }
+  if (props.blockPicker && !blocks.value.size) {
+    message.warning('先勾上这次要改的字段块')
+    return
+  }
   busy.value = true
   report.value = []
   try {
@@ -246,11 +426,21 @@ async function ask() {
       groups: assembly.current?.groups,
       segments: segmentBriefs.value.length ? segmentBriefs.value : undefined,
       schema: project.fieldSchema,
-      scope: props.scope
+      previs: props.previs?.brief,
+      scope: props.scope,
+      focus: activeFocus.value
     })
-    result.value = res
-    // 默认全选"确实会改东西"的条目
-    picked.value = new Set(rows.value.filter((r) => r.changes.length > 0 || r.kind === '分段').map((r) => r.key))
+    // 提示词之外再硬裁一遍：模型越界改了没勾的块，预览里就不该出现
+    result.value = limitAdviceToFocus(res, activeFocus.value)
+    // 默认全选"确实会改东西"的条目；定位不到的补丁看得出来但勾不上
+    // 删除没有「字段前后值」，但它确实会改东西，默认也要勾上
+    picked.value = new Set(
+      rows.value
+        .filter(
+          (r) => !r.blocked && (r.changes.length > 0 || r.kind === '分段' || r.op === 'delete')
+        )
+        .map((r) => r.key)
+    )
     // 抽屉让位给审查弹窗，免得两层浮层叠在一起
     panelOpen.value = false
     open.value = true
@@ -262,6 +452,7 @@ async function ask() {
 }
 
 function toggle(key: string) {
+  if (rows.value.find((r) => r.key === key)?.blocked) return
   const next = new Set(picked.value)
   if (next.has(key)) next.delete(key)
   else next.add(key)
@@ -274,10 +465,13 @@ function filtered(): StageAdvice | null {
   if (!a) return null
   return {
     summary: a.summary,
-    entities: (a.entities ?? []).filter((_, i) => picked.value.has(`e${i}`)),
-    beats: (a.beats ?? []).filter((_, i) => picked.value.has(`b${i}`)),
-    groups: (a.groups ?? []).filter((_, i) => picked.value.has(`g${i}`)),
-    fields: (a.fields ?? []).filter((_, i) => picked.value.has(`f${i}`)),
+    entities: allows.value.entities && !splitBlocksEntities.value
+      ? (a.entities ?? []).filter((_, i) => picked.value.has(`e${i}`))
+      : [],
+    beats: allows.value.beats ? (a.beats ?? []).filter((_, i) => picked.value.has(`b${i}`)) : [],
+    groups: allows.value.groups ? (a.groups ?? []).filter((_, i) => picked.value.has(`g${i}`)) : [],
+    fields: allows.value.fields ? (a.fields ?? []).filter((_, i) => picked.value.has(`f${i}`)) : [],
+    previs: allows.value.previs ? (a.previs ?? []).filter((_, i) => picked.value.has(`p${i}`)) : [],
     notes: a.notes
   }
 }
@@ -291,6 +485,27 @@ async function confirm() {
   }
   busy.value = true
   try {
+    // 预演不在库里：补丁直接交给预演页落到 `previs:<pid>` 记录上
+    if (props.stage === 'previs') {
+      if (!props.previs) {
+        message.warning('预演还没生成，先点「生成预演」')
+        return
+      }
+      let applied = 0
+      const skipped: string[] = []
+      for (const p of a.previs ?? []) {
+        const one = props.previs.apply(p)
+        applied += one.applied
+        skipped.push(...one.skipped)
+      }
+      open.value = false
+      request.value = ''
+      report.value = [`预演：应用 ${applied} 条`, ...skipped]
+      message.success('已应用改动')
+      emit('applied')
+      return
+    }
+
     // 交付页改的是英文终稿，其它阶段改中文工作稿
     const res = await advice.apply(a, groupIds.value, props.stage === 'deliver' ? 'en' : 'zh')
     open.value = false
@@ -348,7 +563,7 @@ async function confirm() {
       class="advice-fab"
       type="button"
       :title="`${ADVICE_STAGE_LABEL[stage]} · 提意见`"
-      @click="panelOpen = true"
+      @click="openPanel"
     >
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.4H8l-4.5 3v-6.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z" />
@@ -365,6 +580,67 @@ async function confirm() {
               :width="340"
               text="模型只负责判断「哪些对象要改、改成什么」，输出结构化补丁；你逐条确认之后才会写进库。"
             />
+          </div>
+
+          <!--
+            分块选中：先把这次意见的范围圈死，再写意见。
+            片段块由调用方（② 勾选片段）传 id 快照；字段块在这里逐类勾。
+            两块都不勾等价于全片全字段 —— 和原来的提意见完全一致。
+          -->
+          <div v-if="blockPicker || focusIndexes.length" class="advice-scope">
+            <div class="advice-scope-head">
+              <b>本次要改哪些块</b>
+              <span class="muted">没勾的，模型一律不动</span>
+            </div>
+
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                type="button"
+                class="advice-scope-chip"
+                :class="{ on: !hasFocus }"
+                @click="focusOnly = false"
+              >
+                全片
+              </button>
+              <button
+                v-if="focusIndexes.length"
+                type="button"
+                class="advice-scope-chip"
+                :class="{ on: hasFocus }"
+                :title="focusTitles"
+                @click="focusOnly = true"
+              >
+                选中的 {{ focusIndexes.length }} 块
+              </button>
+              <span v-else class="muted" style="font-size: 11.5px">
+                在「勾选片段」里挑几块，这里就能只改它们
+              </span>
+            </div>
+
+            <template v-if="blockPicker">
+              <div class="advice-scope-label">字段块</div>
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <button
+                  v-for="b in ADVICE_BEAT_BLOCKS"
+                  :key="b.key"
+                  type="button"
+                  class="advice-block-chip"
+                  :class="{ on: blocks.has(b.key) }"
+                  @click="toggleBlock(b.key)"
+                >
+                  {{ b.label }}
+                </button>
+              </div>
+              <div class="row" style="gap: 4px; margin-top: 6px">
+                <span class="muted" style="font-size: 11.5px">
+                  已勾 {{ blocks.size }} / {{ ADVICE_BEAT_BLOCKS.length }} 类
+                </span>
+                <n-button size="tiny" quaternary @click="blocks = new Set(ADVICE_BEAT_BLOCK_KEYS)">
+                  全选
+                </n-button>
+                <n-button size="tiny" quaternary @click="blocks = new Set()">清空</n-button>
+              </div>
+            </template>
           </div>
 
           <n-input
@@ -414,8 +690,21 @@ async function confirm() {
     </DetailModal>
 
     <n-modal v-model:show="open" preset="card" title="确认改动" style="max-width: 880px">
+      <div v-if="activeFocus" class="advice-scope-note">
+        本次范围：{{ scopeText }} · 范围外的改动已剔除
+      </div>
       <n-alert v-if="result?.summary" type="info" :bordered="false" style="margin-bottom: 10px">
         {{ result.summary }}
+      </n-alert>
+
+      <n-alert
+        v-if="splitSkippedEntities"
+        type="warning"
+        :bordered="false"
+        style="margin-bottom: 10px"
+      >
+        拆解阶段只按已有主体引用：这次建议里有 {{ splitSkippedEntities }} 条主体改动已跳过，
+        主体请到「主体登记」页增删改。
       </n-alert>
 
       <div class="row-between" style="margin-bottom: 8px">
@@ -434,7 +723,11 @@ async function confirm() {
       <div v-if="!rows.length" class="empty" style="padding: 24px">
         <div>模型没有给出任何改动</div>
         <div class="muted" style="font-size: 12px; margin-top: 6px">
-          可能是你的意见本身不需要改结构，或者诉求它判断表达不了
+          {{
+            activeFocus
+              ? '选中的块里没有需要改的，或者模型给的改动落在范围外已被剔除'
+              : '可能是你的意见本身不需要改结构，或者诉求它判断表达不了'
+          }}
         </div>
       </div>
 
@@ -453,13 +746,17 @@ async function confirm() {
             <div class="row" style="gap: 8px; align-items: center">
               <n-checkbox
                 :checked="picked.has(r.key)"
+                :disabled="r.blocked"
                 @update:checked="() => toggle(r.key)"
               />
               <span class="tag-chip" style="background: var(--hover); color: var(--label)">{{ r.kind }}</span>
-              <span class="tag-chip" :style="{ background: r.op === 'delete' ? 'var(--err-soft)' : 'var(--ok-soft)', color: r.op === 'delete' ? 'var(--err-ink)' : 'var(--ok-ink)' }">
+              <span class="tag-chip" :style="{ background: r.op.includes('delete') ? 'var(--err-soft)' : 'var(--ok-soft)', color: r.op.includes('delete') ? 'var(--err-ink)' : 'var(--ok-ink)' }">
                 {{ OP_LABEL[r.op] ?? r.op }}
               </span>
               <span style="font-weight: 600; font-size: 13px">{{ r.target }}</span>
+              <span v-if="r.blocked" class="tag-chip" style="background: var(--err-soft); color: var(--err-ink)">
+                套用不了
+              </span>
             </div>
 
             <div v-if="r.reason" class="muted" style="font-size: 12px; margin-top: 5px">
@@ -486,7 +783,11 @@ async function confirm() {
                 </span>
               </div>
             </div>
-            <div v-else-if="r.kind !== '分段'" class="muted" style="font-size: 12px; margin-top: 5px">
+            <div
+              v-else-if="r.kind !== '分段' && r.op !== 'delete'"
+              class="muted"
+              style="font-size: 12px; margin-top: 5px"
+            >
               没有实际变化，勾了也不会改
             </div>
           </div>
@@ -503,11 +804,27 @@ async function confirm() {
       <template #footer>
         <div class="row-between">
           <span class="muted row" style="font-size: 12px; gap: 0; align-items: center">
-            应用后编号会重算
+            {{
+              stage === 'previs'
+                ? '预演改动直接写盘'
+                : stage === 'subjects'
+                  ? '主体改动会影响所有引用它的片段'
+                  : stage === 'sync'
+                    ? '只写勾选的那一侧'
+                    : '应用后编号会重算'
+            }}
             <InfoTip
               size="sm"
               :width="300"
-              text="新片段会并入相邻段，受影响的段字段会标记为需要重新生成。"
+              :text="
+                stage === 'previs'
+                  ? '只改这份预演记录里的机位、站位与动作，不改分镜文字。'
+                  : stage === 'subjects'
+                    ? '删除主体时已有引用会保留并标红，不会自动解绑。'
+                    : stage === 'sync'
+                      ? '中文补丁只写中文工作稿，英文补丁只写英文终稿，另一侧保持原样。'
+                      : '新片段会并入相邻段，受影响的段字段会标记为需要重新生成。'
+              "
             />
           </span>
           <div class="row" style="gap: 8px">
@@ -571,6 +888,62 @@ async function confirm() {
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 0 0 2px var(--accent);
+}
+
+/* 分块选中：范围圈定用的 chips，和下面的常用说法同款尺寸但不抢视觉 */
+.advice-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.advice-scope-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.advice-scope-head b {
+  font-weight: 600;
+}
+.advice-scope-head .muted,
+.advice-scope-label {
+  font-size: 11.5px;
+}
+.advice-scope-chip,
+.advice-block-chip {
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.advice-scope-chip:hover,
+.advice-block-chip:hover {
+  border-color: var(--accent);
+}
+.advice-scope-chip.on,
+.advice-block-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.advice-scope-note {
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
 }
 
 .advice-preset {

@@ -18,7 +18,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sheet  # noqa: E402
-from PIL import Image  # noqa: E402
+
+try:
+    from PIL import Image  # noqa: E402
+except ImportError:  # pragma: no cover - 干净机器上没装 Pillow
+    # 整份跳过，而不是让 `unittest discover` 直接报 ERROR：
+    # 一个可选依赖缺失会让"全套回归"整片变红，真正的失败反而看不见。
+    raise unittest.SkipTest("需要 Pillow（pip install pillow）") from None
 
 
 def png(w: int, h: int, color=(200, 200, 200), stripe: int = 0) -> bytes:
@@ -48,8 +54,11 @@ class LayoutTest(unittest.TestCase):
         ratio = sheet.HEAD_W / sheet.CANVAS_W
         self.assertAlmostEqual(ratio, 1 / 3, delta=0.02)
         # 两个槽位加起来必须正好是画布，不能留空也不能重叠
-        self.assertEqual(sheet.HEAD_BOX[2] + sheet.VIEW_BOX[2], sheet.CANVAS_W)
-        self.assertEqual(sheet.VIEW_BOX[0], sheet.HEAD_BOX[2])
+        self.assertEqual(
+            sheet.DEFAULT_HEAD_BOX[2] + sheet.VIEW_W, sheet.CANVAS_W,
+            "头宽 + 三视图宽 = 画布"
+        )
+        self.assertEqual(sheet.DEFAULT_VIEW_BOX[0], sheet.DEFAULT_HEAD_BOX[2])
 
     def test_slots_are_32_aligned(self):
         # 1376 / 768 / 448 / 928 都是 32 的倍数：缩放时不会落在半像素上

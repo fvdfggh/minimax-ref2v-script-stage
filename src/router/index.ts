@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { rememberScriptRoute } from '@/composables/useScriptNav'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -8,7 +9,8 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: () => import('@/views/LoginView.vue'),
-      meta: { public: true }
+      // keepAlive:false → App.vue 走不缓存分支；登出时借此清空所有已缓存的页面实例
+      meta: { public: true, keepAlive: false }
     },
     {
       path: '/',
@@ -27,16 +29,20 @@ const router = createRouter({
       component: () => import('@/views/WorkbenchView.vue'),
       props: true
     },
+    /**
+     * 运行台：ComfyUI 运行 / 聚合模型运行 两个并列任务列表，
+     * 用 ?view= 指定当前块（见 views/StudioView.vue 顶部说明）。
+     */
     {
-      path: '/console',
-      name: 'console',
-      component: () => import('@/views/ConsoleView.vue')
+      path: '/studio',
+      name: 'studio',
+      component: () => import('@/views/StudioView.vue')
     },
-    {
-      path: '/run',
-      name: 'run',
-      component: () => import('@/views/RunView.vue')
-    },
+    // 旧入口全部保留：交付页、右下角浮窗、首页的历史跳转不用改语义。
+    // 工作流控制台与运行状态页已撤掉，一律落到 ComfyUI 任务列表。
+    { path: '/console', redirect: { name: 'studio', query: { view: 'comfy' } } },
+    { path: '/run', redirect: { name: 'studio', query: { view: 'comfy' } } },
+    { path: '/status', redirect: { name: 'studio', query: { view: 'comfy' } } },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ]
 })
@@ -64,6 +70,20 @@ router.beforeEach(async (to) => {
     }
   }
   return true
+})
+
+/**
+ * 记住「最后一次停留在剧本台的地址」。
+ *
+ * 只记 library / series / workbench（判断在 useScriptNav 里），所以人在运行台时
+ * 怎么切列表、点详情、改 ?view= 都不会把记忆冲掉。顶部「剧本台」链接读的就是
+ * 它 —— 切走之前站在第 3 集「⑤ 交付」，切回剧本台还站在那儿。
+ *
+ * 用 afterEach 而不是某个组件里 watch route：组件会被卸载，挂在路由上才不会漏。
+ * 重定向（/run → /studio?view=comfy）拿到的是最终路由，不是原始地址。
+ */
+router.afterEach((to) => {
+  rememberScriptRoute(to)
 })
 
 export default router

@@ -3,6 +3,9 @@ import {
   applyTemplateToApi,
   buildUpscaleMode,
   estimateUpscaleSize,
+  groupNodesByBranch,
+  modelBranchesOf,
+  nodeKeysById,
   parseApiWorkflow,
   upgradeUint8CreateVideo,
   upscaleValuesFromApi,
@@ -279,5 +282,157 @@ describe('upgradeUint8CreateVideo', () => {
     const r = upgradeUint8CreateVideo(plain)
     expect(r.upgraded).toBe(0)
     expect(r.api['10'].class_type).toBe('CreateVideo')
+  })
+})
+
+/**
+ * 三条模型支路：节点 id 顺序是实测导出图的真实排布 ——
+ * 主 loader=1、模型 C loader=18、模型 B loader=22，
+ * 按序号猜（0/1/2）会把 B 和 C 改串位。
+ */
+const branches: ApiWorkflow = {
+  '1': { class_type: 'MiniMaxH3FP16LoaderStar7', inputs: { unet_name: 'main.safetensors' } },
+  '4': {
+    class_type: 'LoraLoaderModelOnly',
+    inputs: { model: ['1', 0], lora_name: 'main_lora.safetensors', strength_model: 0.75 }
+  },
+  '3': {
+    class_type: 'MiniMaxH3ActivationChunkStar7',
+    inputs: { model: ['4', 0], attention_backend: 'sol_sm75_all_int8' }
+  },
+  '22': { class_type: 'MiniMaxH3FP16LoaderStar7', inputs: { unet_name: 'b.safetensors' } },
+  '51': {
+    class_type: 'LoraLoaderModelOnly',
+    inputs: { model: ['22', 0], lora_name: 'b_lora.safetensors' }
+  },
+  '16': {
+    class_type: 'MiniMaxH3ActivationChunkStar7',
+    inputs: { model: ['51', 0], attention_backend: 'sol_sm75_all_int8_local' }
+  },
+  '18': { class_type: 'MiniMaxH3FP16LoaderStar7', inputs: { unet_name: 'c.safetensors' } },
+  '49': {
+    class_type: 'LoraLoaderModelOnly',
+    inputs: { model: ['18', 0], lora_name: 'c_lora.safetensors' }
+  },
+  '19': {
+    class_type: 'MiniMaxH3ActivationChunkStar7',
+    inputs: { model: ['49', 0], attention_backend: 'sol_sm75_all_int8' }
+  },
+  '39': {
+    class_type: 'ComfyMiniMaxH3DirectorOpt',
+    inputs: { model: ['3', 0], model_b: ['16', 0], model_c: ['19', 0] }
+  }
+}
+
+describe('modelBranchesOf', () => {
+  it('按导演节点连线认支路，不按节点序号', () => {
+    const [main, b, c] = modelBranchesOf(branches)
+    expect(main).toMatchObject({
+      port: 'model',
+      label: '主模型',
+      loaderKey: 'MiniMaxH3FP16LoaderStar7#0',
+      loraKey: 'LoraLoaderModelOnly#0',
+      chunkKey: 'MiniMaxH3ActivationChunkStar7#0'
+    })
+    // B 的 loader / LoRA 是序号 #2，C 是 #1 —— 和主/B/C 的顺序正好错开
+    expect(b.loaderKey).toBe('MiniMaxH3FP16LoaderStar7#2')
+    expect(b.loraKey).toBe('LoraLoaderModelOnly#2')
+    expect(b.chunkKey).toBe('MiniMaxH3ActivationChunkStar7#1')
+    expect(c.loaderKey).toBe('MiniMaxH3FP16LoaderStar7#1')
+    expect(c.loraKey).toBe('LoraLoaderModelOnly#1')
+    expect(c.chunkKey).toBe('MiniMaxH3ActivationChunkStar7#2')
+  })
+
+  it('中间夹着别的补丁节点（TE-Speed 之类）也能穿过去', () => {
+    const withPatch: ApiWorkflow = JSON.parse(JSON.stringify(branches))
+    withPatch['7'] = { class_type: 'TESpeedMiniMaxH3', inputs: { model: ['4', 0], mode: '4-step LoRA' } }
+    withPatch['3'].inputs!.model = ['7', 0]
+    const main = modelBranchesOf(withPatch)[0]
+    expect(main.loraKey).toBe('LoraLoaderModelOnly#0')
+    expect(main.loaderKey).toBe('MiniMaxH3FP16LoaderStar7#0')
+  })
+
+  it('没有导演节点或某一路没接线时返回 null，不抛', () => {
+    expect(modelBranchesOf({}).map((b) => b.loaderKey)).toEqual([null, null, null])
+    const noB = JSON.parse(JSON.stringify(branches)) as ApiWorkflow
+    delete noB['39'].inputs!.model_b
+    expect(modelBranchesOf(noB)[1].loaderKey).toBeNull()
+  })
+
+  it('nodeKeysById 与 parseApiWorkflow 的序号口径一致', () => {
+    const keys = nodeKeysById(branches)
+    expect(keys.get('22')).toBe('MiniMaxH3FP16LoaderStar7#2')
+    expect(keys.get('39')).toBe('ComfyMiniMaxH3DirectorOpt#0')
+    const parsed = parseApiWorkflow(branches).map((n) => n.key)
+    expect(parsed).toContain('MiniMaxH3FP16LoaderStar7#2')
+    expect(parsed).toContain('LoraLoaderModelOnly#1')
+  })
+})
+
+describe('groupNodesByBranch', () => {
+  it('按三个模型口分模块，链上顺序由近到远，不按节点序号', () => {
+    const layout = groupNodesByBranch(branches, parseApiWorkflow(branches))
+    expect(layout).not.toBeNull()
+    const [main, b, c] = layout!.sections
+    expect(main.port).toBe('model')
+    expect(main.nodes.map((n) => n.key)).toEqual([
+      'MiniMaxH3ActivationChunkStar7#0',
+      'LoraLoaderModelOnly#0',
+      'MiniMaxH3FP16LoaderStar7#0'
+    ])
+    // B 的 loader / LoRA 序号是 #2，C 是 #1 —— 和主/B/C 的顺序正好错开
+    expect(b.nodes.map((n) => n.key)).toEqual([
+      'MiniMaxH3ActivationChunkStar7#1',
+      'LoraLoaderModelOnly#2',
+      'MiniMaxH3FP16LoaderStar7#2'
+    ])
+    expect(c.nodes.map((n) => n.key)).toEqual([
+      'MiniMaxH3ActivationChunkStar7#2',
+      'LoraLoaderModelOnly#1',
+      'MiniMaxH3FP16LoaderStar7#1'
+    ])
+    expect(layout!.shared).toEqual([])
+  })
+
+  it('不接在模型口上的节点归到通用，且不丢节点', () => {
+    const withOthers: ApiWorkflow = {
+      ...branches,
+      '60': { class_type: 'VAELoader', inputs: { vae_name: 'vae.safetensors' } },
+      '61': { class_type: 'SaveVideo', inputs: { filename_prefix: 'out' } }
+    }
+    const nodes = parseApiWorkflow(withOthers)
+    const layout = groupNodesByBranch(withOthers, nodes)!
+    expect(layout.shared.map((n) => n.type).sort()).toEqual(['SaveVideo', 'VAELoader'])
+    expect(layout.sections.flatMap((s) => s.nodes).length + layout.shared.length).toBe(
+      nodes.length
+    )
+  })
+
+  it('没导入 / 没有导演节点 / 三个口都没接线时返回 null（退回功能分组）', () => {
+    expect(groupNodesByBranch(null, parseApiWorkflow(branches))).toBeNull()
+    expect(
+      groupNodesByBranch({ '1': { class_type: 'VAELoader', inputs: {} } }, parseApiWorkflow(branches))
+    ).toBeNull()
+    const noPorts = JSON.parse(JSON.stringify(branches)) as ApiWorkflow
+    delete noPorts['39'].inputs!.model
+    delete noPorts['39'].inputs!.model_b
+    delete noPorts['39'].inputs!.model_c
+    expect(groupNodesByBranch(noPorts, parseApiWorkflow(noPorts))).toBeNull()
+  })
+
+  it('两条支路共用一个 loader 时只进通用，同一张卡片不出现两次', () => {
+    const shared = JSON.parse(JSON.stringify(branches)) as ApiWorkflow
+    shared['39'].inputs!.model_b = ['3', 0] // B 直接接主模型那一路
+    const layout = groupNodesByBranch(shared, parseApiWorkflow(shared))!
+    const keys = layout.sections.flatMap((s) => s.nodes.map((n) => n.key))
+    expect(new Set(keys).size).toBe(keys.length)
+    expect(layout.shared.map((n) => n.key)).toEqual(
+      expect.arrayContaining([
+        'MiniMaxH3ActivationChunkStar7#0',
+        'LoraLoaderModelOnly#0',
+        'MiniMaxH3FP16LoaderStar7#0'
+      ])
+    )
+    expect(layout.sections[1].nodes).toHaveLength(0)
   })
 })

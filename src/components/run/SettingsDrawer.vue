@@ -15,19 +15,53 @@ import { useRunStore } from '@/stores/run'
 import { useMessage } from 'naive-ui'
 import InfoTip from '@/components/common/InfoTip.vue'
 import { resolveWorkflowName, type RunConfig } from '@/domain/run'
+import { resolveConfigBase, serverById } from '@/domain/comfyServer'
 
 const run = useRunStore()
 const message = useMessage()
 
 const cfg = computed(() => run.active)
+/** 这条配置落在服务清单里的哪一台（老配置按地址认） */
+const cfgServer = computed(() => {
+  const c = cfg.value
+  if (!c) return null
+  return serverById(run.servers, c.serverId) ?? null
+})
+const serverOptions = computed(() =>
+  run.servers.map((s) => ({
+    label: `${s.name}${s.enabled ? '' : '（已停用）'} · ${s.baseUrl}`,
+    value: s.id
+  }))
+)
+/** 真正会被提交的地址：清单优先，配置里的 baseUrl 只是老数据的兜底 */
+const effectiveBase = computed(() => resolveConfigBase(cfg.value, run.servers))
+
+function pickServer(id: string | null) {
+  const c = cfg.value
+  if (!c) return
+  const s = serverById(run.servers, id)
+  if (!s) {
+    // 清空选择 = 这条配置不再挂在任何服务上，按自己的地址走
+    run.patch(c.id, { serverId: undefined })
+    return
+  }
+  run.patch(c.id, { serverId: s.id, baseUrl: s.baseUrl })
+  void run.probe(s.baseUrl)
+}
 
 function set(key: keyof RunConfig, value: unknown) {
   if (!cfg.value) return
   run.patch(cfg.value.id, { [key]: value } as Partial<RunConfig>)
 }
 
+/** 手填地址 = 脱离清单：否则清单里那台一改地址，这里的手填值就被悄悄顶掉 */
+function setBase(value: string) {
+  if (!cfg.value) return
+  run.patch(cfg.value.id, { baseUrl: value, serverId: undefined })
+}
+
 async function doProbe() {
-  const ok = await run.probe(cfg.value?.baseUrl ?? '')
+  const ok = await run.probe(effectiveBase.value)
   if (ok) message.success('ComfyUI 已连上')
   else message.error(`连不上 ComfyUI：${run.onlineDetail || '未知原因'}`, { duration: 8000 })
 }
@@ -62,18 +96,35 @@ const devices = computed(() => {
       <div class="sd-body">
         <label class="f">
           <span class="f-label">
+            用哪台服务
+            <InfoTip
+              text="服务清单在「ComfyUI 任务」页维护。选一台之后，这条配置只记住「我在哪台」，地址跟着清单走 —— 那台换了 IP 只需改清单一处。运行时还可以临时换台，不会改这里的设置。"
+            />
+          </span>
+          <n-select
+            :value="cfgServer?.id ?? null"
+            :options="serverOptions"
+            size="small"
+            clearable
+            placeholder="不挂服务，按下面的地址走"
+            @update:value="pickServer"
+          />
+        </label>
+        <label class="f">
+          <span class="f-label">
             地址
             <InfoTip
-              text="请求经剧本台后端转发，不走浏览器直连 —— 否则会被 CORS 和本机代理拦掉。进度用 WebSocket 直连，所以这里填的地址要能被浏览器访问到。"
+              text="请求经剧本台后端转发，不走浏览器直连 —— 否则会被 CORS 和本机代理拦掉。进度用 WebSocket 直连，所以这里填的地址要能被浏览器访问到。手填会脱离服务清单。"
             />
           </span>
           <n-input
             :value="cfg.baseUrl"
             size="small"
             placeholder="http://127.0.0.1:8188"
-            @update:value="(v: string) => set('baseUrl', v)"
+            @update:value="setBase"
           />
         </label>
+        <div v-if="cfgServer" class="f-hint mono">实际提交到：{{ effectiveBase }}</div>
         <div v-if="devices.length" class="f-hint mono">可见显卡：{{ devices.join(' · ') }}</div>
         <div v-if="run.online === false && run.onlineDetail" class="f-hint warn">
           {{ run.onlineDetail }}

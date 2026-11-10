@@ -23,8 +23,7 @@ import { usePipelineStore, type SegmentFillTask } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
 import { useGateStore } from '@/stores/gate'
 import { fieldLabel } from '@/domain/fieldLabels'
-import { langOf } from '@/domain/lang'
-import type { FieldSchema } from '@/domain/types'
+import type { FieldSchema, Lang } from '@/domain/types'
 
 /** 列表筛选：全部 / 未补全 / 上游已改 / 已完成 */
 export type FieldFilter = 'all' | 'incomplete' | 'stale' | 'done'
@@ -55,9 +54,13 @@ export function useSegmentFields(views: ComputedRef<SegmentView[]> | Ref<Segment
   /** 派生字段：引擎按片段现算，用户改不了，排在最后并默认收起 */
   const derivedFields = computed(() => schema.value.filter((f) => f.source !== 'llm'))
 
-  /** 字段值一律读交付口径（跟 ⑤ 面板、门禁、打包同一份） */
+  /**
+   * 组合与缝合是「建中文底稿」环节：字段值固定读中文那份（v.fields），
+   * 不读交付口径 v.delivery —— 否则④本地化一翻译，英文侧有内容后
+   * delivery 就切到英文，这一页会跟着变成英文，反直觉。
+   */
   function valueOf(v: SegmentView, key: string): string {
-    return v.delivery[key] ?? ''
+    return v.fields[key] ?? ''
   }
 
   function missingOf(v: SegmentView): string[] {
@@ -135,16 +138,15 @@ export function useSegmentFields(views: ComputedRef<SegmentView[]> | Ref<Segment
     const pid = project.currentId
     if (!pid) return
     /*
-     * 写到**当前工作语言**那一侧：中文工作稿写 zh、英文终稿写 en。
-     * 以前写死 zh：英文终稿模式下重新生成，内容全落在中文那份里，
-     * 页面上（显示的是英文那份）看不出任何变化，用户会以为「点了没反应」。
+     * 组合与缝合是「建中文底稿」环节：固定写中文侧，不跟随 workLanguage。
+     * 英文由④本地化 / ⑤交付产生。
      */
-    const side = langOf(project.settings)
+    const side: Lang = 'zh'
     const summary = fields.summary
     const rest: Record<string, string> = { ...fields }
     delete rest.summary
-    if (summary) await assembly.setSummary(pid, groupId, summary, side)
-    if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, side)
+    if (summary) await assembly.setSummary(pid, groupId, summary, side, 'ai')
+    if (Object.keys(rest).length) await assembly.setFields(pid, groupId, rest, side, 'ai')
 
     // ★ 记下这次生成是基于哪份内容、多长的段。之后上游一改 / 补一帧，比对就知道要不要复核
     const v = views.value.find((x) => x.group.id === groupId)

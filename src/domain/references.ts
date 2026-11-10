@@ -15,6 +15,7 @@
  * 纯函数，不碰 store；UI 与 pack.ts 共用同一套判定，避免"界面上算一类、
  * 打包时算另一类"。
  */
+import { isVoiceOnly } from './types'
 import type {
   Asset,
   AssetActAs,
@@ -705,7 +706,8 @@ export function subjectPicturesOf(
   const seen = new Set<number>()
   for (const id of ids) {
     const entity = entityById.get(id)
-    if (!entity || entity.pictureN == null || entity.pictureN <= 0) continue
+    if (!entity || isVoiceOnly(entity)) continue
+    if (entity.pictureN == null || entity.pictureN <= 0) continue
     if (seen.has(entity.pictureN)) continue
     const asset = byPicture.get(entity.pictureN)
     if (!asset) continue
@@ -735,7 +737,7 @@ export function subjectPictureGaps(
   const out: Entity[] = []
   for (const id of ids) {
     const e = entityById.get(id)
-    if (!e || covered.has(e.id)) continue
+    if (!e || isVoiceOnly(e) || covered.has(e.id)) continue
     out.push(e)
   }
   return out
@@ -794,14 +796,21 @@ export function beatRefSummary(
  * 哪个只是背景里的人。不点名时它经常把两个人的衣服串在一起。
  *
  * 顺序必须和传给工作流的 images.image_N 一致 —— 两边都按同一个候选顺序取。
+ *
+ * `startAt` 是**第一张参考图在 images 里的序号**：图生图时底图排在 images[0]，
+ * 参考图从 image_2 开始。以前这个偏移没算，底图 + 参考图的组合会把 image_1
+ * 说成"某个人"（其实 image_1 是被改的那张画）。
  */
-export function refClause(refs: { label: string; kind?: 'subject' | 'scene' | 'plate' }[]): string {
+export function refClause(
+  refs: { label: string; kind?: 'subject' | 'scene' | 'plate' | 'other' }[],
+  startAt = 1
+): string {
   if (!refs.length) return ''
   // 用「<image1> is 林岚」这种指代句，而不是「<image1> = 林岚」：
   // Qwen 系的编辑示例都是「<image1> 中的人物……」的写法，指代句它才当图看。
   const map = refs
     .map((r, i) => {
-      const n = i + 1
+      const n = i + startAt
       if (r.kind === 'plate') {
         // 总图是"这场戏的唯一真相"：地点、道具、光、人的位置全在里面，
         // 只允许动机位。写成"参考氛围"会让它重新设计一间店。
@@ -810,13 +819,18 @@ export function refClause(refs: { label: string; kind?: 'subject' | 'scene' | 'p
       if (r.kind === 'scene') {
         return `<image${n}> is this shot's setting — borrow only its light and atmosphere, do not copy its composition`
       }
+      // 上传的图 / 不知道是谁的图：只说"这是一张参考图"。
+      // 硬塞一个主体名会让模型把画面里最像的那个人换成它。
+      if (r.kind === 'other') {
+        return `<image${n}> is a reference image`
+      }
       return `<image${n}> is ${r.label}`
     })
     .join('; ')
   const head = `Reference images: ${map}.`
-  // 只有场景图 / 只有总图时，"别互换身份"就是废话，反而干扰模型：
+  // 只有场景图 / 总图 / 来路不明的图时，"别互换身份"就是废话，反而干扰模型：
   // 总图里所有人本来就是同一张图上的，没有"哪张是谁"可换。
-  const hasSubject = refs.some((r) => r.kind !== 'scene' && r.kind !== 'plate')
+  const hasSubject = refs.some((r) => !r.kind || r.kind === 'subject')
   if (!hasSubject) return head
   return `${head} Keep each person's face, hair and outfit exactly as in their own reference image; do not swap their identities.`
 }

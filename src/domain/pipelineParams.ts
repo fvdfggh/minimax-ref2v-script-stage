@@ -12,7 +12,8 @@
  *
  * 覆盖面：**运行配置里的一等公民字段全部搬到这里**。
  * 留在这里的唯一判据是：它是不是**导演节点（或二采那两个连线节点）上的运行旋钮**。
- * 节点参数（模型文件、LoRA、加速）仍在工作流控制台。
+ * 模型文件 / LoRA / Star7 加速类型不属于这里 —— 它们挂在各自的节点上，交付页的
+ * 「模型配置」直接写工作流模板的值（`class_type#序号.参数名`），提交时与模板一起生效。
  */
 import {
   CARD_OFF,
@@ -337,17 +338,30 @@ export const CANVAS_RATIOS: Array<{ label: string; value: number }> = [
 ]
 
 /**
+ * ★ 一采「像素密度」档的换算必须和导演台节点同一口径：
+ *   `lib/latent_upscaler_3d.py` 里 `mode="megapixels"` 的 1.0 = ``MEGAPIXEL_PIXELS``
+ *   = **1024² = 1,048,576**（不是十进制的 1,000,000）。节点侧
+ *   `target_final_pixels()` 拿 `megapixels * MEGAPIXEL_PIXELS` 当目标像素预算，
+ *   前端 `canvasFromMegapixels()` 若用 `mp * 1_000_000` 反解出的宽高就会差一个
+ *   `(1024²/10⁶)^0.5 ≈ 1.0243` 的系数——同一个 MP 值，面板上 0.42、节点实际按
+ *   0.42×1024² 算，宽高一格都不对得上。所以这里共享同一个 `MEGAPIXEL_PIXELS`。
+ */
+
+/**
  * 像素密度快捷档（百万像素）。
  *
  * 0.09 MP ≈ 416×224 —— 比原来最小档 640×352 还小一半，纯为"先看个动作对不对"。
- * 1.0 MP 是 T10 上 864×480（0.41 MP）的两倍多，一采能不能吃得下要自己试。
+ * 1.0 MP = 1024² 像素量级（节点侧也是这个口径），一采能不能吃得下要自己试。
  */
 export const CANVAS_MP_PRESETS = [0.09, 0.15, 0.22, 0.3, 0.42, 0.6, 0.9, 1.0, 1.5, 2.0]
 
-/** 宽高 → 百万像素 */
+/** 一采「像素密度」档的换算基数：与导演台节点 `MEGAPIXEL_PIXELS` 同 = 1024² */
+export const CANVAS_MEGAPIXEL_PIXELS = 1024 * 1024
+
+/** 宽高 → 百万像素（按 1024² 算，和节点口径一致） */
 export function canvasMegapixels(width: number, height: number): number {
   const px = Math.max(0, Number(width) || 0) * Math.max(0, Number(height) || 0)
-  return Math.round((px / 1_000_000) * 1000) / 1000
+  return Math.round((px / CANVAS_MEGAPIXEL_PIXELS) * 1000) / 1000
 }
 
 /** 宽高 → 比例 */
@@ -370,7 +384,9 @@ export function canvasFromMegapixels(
 ): { width: number; height: number } {
   const mp = Math.max(0.0001, Number(megapixels) || 0)
   const r = Number(ratio) > 0 ? Number(ratio) : 1.8
-  const total = mp * 1_000_000
+  // ★ 基数走 MEGAPIXEL_PIXELS（1024²），和导演台节点 target_final_pixels 同一口径，
+  //   否则同一个 MP 值反解出的宽高和节点实际算的差一个 ~1.0243 系数。
+  const total = mp * CANVAS_MEGAPIXEL_PIXELS
   const rawH = Math.sqrt(total / r)
   const rawW = rawH * r
   const snap = (n: number) => Math.max(step, Math.round(n / step) * step)
@@ -385,14 +401,14 @@ export function canvasFromMegapixels(
  * 产物探测按哪个尺寸都对不上。宁可给 1280×704（比例 1.82）也不给 720。
  */
 export const CANVAS_PRESETS: { label: string; width: number; height: number; note: string }[] = [
-  { label: '384×224', width: 384, height: 224, note: '草稿 · 0.09MP' },
-  { label: '512×288', width: 512, height: 288, note: '试跑 · 0.15MP' },
-  { label: '640×352', width: 640, height: 352, note: '小画布 · 0.22MP' },
-  { label: '768×448', width: 768, height: 448, note: '中画布 · 0.34MP' },
-  { label: '864×480', width: 864, height: 480, note: '默认 · 0.41MP' },
-  { label: '960×544', width: 960, height: 544, note: '略大 · 0.52MP' },
-  { label: '1088×608', width: 1088, height: 608, note: '大画布 · 0.66MP' },
-  { label: '1280×704', width: 1280, height: 704, note: '最大 · 0.90MP' }
+  { label: '384×224', width: 384, height: 224, note: '草稿 · 0.08MP' },
+  { label: '512×288', width: 512, height: 288, note: '试跑 · 0.14MP' },
+  { label: '640×352', width: 640, height: 352, note: '小画布 · 0.21MP' },
+  { label: '768×448', width: 768, height: 448, note: '中画布 · 0.33MP' },
+  { label: '864×480', width: 864, height: 480, note: '默认 · 0.40MP' },
+  { label: '960×544', width: 960, height: 544, note: '略大 · 0.50MP' },
+  { label: '1088×608', width: 1088, height: 608, note: '大画布 · 0.63MP' },
+  { label: '1280×704', width: 1280, height: 704, note: '最大 · 0.86MP' }
 ]
 
 /** 步数快捷档：试跑 / 常规 / 质量 */

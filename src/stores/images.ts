@@ -1,18 +1,26 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { ref } from 'vue'
 import { useProviderStore } from './provider'
 import { useRegistryStore } from './registry'
 import { useProjectStore } from './project'
 import { useBeatStore } from './beats'
-import { generateImage, editImage } from '@/core/llm/image'
+import { useHubStore } from './hub'
 import {
-  comfyImageBatch,
-  comfyImageRun,
-  comfyImageWorkflows,
-  type ComfyRef,
-  type ComfyWorkflowEntry
-} from '@/core/comfyImage'
-import { kvGet, kvSet } from '@/db'
+  hubTargetFor,
+  type HubBind,
+  type HubBindItem,
+  type HubGeneratedImageBind,
+  type HubKeyframeBind
+} from '@/domain/hubJob'
+import {
+  BatchUnsupported,
+  generateImage,
+  generateImageBatch,
+  resolveImageModel,
+  toImageBase64,
+  type ImageBatchItem
+} from '@/core/llm/image'
+import { DEFAULT_SIZE } from '@/domain/imageSize'
 import { PLACEMENT_LABEL, frameOf, keyframesOf } from '@/domain/references'
 import {
   PLATE_HEIGHT,
@@ -56,53 +64,40 @@ import { sheetPromptOf } from '@/domain/refSheet'
  *   generate                     —— 纯调用，返回 Blob（不持久化）
  *   attachSubjectImage           —— 存为主体参考图（PictureN）并回写 entity
  *   attachSceneImage             —— 存为片段场景图（pictureN=0，不进 reference 槽）
+ *
+ * 出图只有一条路：提示词 + 参考图交给当前供应商（模型聚合服务）的
+ * /v1/images/generations。本地 ComfyUI 那条通道已经删了 —— 聚合服务自己
+ * 就在单卡上同时管着生图与图片编辑两份能力，前端再摆一个「通道」开关、
+ * 一份工作流下拉，只是把服务侧已经做好的选择又重做一遍，还容易选歪。
+ * ComfyUI 现在只剩生视频用得到（见 core/comfy.ts）。
  * ------------------------------------------------------------------ */
 
 /**
- * 出图的第二条通道：本地 ComfyUI 工作流。
+ * 一张参考图 = 数据目录里的一个素材文件。
  *
- * 云端 HTTP 生图（/images/generations）和本地工作流是**同一件事的两种实现**：
- * 一段提示词进去、一张图出来。所以通道只影响 generate()，提示词拼装、
- * 落库、图生图底图全都不用分叉 —— 别在这里长出第二套关键帧逻辑。
- *
- * 配置放 KV 而不是 Provider：Provider 是「文本模型」那套（apiKey + model），
- * ComfyUI 没有 Key、模型名也换成了工作流名，塞进去会把 ready 判断弄乱。
+ * 出图前由前端取成 base64 塞进 body.images：聚合服务收 base64，也收它自己
+ * 落在 ComfyUI input 目录里的文件名，但剧本台的图在 scriptstage-data 下，
+ * 所以统一走 base64（少一次「先上传再引用」的往返）。
  */
-export interface ComfyImageConfig {
-  channel: 'http' | 'comfy'
-  /** ComfyUI 地址，经后端转发 */
-  base: string
-  /** workflows 目录里的相对名（不含 .json） */
-  workflow: string
-  /** 覆盖工作流里的步数；null = 用工作流原值 */
-  steps: number | null
-  /** 默认负向提示词（可留空，那就沿用工作流自己的负向） */
-  negative: string
-}
-
-const KV_IMAGEGEN = 'imagegen:config'
-
-const DEFAULT_COMFY: ComfyImageConfig = {
-  channel: 'http',
-  base: 'http://127.0.0.1:8188',
-  workflow: '',
-  steps: null,
-  negative: ''
-}
-
-/** '1280x720' → {width: 1280, height: 720}；给 ComfyUI 的 width/height 用。认不出就都不传 */
-export function sizeToWH(size?: string): { width?: number; height?: number } {
-  const m = String(size ?? '').match(/^\s*(\d+)\s*[x×*]\s*(\d+)\s*$/i)
-  if (!m) return {}
-  return { width: Number(m[1]), height: Number(m[2]) }
+export interface ImageRef {
+  /** 项目内素材：项目 id + 文件名（后端按这两个定位） */
+  projectId?: string
+  fileName?: string
+  /**
+   * 还没入库的本地图（弹窗里刚上传的那张）。
+   *
+   * 有它就完全不走项目目录：直接当字节用。上传图默认"用完即弃"，
+   * 不落库也就不该占一个假的 projectId/fileName 去骗后端。
+   */
+  blob?: Blob
 }
 
 /**
  * 一张可当参考图的素材。
  *
  * 参考图不是"随便一张图"，而是**这一段的出场主体长什么样**：人物的 Picture N、
- * 场景图。后端会把它传进 ComfyUI 的 LoadImage，再挂到编码器的 images.image_N 上
- * —— 这样同一个角色跨关键帧才是同一张脸，而不是每张随机长一个人。
+ * 场景图、场景总图。它们会按勾选顺序进 body.images（image_1 是第一个），
+ * 这样同一个角色跨关键帧才是同一张脸，而不是每张随机长一个人。
  */
 export interface RefCandidate {
   /** 素材 id，勾选状态就按它记 */
@@ -113,8 +108,7 @@ export interface RefCandidate {
    * 它的地位比普通参考图高：编辑时**只许动机位**，场景和人不许重画。
    */
   kind: 'subject' | 'scene' | 'plate'
-  /** 直接交给后端的形状：后端自己从数据目录读文件，前端不用转 base64 */
-  ref: ComfyRef
+  ref: ImageRef
   url: string | null
 }
 
@@ -123,61 +117,17 @@ export const useImageStore = defineStore('images', () => {
   const registry = useRegistryStore()
   const project = useProjectStore()
   const beats = useBeatStore()
+  /** 出图的后台队列（本机聚合服务才走它，见 generate / generateBatch） */
+  const hub = useHubStore()
 
   const busy = ref(false)
   const lastError = ref<string | null>(null)
-
-  /* --------------------------- 出图通道 --------------------------- */
-
-  const comfy = ref<ComfyImageConfig>({ ...DEFAULT_COMFY })
-  const workflows = ref<ComfyWorkflowEntry[]>([])
-  const workflowsDir = ref('')
-  const workflowsRoot = ref('')
-  const workflowsBusy = ref(false)
-  const workflowsError = ref<string | null>(null)
-
-  const usingComfy = computed(() => comfy.value.channel === 'comfy')
-
-  /** 配置是懒加载的：只有真要出图 / 打开生成弹窗时才读，别拖慢首屏 */
-  let configLoaded = false
-
-  /** 上一次本地出图的回执：耗时、prompt_id、注入说明。出图慢，得让人看见它跑过 */
-  const lastRun = ref<{ seconds: number; promptId: string; workflow: string; notes: string[] } | null>(null)
-
-  async function loadComfy(): Promise<void> {
-    if (configLoaded) return
-    configLoaded = true
-    const saved = await kvGet<Partial<ComfyImageConfig> | null>(KV_IMAGEGEN, null)
-    comfy.value = { ...DEFAULT_COMFY, ...(saved ?? {}) }
-  }
-
-  async function patchComfy(patch: Partial<ComfyImageConfig>): Promise<void> {
-    await loadComfy()
-    comfy.value = { ...comfy.value, ...patch }
-    await kvSet(KV_IMAGEGEN, comfy.value)
-  }
-
-  /** 拉工作流列表。refresh 会顺便让后端丢掉 /object_info 缓存（装了新节点后点它） */
-  async function refreshWorkflows(refresh = false): Promise<void> {
-    await loadComfy()
-    workflowsBusy.value = true
-    workflowsError.value = null
-    try {
-      const res = await comfyImageWorkflows({ base: comfy.value.base, refresh })
-      workflows.value = res.workflows ?? []
-      workflowsDir.value = res.dir ?? ''
-      workflowsRoot.value = res.root ?? ''
-      // 选中的工作流被删了 / 第一次进来：落到第一个像文生图的
-      if (!workflows.value.some((w) => w.name === comfy.value.workflow)) {
-        const first = workflows.value.find((w) => w.t2i) ?? workflows.value[0]
-        if (first) await patchComfy({ workflow: first.name })
-      }
-    } catch (e) {
-      workflowsError.value = e instanceof Error ? e.message : String(e)
-    } finally {
-      workflowsBusy.value = false
-    }
-  }
+  /**
+   * 最近一次 generate 的落库归属，供发起它的弹窗决定还要不要自己写回。
+   * `queued` = 这趟走了本机后台队列；`applied` = 队列已按 bind 真的写回槽位
+   * （没带 bind 或写回失败都是 false，此时仍由组件本地补写，行为不变）。
+   */
+  const lastGenerate = ref<{ queued: boolean; applied: boolean }>({ queued: false, applied: false })
 
   function resolved(): Provider | null {
     const p = provider.resolved()
@@ -187,6 +137,58 @@ export const useImageStore = defineStore('images', () => {
       return null
     }
     return p
+  }
+
+  /* --------------------------- 参考图 → base64 --------------------------- */
+
+  /**
+   * 取过的参考图留在内存里。
+   *
+   * 批量出图时 N 行往往共用同一张场景总图；不缓存就是 N 次两兆的下载 +
+   * N 次 base64 编码。上限压着走：一张 2K PNG 的 dataURL 约 4 MB，24 张就
+   * 是 100 MB 上下，再多只会被浏览器丢掉，不如自己按先进先出扔。
+   *
+   * ★ key 必须是「带内容版本号的 URL」，不能是 projectId/fileName：重拼主体
+   * 参考图写回的还是同一个 PictureN.png，光按文件名缓存会把旧 base64 在
+   * 进程里钉一辈子，发给聚合模型服务的 body.images 永远是旧脸，「重出」
+   * 自然怎么点都不变。版本号变了 key 就变，同一批出图仍然命中缓存。
+   */
+  const refCache = new Map<string, string>()
+  const REF_CACHE_MAX = 24
+
+  async function refToDataUrl(ref: ImageRef): Promise<string> {
+    // 上传图没有项目路径可拼，直接用字节；也不进缓存（它的地址下次就失效了）
+    if (ref.blob) return toImageBase64(ref.blob)
+    const { projectId, fileName } = ref
+    if (!projectId || !fileName) {
+      throw new Error('参考图缺少来源：既没有项目文件，也没有本地图')
+    }
+    const url = registry.assetUrlForFile(projectId, fileName)
+    const hit = refCache.get(url)
+    if (hit) return hit
+    // no-store 兜住跨集 / 还没登记进 registry 的素材，别让浏览器启发式缓存
+    // 又把同名覆盖前的旧像素递回来
+    const resp = await fetch(url, { cache: 'no-store' })
+    if (!resp.ok) throw new Error(`参考图读不到：${fileName}（HTTP ${resp.status}）`)
+    const data = await toImageBase64(await resp.blob())
+    if (refCache.size >= REF_CACHE_MAX) {
+      const oldest = refCache.keys().next().value
+      if (oldest) refCache.delete(oldest)
+    }
+    refCache.set(url, data)
+    return data
+  }
+
+  /**
+   * 底图 + 勾上的参考图 → body.images 那一个数组。
+   *
+   * 底图排最前：它就是"要被改的那张画"，模型把它当 image_1 才改得动构图。
+   */
+  async function imagesFor(baseImage?: Blob | string, refs?: ImageRef[]): Promise<string[] | undefined> {
+    const out: string[] = []
+    if (baseImage) out.push(await toImageBase64(baseImage))
+    for (const ref of refs ?? []) out.push(await refToDataUrl(ref))
+    return out.length ? out : undefined
   }
 
   /* --------------------------- 提示词 --------------------------- */
@@ -308,7 +310,7 @@ export const useImageStore = defineStore('images', () => {
     const vis = ((beat.visualDescEn ?? '') || (beat.visualDesc ?? '') || (beat.title ?? '')).trim()
     const dir = ((beat.directionEn ?? '') || (beat.direction ?? '')).trim()
     const subjects = cast.map(entityName).filter(Boolean).join(', ')
-    // 外观描述必须带上：本地工作流没有「参考图」这一路，模型只知道提示词里的长相。
+    // 外观描述必须带上：没勾参考图时，提示词里的长相就是模型唯一的依据。
     // 只写名字的话，同一个人每张关键帧都会长得不一样。
     const look = cast
       .map((e) => {
@@ -337,25 +339,72 @@ export const useImageStore = defineStore('images', () => {
       .join('. ')
   }
 
-  /** 纯生成 / 编辑，返回 Blob（不落库）。baseImage 传入则走图生图 */
+  /**
+   * 生成 / 编辑，返回 Blob（不落库）。
+   *
+   * `baseImage` 或 `refs` 只要有一个，这句话就从"从零画"变成"照这张改" ——
+   * 图都是同一份 body.images，不用选通道，也不用第二条路由。
+   *
+   * 本机聚合服务交给后台队列跑（`stores/hub` → `server/hubwatch.py`）：
+   * 一次只让一条占卡，产物由后端直接写进素材目录，浏览器只等状态。
+   * 原来是浏览器直连 8790 的一条长请求 —— 切页面就断，卡上明明还在跑，
+   * 界面却只能一直转「正在出图」，图也永远取不回来。
+   * 远端供应商继续直连：队列在后端直连目标，不该替远端保管 Key。
+   */
   async function generate(opts: {
     prompt: string
     size?: string
     baseImage?: Blob | string
     model?: string
-    /** 参考图（本地通道的「按主体图编辑」用；云端通道会忽略） */
-    refs?: ComfyRef[]
+    /** 参考图（勾上的主体图 / 场景总图） */
+    refs?: ImageRef[]
+    /** 挂进队列时带上的一句名字与"跑完该进哪儿"（不给就只取回 Blob） */
+    task?: { label?: string; bind?: HubBind; episodeId?: string; episodeName?: string }
+    signal?: AbortSignal
   }): Promise<Blob> {
-    await loadComfy()
     busy.value = true
     lastError.value = null
+    lastGenerate.value = { queued: false, applied: false }
     try {
-      if (usingComfy.value) return await generateWithComfy(opts)
       const p = resolved()
       if (!p) throw new Error(lastError.value || '未配置模型供应商')
-      const res = opts.baseImage
-        ? await editImage(p, { prompt: opts.prompt, size: opts.size, model: opts.model, image: opts.baseImage })
-        : await generateImage(p, { prompt: opts.prompt, size: opts.size, model: opts.model })
+      const images = await imagesFor(opts.baseImage, opts.refs)
+      const target = hubTargetFor(p.baseUrl, 'images')
+      const pid = String(project.currentId ?? '')
+      // 本机聚合服务只走后端队列（不看队列读没读通：浏览器直连本机服务这条路不该有）。
+      // 没项目时落不了盘，才退回直连取 Blob。
+      if (target && pid) {
+        return await hub.submitForBlob(
+          {
+            kind: 'image',
+            hubBase: target.hubBase,
+            path: target.path,
+            projectId: pid,
+            episodeId: opts.task?.episodeId,
+            episodeName: opts.task?.episodeName,
+            label: opts.task?.label ?? '生图',
+            bind: opts.task?.bind,
+            body: {
+              model: resolveImageModel(p, opts.model),
+              prompt: opts.prompt,
+              n: 1,
+              size: opts.size ?? DEFAULT_SIZE,
+              images,
+              response_format: 'b64_json'
+            }
+          },
+          opts.signal,
+          (job) => {
+            lastGenerate.value = { queued: true, applied: !!job.applied }
+          }
+        )
+      }
+      const res = await generateImage(p, {
+        prompt: opts.prompt,
+        size: opts.size,
+        model: opts.model,
+        images
+      })
       return res.blob
     } catch (e) {
       lastError.value = e instanceof Error ? e.message : String(e)
@@ -365,54 +414,14 @@ export const useImageStore = defineStore('images', () => {
     }
   }
 
-  /**
-   * 走本地 ComfyUI 工作流出图。
-   *
-   * 种子每次随机：同一句提示词连点两次应该得到两个候选，而不是同一张图 ——
-   * 工作流里写死的种子会让"再生成一张"看起来像没反应。
-   */
-  async function generateWithComfy(opts: {
-    prompt: string
-    size?: string
-    baseImage?: Blob | string
-    refs?: ComfyRef[]
-  }): Promise<Blob> {
-    await loadComfy()
-    if (!comfy.value.workflow) {
-      throw new Error('还没选工作流：刷新一下，从 ComfyUI 的 workflows 目录里挑一份')
-    }
-    // 参考图（主体的人像 / 场景图）走的是工作流的 LoadImage 那一路：
-    // 后端在提交前把图传进 ComfyUI，再挂到编码器的 images.image_N 上。
-    // 工作流不吃图时后端会记一笔 note，图不会把这次出图弄失败。
-    const { width, height } = sizeToWH(opts.size)
-    const res = await comfyImageRun({
-      base: comfy.value.base,
-      workflow: comfy.value.workflow,
-      prompt: opts.prompt,
-      negative: comfy.value.negative.trim() || undefined,
-      width,
-      height,
-      steps: comfy.value.steps ?? undefined,
-      seed: Math.floor(Math.random() * 2 ** 31),
-      refs: opts.refs?.length ? opts.refs : undefined
-    })
-    lastRun.value = {
-      seconds: res.seconds,
-      promptId: res.promptId,
-      workflow: comfy.value.workflow,
-      notes: res.report.notes ?? []
-    }
-    return res.blob
-  }
-
   /* ----------------------------- 批量出图 ----------------------------- */
 
   /**
-   * 批量：本地通道一次提交所有提示词；云端通道只能一条条来。
+   * 批量：一次提交所有提示词。
    *
-   * 差别不只是快慢：本地通道里 N 条提示词是同一张图里的 N 条支路，
-   * 文本编码器只加载一次、所有提示词先编码完再逐张采样（后端 build_batch）。
-   * 云端没有这个机制，只能循环调用，所以进度按条数走。
+   * 一次提交是这批图唯一划算的走法：单卡上装不下两套加载器，逐张调用等于每张
+   * 都把文本编码器与 UNet 互相挤下去再装回来（采样 21s，装卸却要 70s）。
+   * 服务不认 items（不是聚合服务，只是普通图片接口）时退回逐条 —— 慢，但出得来。
    */
   const batchRunning = ref(false)
   const batchLabel = ref('')
@@ -420,10 +429,26 @@ export const useImageStore = defineStore('images', () => {
   const batchTotal = ref(0)
 
   async function generateBatch(
-    items: { key: string; prompt: string; seed?: number; refs?: ComfyRef[] }[],
-    opts: { size?: string } = {}
-  ): Promise<{ key: string; blob?: Blob; error?: string }[]> {
-    await loadComfy()
+    items: { key: string; prompt: string; seed?: number; refs?: ImageRef[] }[],
+    opts: {
+      size?: string
+      /**
+       * 这批挂进队列时的名字，以及每一格跑完该落到哪儿（key → bind）。
+       *
+       * `noWait` 只在对每一格都给了 bind 时才有效：既然产物由队列落库，
+       * 发起方就没有必要守在一条几分钟的请求上 —— 下单即返回，界面立刻还给你，
+       * 图跑完自己出现在片段上。这正是"切页面不会把任务带走"的那一半。
+       */
+      task?: {
+        label?: string
+        byKey?: Record<string, HubBindItem>
+        episodeId?: string
+        episodeName?: string
+        noWait?: boolean
+      }
+      signal?: AbortSignal
+    } = {}
+  ): Promise<{ key: string; blob?: Blob; error?: string; applied?: boolean; queued?: boolean }[]> {
     if (!items.length) return []
     batchRunning.value = true
     batchDone.value = 0
@@ -431,53 +456,106 @@ export const useImageStore = defineStore('images', () => {
     batchLabel.value = ''
     lastError.value = null
     try {
-      if (usingComfy.value) {
-        if (!comfy.value.workflow) {
-          throw new Error('还没选工作流：刷新一下，从 ComfyUI 的 workflows 目录里挑一份')
-        }
-        batchLabel.value = `一次提交 ${items.length} 张 · 先统一编码，再逐张采样`
-        const { width, height } = sizeToWH(opts.size)
-        const res = await comfyImageBatch({
-          base: comfy.value.base,
-          workflow: comfy.value.workflow,
-          negative: comfy.value.negative.trim() || undefined,
-          width,
-          height,
-          steps: comfy.value.steps ?? undefined,
-          items: items.map((it) => ({
-            key: it.key,
-            prompt: it.prompt,
-            seed: it.seed ?? Math.floor(Math.random() * 2 ** 31),
-            refs: it.refs?.length ? it.refs : undefined
-          }))
+      const p = resolved()
+      if (!p) throw new Error(lastError.value || '未配置模型供应商')
+      // 参考图先全部取成 base64：这一段是本地读文件，不该混进"第几张失败了"的口径里
+      const batch: ImageBatchItem[] = []
+      for (const it of items) {
+        batch.push({
+          key: it.key,
+          prompt: it.prompt,
+          seed: it.seed ?? Math.floor(Math.random() * 2 ** 31),
+          images: await imagesFor(undefined, it.refs)
         })
-        lastRun.value = {
-          seconds: res.seconds,
-          promptId: res.promptId,
-          workflow: comfy.value.workflow,
-          notes: res.report.notes ?? []
+      }
+      const target = hubTargetFor(p.baseUrl, 'images')
+      const pid = String(project.currentId ?? '')
+      if (target && pid) {
+        // 一次提交 = 后端队列里的一条任务：装卸一次权重，采样 N 张
+        batchLabel.value = `一次提交 ${items.length} 张 · 后端排队中`
+        const meta = {
+          kind: 'image-batch' as const,
+          hubBase: target.hubBase,
+          path: target.path,
+          projectId: pid,
+          episodeId: opts.task?.episodeId,
+          episodeName: opts.task?.episodeName,
+          label: opts.task?.label ?? `批量出图 ${items.length} 张`,
+          bind: opts.task?.byKey ? { byKey: opts.task.byKey } : undefined,
+          body: {
+            model: resolveImageModel(p),
+            size: opts.size ?? DEFAULT_SIZE,
+            items: batch.map((b) => ({
+              key: b.key,
+              prompt: b.prompt,
+              seed: b.seed,
+              images: b.images
+            })),
+            response_format: 'b64_json'
+          }
         }
+        if (opts.task?.byKey && opts.task.noWait) {
+          await hub.submit(meta)
+          batchDone.value = items.length
+          return items.map((it) => ({ key: it.key, queued: true }))
+        }
+        const job = await hub.submitAndWait(meta, opts.signal)
         batchDone.value = items.length
-        const byKey = new Map(res.items.map((x) => [x.key, x.blob]))
+        if (opts.task?.byKey) {
+          /*
+           * 有 bind 就把「登记成素材」交给队列：跑完那一刻发起它的弹窗
+           * 可能已经关了，组件再写一遍等于同一格落两张。
+           * 这里连字节都不取 —— 队列会按 url 读一次，浏览器少搬几十兆 base64。
+           *
+           * 「这一张算不算成功」看的是后端逐份入库进度，不是「服务返回了没有」：
+           * 服务给了图、写回主体却失败时，如实报错让人去运行状态页重试，
+           * 否则界面报全绿、那一格其实还空着，盘上多一张没人认领的图。
+           */
+          const landed = new Set(job.appliedFiles ?? [])
+          const byKeyOut = new Map((job.outputs ?? []).map((o) => [o.key, o]))
+          return items.map((it) => {
+            const o = byKeyOut.get(it.key)
+            if (!o) return { key: it.key, error: '服务没有返回这一张' }
+            if (job.applied || landed.has(o.filename)) return { key: it.key, applied: true }
+            return {
+              key: it.key,
+              applied: false,
+              error: '已出图，但没写回素材库（到「运行状态」页点重新入库）'
+            }
+          })
+        }
+        batchLabel.value = `取回 ${items.length} 张`
+        const byKey = new Map<string, Blob>()
+        for (const o of job.outputs ?? []) byKey.set(o.key, await hub.blobOf(o))
         return items.map((it) => {
           const blob = byKey.get(it.key)
-          return blob ? { key: it.key, blob } : { key: it.key, error: '后端没有返回这一张' }
+          return blob ? { key: it.key, blob } : { key: it.key, error: '服务没有返回这一张' }
         })
       }
-
-      // 云端通道：一条条来，进度就是"第几条"
-      const out: { key: string; blob?: Blob; error?: string }[] = []
-      for (const [i, it] of items.entries()) {
-        batchLabel.value = `云端生成 ${i + 1}/${items.length}`
-        try {
-          const blob = await generate({ prompt: it.prompt, size: opts.size })
-          out.push({ key: it.key, blob })
-        } catch (e) {
-          out.push({ key: it.key, error: e instanceof Error ? e.message : String(e) })
+      try {
+        batchLabel.value = `一次提交 ${items.length} 张 · 先统一编码，再逐张采样`
+        const got = await generateImageBatch(p, { items: batch, size: opts.size })
+        batchDone.value = items.length
+        const byKey = new Map(got.map((x) => [x.key, x.blob]))
+        return items.map((it) => {
+          const blob = byKey.get(it.key)
+          return blob ? { key: it.key, blob } : { key: it.key, error: '服务没有返回这一张' }
+        })
+      } catch (e) {
+        if (!(e instanceof BatchUnsupported)) throw e
+        const out: { key: string; blob?: Blob; error?: string }[] = []
+        for (const [i, it] of batch.entries()) {
+          batchLabel.value = `逐张生成 ${i + 1}/${batch.length}`
+          try {
+            const res = await generateImage(p, { prompt: it.prompt, size: opts.size, images: it.images })
+            out.push({ key: it.key, blob: res.blob })
+          } catch (one) {
+            out.push({ key: it.key, error: one instanceof Error ? one.message : String(one) })
+          }
+          batchDone.value = i + 1
         }
-        batchDone.value = i + 1
+        return out
       }
-      return out
     } catch (e) {
       lastError.value = e instanceof Error ? e.message : String(e)
       throw e
@@ -488,12 +566,6 @@ export const useImageStore = defineStore('images', () => {
   }
 
   /* ----------------------------- 参考图 ----------------------------- */
-
-  /** 当前选中的工作流最多能挂几张参考图（0 = 这份工作流是纯文生图） */
-  const refSupport = computed(() => {
-    const w = workflows.value.find((x) => x.name === comfy.value.workflow)
-    return Number(w?.refs ?? 0)
-  })
 
   /**
    * 这一段能用哪些图当参考：**场景总图排第一**，然后是出场主体，最后是场景空镜。
@@ -597,7 +669,7 @@ export const useImageStore = defineStore('images', () => {
    * 理由：主体图决定"这个人长什么样"，是编辑的目的；场景图是氛围参考，
    * 默认塞进去会让模型把构图也一起搬过来，反而限制住运镜。
    */
-  function defaultRefsFor(beatId: ID): ComfyRef[] {
+  function defaultRefsFor(beatId: ID): ImageRef[] {
     return refCandidatesFor(beatId)
       .filter((c) => c.kind === 'subject')
       .map((c) => c.ref)
@@ -667,16 +739,27 @@ export const useImageStore = defineStore('images', () => {
   }
 
   /** 存为该场景的占位图（一个场景只留最新一张：旧的留着只会让人点错） */
+  /**
+   * 场景总图出完该落到哪儿（挂进队列时用的那份说明）。
+   *
+   * 和 `keyframeBind` 同样的理由：立刻落库和队列落库得用同一个 label、
+   * 同一个 kind，否则两条路出来的图在素材库里长得不一样。
+   */
+  function plateBind(sceneId: ID): HubGeneratedImageBind {
+    const scene = registry.entityById.get(sceneId)
+    return {
+      to: 'generatedImage',
+      kind: 'plate',
+      refId: sceneId,
+      label: `${scene?.name || '场景'} · 占位图`
+    }
+  }
+
   async function attachPlateImage(sceneId: ID, blob: Blob): Promise<Asset> {
     const pid = project.currentId
     if (!pid) throw new Error('当前没有项目')
-    const scene = registry.entityById.get(sceneId)
     const prev = registry.plateFor(sceneId)
-    const asset = await registry.addGeneratedImage(pid, blob, {
-      label: `${scene?.name || '场景'} · 占位图`,
-      kind: 'plate',
-      refId: sceneId
-    })
+    const asset = await registry.addGeneratedImage(pid, blob, plateBind(sceneId))
     // 新图已经存好了，旧图删不掉不该让这次"换底图"失败：plateFor 取的是最新一张，
     // 旧图留着最多占点磁盘，界面上不会用错
     if (prev && prev.id !== asset.id) {
@@ -736,7 +819,8 @@ export const useImageStore = defineStore('images', () => {
     lastError.value = null
     try {
       const raw = await provider.callJson<unknown>(
-        buildKeyframePlanMessages({ beats: briefs, maxPerBeat: MAX_SHOTS_PER_BEAT, note })
+        buildKeyframePlanMessages({ beats: briefs, maxPerBeat: MAX_SHOTS_PER_BEAT, note }),
+        { label: 'AI 排关键帧' }
       )
       const rows = parseKeyframePlan(
         raw,
@@ -870,7 +954,7 @@ export const useImageStore = defineStore('images', () => {
         asReference: !!opts.asReference,
         note: opts.note
       }),
-      { temperature: 0.7 }
+      { temperature: 0.7, label: 'AI 写提示词' }
     )
     return cleanPromptText(raw)
   }
@@ -881,13 +965,20 @@ export const useImageStore = defineStore('images', () => {
     t = t.replace(/^```[a-zA-Z]*\s*/m, '').replace(/```\s*$/m, '')
     t = t.replace(/^(prompt|提示词)\s*[:：]\s*/i, '')
     t = t.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
-    // 单段：模型偶尔分行，分行在本地工作流里不会出错，但会让人以为有好几个版本
+    // 单段：模型偶尔分行，分行在出图时不会出错，但会让人以为有好几个版本
     return t.replace(/\s*\n+\s*/g, ' ').trim()
   }
 
-  async function attachBeatKeyframe(
+  /**
+   * 这一格出完图该落到哪儿。
+   *
+   * 「立刻落库」（attachBeatKeyframe）和「挂进后端队列，跑完由队列落库」
+   * 共用这一份算法：那些 label、按 'at' 算的指纹、退回模板的 genPrompt，
+   * 两处各写一遍迟早对不上 —— 对不上的表现是同一句配置，走队列出来的那张
+   * 卡片上显示「提示词已改动」，走直连的不显示。
+   */
+  function keyframeBind(
     beatId: ID,
-    blob: Blob,
     placement: KeyframePlacement = 'head',
     frameIdx?: number,
     /** 真正发给模型的那句提示词（用户可能改过）；不传就按模板算 */
@@ -903,39 +994,58 @@ export const useImageStore = defineStore('images', () => {
       promptBrief?: string
       /** 出图时选用的参考图：留着下次重出用同一批 */
       refAssetIds?: ID[]
+      /** 入库后要腾掉的那一格（待合成占位） */
+      replaceAssetId?: ID
+      /** 覆盖按落点算的那句 label */
+      label?: string
     }
-  ): Promise<Asset> {
-    const pid = project.currentId
-    if (!pid) throw new Error('当前没有项目')
+  ): HubKeyframeBind {
     const beat = beats.ordered.find((b) => b.id === beatId)
     const isRef = extra?.actAs === 'reference'
     const label = isRef ? '参考图' : PLACEMENT_LABEL[placement]
-    /*
-     * 存一份"当时的上下文"。
-     *
-     * 统一按 'at' 算指纹而不是按实际 placement：段首 / 段尾 / 中间只差一句
-     * "这是第几帧"的措辞，同一张图换个落点不该被判成"提示词变了"。
-     */
-    const context = keyframePrompt(beatId, 'at')
-    return registry.addGeneratedKeyframe(pid, beatId, blob, {
+    return {
+      to: 'keyframe',
+      beatId,
       placement,
       frameIdx,
-      label: beat?.title ? `${beat.title} · ${label}` : label,
+      /*
+       * 存一份"当时的上下文"。
+       *
+       * 统一按 'at' 算指纹而不是按实际 placement：段首 / 段尾 / 中间只差一句
+       * "这是第几帧"的措辞，同一张图换个落点不该被判成"提示词变了"。
+       */
+      genContext: keyframePrompt(beatId, 'at'),
+      label: extra?.label ?? (beat?.title ? `${beat.title} · ${label}` : label),
       actAs: extra?.actAs,
       genPrompt: (prompt ?? '').trim() || keyframePrompt(beatId, placement),
-      genContext: context,
       genDialogue: (beat?.dialogue ?? '').trim(),
       plateId: extra?.plateId,
       plateRect: extra?.plateRect,
       prompt: extra?.prompt,
       promptBrief: extra?.promptBrief,
-      refAssetIds: extra?.refAssetIds
-    })
+      refAssetIds: extra?.refAssetIds,
+      replaceAssetId: extra?.replaceAssetId
+    }
+  }
+
+  async function attachBeatKeyframe(
+    beatId: ID,
+    blob: Blob,
+    placement: KeyframePlacement = 'head',
+    frameIdx?: number,
+    prompt?: string,
+    extra?: Parameters<typeof keyframeBind>[4]
+  ): Promise<Asset> {
+    const pid = project.currentId
+    if (!pid) throw new Error('当前没有项目')
+    const bind = keyframeBind(beatId, placement, frameIdx, prompt, extra)
+    return registry.addGeneratedKeyframe(pid, beatId, blob, bind)
   }
 
   return {
     busy,
     lastError,
+    lastGenerate,
     subjectPrompt,
     sheetPrompt,
     scenePrompt,
@@ -947,7 +1057,6 @@ export const useImageStore = defineStore('images', () => {
     batchDone,
     batchTotal,
     /* 参考图（按主体图片编辑） */
-    refSupport,
     refCandidatesFor,
     defaultRefsFor,
     /* 场景总图 → 按图编辑各镜 */
@@ -958,6 +1067,7 @@ export const useImageStore = defineStore('images', () => {
     platePrompt,
     plateRefCandidates,
     attachPlateImage,
+    plateBind,
     sceneCastOf,
     /* AI 排关键帧（只出建议，出图仍由用户点按钮触发） */
     planKeyframes,
@@ -972,17 +1082,6 @@ export const useImageStore = defineStore('images', () => {
     attachSubjectImage,
     attachSceneImage,
     attachBeatKeyframe,
-    /* 出图通道 */
-    comfy,
-    usingComfy,
-    loadComfy,
-    patchComfy,
-    workflows,
-    workflowsDir,
-    workflowsRoot,
-    workflowsBusy,
-    workflowsError,
-    refreshWorkflows,
-    lastRun
+    keyframeBind
   }
 })

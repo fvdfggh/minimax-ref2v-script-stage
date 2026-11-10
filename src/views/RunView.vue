@@ -15,7 +15,6 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { NButton, NDrawer, NDrawerContent, NRadioButton, NRadioGroup, useMessage } from 'naive-ui'
-import TopTabs from '@/components/TopTabs.vue'
 import RunConfigPanel from '@/components/run/RunConfigPanel.vue'
 import RunJobsPanel from '@/components/run/RunJobsPanel.vue'
 import DirectorActionsPanel from '@/components/run/DirectorActionsPanel.vue'
@@ -63,11 +62,8 @@ onMounted(async () => {
 
 <template>
   <div class="runview">
-    <header class="page-head">
-      <div class="page-head-left">
-        <span class="page-brand">运行</span>
-        <TopTabs />
-      </div>
+    <!-- 一级 page-head 由 StudioView 提供；这里只留连接灯与本块设置入口 -->
+    <div class="view-toolbar">
       <div class="page-head-right">
         <span
           class="status-dot"
@@ -85,9 +81,9 @@ onMounted(async () => {
         >
           {{ run.running.length }} 个在跑
         </span>
-        <n-button size="small" quaternary @click="openSettings">设置</n-button>
+        <n-button size="small" @click="openSettings">设置</n-button>
       </div>
-    </header>
+    </div>
 
     <div class="rv-body">
       <div v-if="!storage.ready" class="rv-block">

@@ -15,6 +15,7 @@
  * 全部是纯函数：界面拖框、批量取起始帧、单元测试读的必须是同一份几何，
  * 不然会出现"界面上框在这儿、裁出来在别处"。
  */
+import { isVoiceOnly } from './types'
 import type { Beat, BeatKind, Entity, ID, ProjectSettings } from './types'
 
 /** 归一化取景框：x/y 是左上角，w/h 是宽高，全部按占位图的 0~1 计 */
@@ -703,7 +704,8 @@ export function castOfScene(beats: Beat[], entityById: Map<ID, Entity>): Entity[
     for (const id of b.entities ?? []) {
       if (seen.has(id)) continue
       const e = entityById.get(id)
-      if (!e || e.type === 'scene') continue
+      // 旁白不进站位表：它没有说话的人要站到画面里
+      if (!e || e.type === 'scene' || isVoiceOnly(e)) continue
       seen.add(id)
       out.push(e)
     }

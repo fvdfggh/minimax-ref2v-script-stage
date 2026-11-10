@@ -1,14 +1,19 @@
-import type { FieldSync, ID, Lang } from './types'
+import type { FieldSync, ID } from './types'
 
 /* ------------------------------------------------------------------ *
  * 同步清单
  *
  * 中英两份字段互为备份，任何一方或它引用的内容动了，另一方就落后了。
- * 这里只回答两件事：
- *   1. 谁是变化点（谁刚被改过）—— 它是这次同步的依据；
- *   2. 谁该向谁对齐（非变化点向变化点对齐）。
+ * 这里只回答三件事：
+ *   1. 这一格属于哪种情况（冲突 / 引用变了 / 只有一侧落后）；
+ *   2. 默认该跑哪几步；
+ *   3. 把清单压成「一次请求做一件事」的执行计划。
  *
- * 不做任何写入，也不调模型。页面按 action 决定是重译、回译还是重生成。
+ * 一个字段只给一个方向。同一段里既有"中文改了"又有"英文改了"时，
+ * 绝不能把两边塞进同一次请求 —— 那等于拿中文稿覆盖英文、再拿英文稿
+ * 覆盖中文，最后谁都没对齐。所以这里从不产生多方向合并。
+ *
+ * 不做任何写入，也不调模型。
  * ------------------------------------------------------------------ */
 
 /** 同步一步要做的事 */
@@ -20,6 +25,9 @@ export type SyncAction =
   /** 引用变化 → 中文按新素材重生成 */
   | 'regen'
 
+/** 这一格属于哪种情况；也是筛选器的一类 */
+export type SyncKind = 'zh' | 'en' | 'src' | 'conflict'
+
 export interface SyncItem {
   /** groupId + fieldKey，用作列表 key */
   id: string
@@ -29,16 +37,21 @@ export interface SyncItem {
   fieldKey: string
   /** 中文字段名 */
   label: string
-  /** 变化点：中文 / 英文 / 引用 */
-  changed: 'zh' | 'en' | 'src'
-  /** 非变化点：这一次要对齐的一侧 */
-  align: Lang | 'both'
-  /** 依次要执行的动作 */
+  kind: SyncKind
+  /** 默认要跑的动作；conflict 为空，等用户定方向 */
   steps: SyncAction[]
-  /** 一句话说清"谁变了、谁向谁对齐" */
+  /** 一句话说清"为什么它在清单里" */
   reason: string
-  /** 两侧都被改过：无法自动判断该听谁的，只能人来定 */
+  /** 只能在人工定方向后执行 */
   needsManual: boolean
+  /** 两侧现状，供行内对照 */
+  zh: string
+  en: string
+  /**
+   * 引用变了、但两份都有内容：允许「保留差异」。
+   * 只有一侧有内容时不提供 —— 那等于承认缺一份终稿。
+   */
+  canKeep: boolean
 }
 
 export interface SyncSegmentInput {
@@ -51,16 +64,13 @@ export interface SyncSegmentInput {
   en: Record<string, string>
   /** 每个字段两侧的状态（domain/pairs.ts 的 syncOf） */
   sync: Record<string, FieldSync>
-  /** 这一段引用的片段/实体变过（段级过期） */
-  stale: boolean
   /**
-   * 引用确实变了。
+   * 这一段引用的片段/实体变过。
    *
-   * 段级 stale 只能说明"跟上次生成时不一致"，老数据没有逐字段基线时，
-   * 它既可能来自引用变化、也可能来自口径升级。这里由调用方显式给出结论：
-   * 两份都有内容却又引用了变了，就都该重做 —— 谁对齐谁都没意义。
+   * 只在字段**没有**逐字段状态时兜底：有基线就听基线（它能分辨
+   * "引用变了之后已经重做过"），没有基线才只能整段怀疑。
    */
-  srcChanged?: boolean
+  stale: boolean
   /** 引用变化的说明，例如「第 2 拍的画面描述改了」，可为空 */
   srcNote?: string
 }
@@ -82,74 +92,100 @@ export function actionText(a: SyncAction): string {
   return ACTION_TEXT[a]
 }
 
-/** 变化点的说法 */
+/** 这一格是什么情况 */
 export function changedText(item: SyncItem): string {
-  if (item.changed === 'src') return '引用变了'
-  return item.changed === 'zh' ? '中文改了' : '英文改了'
+  switch (item.kind) {
+    case 'zh':
+      return '中文改了'
+    case 'en':
+      return '英文改了'
+    case 'src':
+      return '引用变了'
+    default:
+      return '两份都改了'
+  }
 }
 
-/** 对齐方向的说法：非变化点 → 变化点 */
+/** 方向的说法：落后的一侧 → 变化点 */
 export function alignText(item: SyncItem): string {
-  if (item.align === 'both') return '两份都按新素材重做'
-  if (item.align === 'en') return '英文对齐中文'
-  return '中文对齐英文'
+  switch (item.kind) {
+    case 'zh':
+      return '英文对齐中文'
+    case 'en':
+      return '中文对齐英文'
+    case 'src':
+      return '两份按新素材重做'
+    default:
+      return '先定方向'
+  }
 }
 
-function item(
-  seg: SyncSegmentInput,
-  f: SyncFieldMeta,
-  state: FieldSync,
-  srcNote: string | undefined
-): SyncItem | null {
+/** 这一格默认按钮上的字 */
+export function itemActionText(item: SyncItem): string {
+  return item.needsManual ? '先定方向' : alignText(item)
+}
+
+function trim(v: string | undefined): string {
+  return (v ?? '').trim()
+}
+
+function make(seg: SyncSegmentInput, f: SyncFieldMeta, state: FieldSync): SyncItem | null {
+  const zh = trim(seg.zh[f.key])
+  const en = trim(seg.en[f.key])
+  if (!zh && !en) return null
+
   const base = {
     id: `${seg.groupId}:${f.key}`,
     groupId: seg.groupId,
     segNo: seg.segNo,
     fieldKey: f.key,
-    label: f.label
+    label: f.label,
+    zh,
+    en
   }
 
   switch (state) {
-    case 'src-newer':
-      return {
-        ...base,
-        changed: 'src',
-        align: 'both',
-        steps: ['regen', 'translate'],
-        reason: srcNote || '引用的片段或主体改过',
-        needsManual: false
-      }
-
     case 'zh-newer':
     case 'zh-only':
       return {
         ...base,
-        changed: 'zh',
-        align: 'en',
+        kind: 'zh',
         steps: ['translate'],
-        reason: state === 'zh-only' ? '英文还没有' : '英文还是旧版',
-        needsManual: false
+        reason: state === 'zh-only' ? '还没有英文' : '中文改过，英文是旧版',
+        needsManual: false,
+        canKeep: !!(zh && en)
       }
 
     case 'en-newer':
     case 'en-only':
       return {
         ...base,
-        changed: 'en',
-        align: 'zh',
+        kind: 'en',
         steps: ['backtranslate'],
-        reason: state === 'en-only' ? '中文还没有' : '中文还是旧版',
-        needsManual: false
+        reason: state === 'en-only' ? '还没有中文' : '英文改过，中文是旧版',
+        needsManual: false,
+        canKeep: !!(zh && en)
+      }
+
+    case 'src-newer':
+      return {
+        ...base,
+        kind: 'src',
+        steps: ['regen', 'translate'],
+        reason: seg.srcNote || '引用的片段或主体改过，两份都可能过期',
+        needsManual: false,
+        canKeep: !!(zh && en)
       }
 
     case 'conflict':
       return {
         ...base,
-        changed: 'zh',
-        align: 'both',
+        kind: 'conflict',
         steps: [],
-        reason: '两份都改过，没有唯一的变化点',
-        needsManual: true
+        // 引用也变了就一并说出来：人定方向时要知道两份本来就旧
+        reason: seg.srcNote ? `两份都改过；${seg.srcNote}` : '两份都改过，没有唯一的变化点',
+        needsManual: true,
+        canKeep: !!(zh && en)
       }
 
     default:
@@ -171,23 +207,15 @@ export function collectSyncItems(
   for (const seg of segs) {
     for (const f of fields) {
       if (f.source !== 'llm') continue
-      // 引用变了就逐字段补齐；没有逐字段状态时退回段级 stale
-      const zh = (seg.zh[f.key] ?? '').trim()
-      const en = (seg.en[f.key] ?? '').trim()
-      let derived: FieldSync | undefined = seg.sync[f.key]
 
-      /*
-       * 引用变了 → 内容本身就是旧的，跟"哪一侧更新"无关。
-       * 哪怕只有一侧有内容，也不能拿旧的英文回写中文：回写出来的仍然是
-       * 没包含新片段的那一版。所以一律整段重做。
-       */
-      if (seg.srcChanged && (zh || en)) derived = 'src-newer'
+      const known = seg.sync[f.key]
+      // 有逐字段状态就听它；没有才退回段级过期
+      const state: FieldSync | undefined =
+        known ?? (seg.stale ? 'src-newer' : undefined)
+      if (!state) continue
+      if (state === 'empty' || state === 'both' || state === 'kept') continue
 
-      // 没有逐字段状态时，段级过期是唯一的线索
-      if (!derived && seg.stale && (zh || en)) derived = 'src-newer'
-
-      if (!derived) continue
-      const it = item(seg, f, derived, seg.srcNote)
+      const it = make(seg, f, state)
       if (it) out.push(it)
     }
   }
@@ -205,52 +233,112 @@ export interface SyncStats {
   manual: number
   /** 涉及几段 */
   segments: number
-  byChanged: Record<'zh' | 'en' | 'src', number>
+  byChanged: Record<SyncKind, number>
 }
 
 export function statsOf(items: SyncItem[]): SyncStats {
-  const byChanged = { zh: 0, en: 0, src: 0 }
+  const byChanged: Record<SyncKind, number> = { zh: 0, en: 0, src: 0, conflict: 0 }
   const segs = new Set<ID>()
   let manual = 0
   for (const i of items) {
-    byChanged[i.changed]++
+    byChanged[i.kind]++
     segs.add(i.groupId)
     if (i.needsManual) manual++
   }
   return { total: items.length, manual, segments: segs.size, byChanged }
 }
 
-/**
- * 把同步项压成「每段要做什么」。
- *
- * 模型是按段调用的，逐字段调用等于同一段要跑好几遍 —— 同一段里
- * 多个字段的同步合并成一次请求，省时也更一致。
- */
-export interface SyncBatch {
+/* ------------------------------------------------------------------ *
+ * 执行计划
+ * ------------------------------------------------------------------ */
+
+/** 一次模型请求：一步、一段、若干字段 */
+export interface SyncRun {
   groupId: ID
   segNo: number
+  step: SyncAction
   keys: string[]
-  steps: SyncAction[]
   items: SyncItem[]
 }
 
-export function batchOf(items: SyncItem[]): SyncBatch[] {
-  const map = new Map<ID, SyncBatch>()
+const STEP_ORDER: Record<SyncAction, number> = { regen: 0, translate: 1, backtranslate: 2 }
+
+/**
+ * 把清单压成执行计划。
+ *
+ * 合并的边界是「同一段 + 同一步」：
+ *   · 同一段里多个字段都是中文落后 → 一次请求译完，省调用；
+ *   · 但 translate 与 backtranslate **永远不会合进同一轮** —— 它们方向相反。
+ * 顺序按段号，段内 regen → translate → backtranslate：引用变了的段，
+ * 英文必须基于刚重生成的中文重译。
+ */
+export function planSyncRuns(items: SyncItem[]): SyncRun[] {
+  const runs = new Map<string, SyncRun>()
   for (const it of items) {
     if (it.needsManual) continue
-    let b = map.get(it.groupId)
-    if (!b) {
-      b = { groupId: it.groupId, segNo: it.segNo, keys: [], steps: [], items: [] }
-      map.set(it.groupId, b)
+    for (const step of it.steps) {
+      const runKey = `${it.groupId}:${step}`
+      let run = runs.get(runKey)
+      if (!run) {
+        run = { groupId: it.groupId, segNo: it.segNo, step, keys: [], items: [] }
+        runs.set(runKey, run)
+      }
+      if (!run.keys.includes(it.fieldKey)) run.keys.push(it.fieldKey)
+      run.items.push(it)
     }
-    if (!b.keys.includes(it.fieldKey)) b.keys.push(it.fieldKey)
-    for (const s of it.steps) if (!b.steps.includes(s)) b.steps.push(s)
-    b.items.push(it)
   }
-  // 先重生成再翻译：引用变了的段，英文要基于新的中文重译
-  const order: SyncAction[] = ['regen', 'backtranslate', 'translate']
-  return [...map.values()].sort((a, b) => a.segNo - b.segNo).map((b) => ({
-    ...b,
-    steps: order.filter((s) => b.steps.includes(s))
-  }))
+  return [...runs.values()].sort(
+    (a, b) => a.segNo - b.segNo || STEP_ORDER[a.step] - STEP_ORDER[b.step]
+  )
+}
+
+/**
+ * 人工定方向：把某一格改成只跑指定的一步。
+ *
+ * 待人工的格子本来没有 steps；用户点了「以中文为准」就给它一个方向，
+ * 之后它与普通格子一样进入执行计划。
+ */
+export function forceStep(item: SyncItem, step: SyncAction): SyncItem {
+  return { ...item, steps: [step], needsManual: false }
+}
+
+/**
+ * 执行台账：一项的所有步骤都写成功，才允许记「已对齐」。
+ *
+ * 这正是旧实现出错的地方 —— 重生成成功、重译失败时它也记了对齐，
+ * 基线一把把 zh-newer 抹成 both，英文的旧稿就再也没人管了。
+ */
+export function syncLedger(runs: SyncRun[]) {
+  const left = new Map<string, { item: SyncItem; steps: Set<SyncAction> }>()
+  for (const run of runs) {
+    for (const it of run.items) {
+      if (!left.has(it.id)) left.set(it.id, { item: it, steps: new Set(it.steps) })
+    }
+  }
+
+  return {
+    /** 一步写成功了；只结清模型真的返回了内容的字段 */
+    complete(run: SyncRun, keys: string[]) {
+      for (const it of run.items) {
+        if (keys.includes(it.fieldKey)) left.get(it.id)?.steps.delete(run.step)
+      }
+    },
+    /** 按段汇总可以记「已对齐」的字段 */
+    settled(): Map<ID, string[]> {
+      const out = new Map<ID, string[]>()
+      for (const { item, steps } of left.values()) {
+        if (steps.size) continue
+        const arr = out.get(item.groupId) ?? []
+        arr.push(item.fieldKey)
+        out.set(item.groupId, arr)
+      }
+      return out
+    },
+    stats(): { done: number; total: number } {
+      return {
+        total: left.size,
+        done: [...left.values()].filter((x) => !x.steps.size).length
+      }
+    }
+  }
 }

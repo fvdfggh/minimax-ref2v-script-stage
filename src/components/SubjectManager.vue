@@ -11,12 +11,13 @@
  * 图片走的是 PictureN（主体参考图），不是段级的关键帧/素材 ——
  * 后者属于某个片段，在「细节填充」里管理。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
 import {
   NButton,
   NCheckbox,
   NDrawer,
   NInput,
+  NInputNumber,
   NModal,
   NPopconfirm,
   NSelect,
@@ -30,12 +31,36 @@ import { countMentions, pendingSubjects, type PendingSubject, type SubjectPreset
 import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
 import SubjectCard from './SubjectCard.vue'
+import StageAdvice from './StageAdvice.vue'
 import InfoTip from './common/InfoTip.vue'
 import AiWrite from './common/AiWrite.vue'
+import StoryRequirementPanel from './common/StoryRequirementPanel.vue'
+import StoryBlocksEditor from './common/StoryBlocksEditor.vue'
+import { useStoryRequirement } from '@/composables/useStoryRequirement'
+import { useStoryBlocks } from '@/composables/useStoryBlocks'
 import type { EntityWriteField } from '@/core/llm/assist'
 import { ENTITY_TYPE_HINT, ENTITY_TYPE_LABEL } from '@/domain/registry'
 import { ENTITY_TYPES } from '@/domain/types'
-import type { Asset, Entity, EntityKind, EntityType, ID } from '@/domain/types'
+import type {
+  Asset,
+  Entity,
+  EntityKind,
+  EntityPrevisLook,
+  EntityType,
+  ID,
+  PrevisBodyPreset
+} from '@/domain/types'
+import {
+  bodyPresetOf,
+  defaultRoomOf,
+  PREVIS_BODY_PRESETS,
+  PREVIS_ENV_LABEL,
+  PREVIS_GIRTH_DEFAULT,
+  PREVIS_GIRTH_MAX,
+  PREVIS_GIRTH_MIN,
+  PREVIS_PROP_SIZE
+} from '@/domain/previsLook'
+import { generatePrevisLook, hasLookDescription } from '@/previs/lookModel'
 import { DEFAULT_SHEET_COMPOSE_CONFIG, sheetComposeLabel } from '@/domain/refSheet'
 import { CANVAS_MP_PRESETS, CANVAS_RATIOS } from '@/domain/pipelineParams'
 import { useBeatStore } from '@/stores/beats'
@@ -44,7 +69,15 @@ import { useImageStore } from '@/stores/images'
 import { useRegistryStore } from '@/stores/registry'
 import { useSeriesStore } from '@/stores/series'
 import ImageGenModal from './ImageGenModal.vue'
+import type { HubBind } from '@/domain/hubJob'
 import SubjectSheetPanel from './SubjectSheetPanel.vue'
+import AssetPreview from './AssetPreview.vue'
+
+/**
+ * 白模预览带 three.js（和预演页共用一个 chunk）。主体管理本身是工作台首屏
+ * 就挂着的组件，静态引入会把 3D 引擎压到首屏 —— 第一次展开某个主体才拉。
+ */
+const SubjectWhiteModel = defineAsyncComponent(() => import('./SubjectWhiteModel.vue'))
 
 const props = withDefaults(
   defineProps<{
@@ -74,6 +107,8 @@ const images = useImageStore()
 const provider = useProviderStore()
 const pipeline = usePipelineStore()
 const message = useMessage()
+/** 「要求」模块与拆解页共用同一份状态；「模型认」时跟着原文一起交给模型 */
+const { text: storyRequirement, saveRequirement } = useStoryRequirement()
 
 const isEpisode = computed(() => props.scope === 'episode')
 
@@ -173,7 +208,7 @@ watch(
  */
 
 /** 当前主体是否「有组头 + 三视图」能拼：没有就不给版式设置（场景/道具没有拼接） */
-const canCompose = computed(() => cur.value?.type === 'character')
+const canCompose = computed(() => cur.value?.type === 'character' && !cur.value.voiceOnly)
 
 /** 当前角色是否已设了独立版式（关闭「跟随项目默认」后才有值） */
 const hasOwnCompose = computed(() => !!cur.value && !!cur.value.compose)
@@ -306,12 +341,35 @@ function assetOf(e: Entity | null): Asset | null {
 }
 
 function imageUrlOf(e: Entity | null): string | null {
+  // 旁白没有画面形象：历史遗留的设定图不要挂在卡上装成"这是它的脸"
+  if (!e || e.voiceOnly) return null
   const a = assetOf(e)
-  return a ? `${registry.assetUrl(a)}?v=${cacheBust.value}` : null
+  const base = a ? registry.assetUrl(a) : null
+  if (!base) return null
+  // registry.assetUrl 已自带版本号；本地 cacheBust 叠上去时用 & 分隔
+  return `${base}${base.includes('?') ? '&' : '?'}v=${cacheBust.value}`
 }
 
 const curAsset = computed(() => assetOf(cur.value))
 const curImageUrl = computed(() => imageUrlOf(cur.value))
+
+/**
+ * 抽屉宽度按类型给，不是一律 1040。
+ *
+ * 角色要横着摆「基模头 + 三视图 + 拼接成品」，宽是必要的；场景 / 道具只有
+ * 一张参考图和两段文字，摊在 1040 里，那块 1:1 的图片就成了 1000px 见方 ——
+ * 看一个场景要滚一整屏，字反而被挤到屏幕外面。
+ */
+const detailWidth = computed(() => (cur.value?.type === 'character' ? 1040 : 620))
+
+/** 参考图缩略后看不清细节，点开看大图 */
+const previewOpen = ref(false)
+
+/** 缩略块点下去：有图看大图，没图直接选文件 —— 这块永远就是「下一步该做的事」 */
+function onThumbClick() {
+  if (curImageUrl.value) previewOpen.value = true
+  else pickImage()
+}
 
 function pickImage() {
   if (!cur.value) return
@@ -335,11 +393,17 @@ async function onPickImage(ev: Event) {
   message.success(`「${e.name}」的参考图已更新`)
 }
 
-async function onGenerated(blob: Blob) {
+/** 主体参考图的落点：交给后台队列，跑完直接覆盖这个主体的 Picture N */
+const genTaskBind = computed<HubBind | null>(() =>
+  genTarget.value ? { one: { to: 'entityImage', entityId: genTarget.value.id } } : null
+)
+
+async function onGenerated(blob: Blob, _prompt?: string, _refs?: ID[], queued = false) {
   const e = genTarget.value
   genTarget.value = null
   if (!e) return
-  await attachImageTo(e, blob, 'generated.png')
+  // 队列已接管就别再本地写一遍（attachEntityImage 会覆盖同一张，等于双写）
+  if (!queued) await attachImageTo(e, blob, 'generated.png')
   message.success(`「${e.name}」的参考图已更新`)
 }
 
@@ -433,7 +497,23 @@ function setKind(v: boolean) {
     .updateEntity(cur.value.id, {
       kind: (v ? 'speaking' : 'non_speaking') as EntityKind,
       // 不发声就不该留着配音用的音色包：留着会让"这段能不能配音"的判定两头不是人
-      ...(v ? {} : { voicePack: null })
+      ...(v ? {} : { voicePack: null, voiceOnly: undefined })
+    })
+    .then(renumberIfEpisode)
+}
+
+/**
+ * 「只有声音」：旁白 / 画外音。
+ *
+ * 打开后它不占 <Subject N>、不进 subject_definitions，也不会成为任何镜头的画面主体；
+ * 只作为台词说话人，让音频关键帧拿到固定音色。编号要重排，所以走 renumberIfEpisode。
+ */
+function setVoiceOnly(v: boolean) {
+  if (!cur.value) return
+  void registry
+    .updateEntity(cur.value.id, {
+      voiceOnly: v ? true : undefined,
+      ...(v ? { kind: 'speaking' as EntityKind } : {})
     })
     .then(renumberIfEpisode)
 }
@@ -446,11 +526,15 @@ function setType(v: EntityType) {
   const e = cur.value
   if (!e || e.type === v) return
   const patch: Partial<Entity> = { type: v }
-  if (!ENTITY_TYPE_HINT[v].canSpeak && e.kind === 'speaking') {
-    patch.kind = 'non_speaking'
-    // 先摘掉 (Sx)，别等重排：重排失败时也不该留下"道具带音色编号"
-    patch.sx = null
-    patch.voicePack = null
+  if (!ENTITY_TYPE_HINT[v].canSpeak) {
+    // 场景 / 道具没有「只有声音」这回事
+    patch.voiceOnly = undefined
+    if (e.kind === 'speaking') {
+      patch.kind = 'non_speaking'
+      // 先摘掉 (Sx)，别等重排：重排失败时也不该留下"道具带音色编号"
+      patch.sx = null
+      patch.voicePack = null
+    }
   }
   void registry.updateEntity(e.id, patch).then(renumberIfEpisode)
 }
@@ -468,19 +552,143 @@ const typeOptions = ENTITY_TYPES.map((t) => ({
 /** 当前主体这一类的填写口径（描述该写什么、能不能说话） */
 const typeHint = computed(() => ENTITY_TYPE_HINT[cur.value?.type ?? 'character'])
 
+/* ------------------------- 白模预演绑定（角色 / 场景 / 道具） ------------------------- */
+/** 没绑过的老数据一律读成空对象，界面按默认值显示 */
+const previsLook = computed(() => cur.value?.previs ?? {})
+
+function patchPrevis(patch: Partial<EntityPrevisLook>) {
+  const e = cur.value
+  if (!e) return
+  void registry.updateEntity(e.id, { previs: { ...(e.previs ?? {}), ...patch } })
+}
+
+const bodyOptions = PREVIS_BODY_PRESETS.map((preset) => ({
+  label: `${preset.label} · ${preset.heightM}m`,
+  value: preset.id
+}))
+const bodyDefaultH = computed(() => bodyPresetOf(previsLook.value.body).heightM)
+
+/** 换体型就把身高微调清掉：否则"儿童 + 1.95m"这种组合会一直留着 */
+function onBodyChange(v: PrevisBodyPreset) {
+  patchPrevis({ body: v, heightM: null })
+}
+function onHeightChange(v: number | null) {
+  patchPrevis({ heightM: v ?? null })
+}
+function onGirthChange(v: number | null) {
+  patchPrevis({ girth: v ?? null })
+}
+
+function onPropSizeChange(axis: 'w' | 'h' | 'd', v: number | null) {
+  const size = { ...(previsLook.value.size ?? {}) }
+  if (v == null) delete size[axis]
+  else size[axis] = v
+  patchPrevis({ size: Object.keys(size).length ? size : null })
+}
+
+const envOptions = [
+  { label: '自动推断', value: 'auto' },
+  ...(['indoor', 'outdoor', 'neutral'] as const).map((kind) => ({
+    label: PREVIS_ENV_LABEL[kind],
+    value: kind
+  }))
+]
+function onEnvKindChange(v: 'auto' | 'indoor' | 'outdoor' | 'neutral') {
+  patchPrevis({ envKind: v })
+}
+
+/** 选了明确的环境类型才显示尺寸占位；自动推断时让用户自己填，别假装猜得准 */
+const roomDefaults = computed(() => {
+  const kind = previsLook.value.envKind
+  return kind && kind !== 'auto' ? defaultRoomOf(kind) : null
+})
+function roomPlaceholder(key: 'width' | 'depth' | 'wallH'): string {
+  return roomDefaults.value ? String(roomDefaults.value[key]) : '自动'
+}
+function onRoomChange(key: 'width' | 'depth' | 'wallH', v: number | null) {
+  const room = { ...(previsLook.value.room ?? {}) }
+  if (v == null) delete room[key]
+  else room[key] = v
+  patchPrevis({ room: Object.keys(room).length ? room : null })
+}
+
+/**
+ * 按描述生成白模参数 / 场景模型。
+ *
+ * 读长相 / 服装 / 备注：角色推断体型、身高、体宽，道具推断尺寸，场景直接让
+ * 模型搭一套简易体块（地面 / 墙 / 陈设），预览和预演台共用这一份。
+ * 只写 previs 字段，不碰出图用的任何描述 —— 失败就保留原值，不拿默认值覆盖
+ * 用户手填的数。
+ */
+const aiLookBusy = ref(false)
+
+async function aiGenerateLook() {
+  const e = cur.value
+  if (!e || aiLookBusy.value) return
+  if (!hasLookDescription(e)) {
+    message.warning('先写下长相 / 服装或备注，AI 才有描述可依据')
+    return
+  }
+  if (!provider.ready) {
+    message.warning('请先在「模型设置」里配置文本模型')
+    return
+  }
+  aiLookBusy.value = true
+  try {
+    const look = await generatePrevisLook(
+      { name: e.name, type: e.type, textDesc: e.textDesc, costumeDesc: e.costumeDesc, note: e.note },
+      (messages, options) => provider.callJson(messages, options),
+      provider.current?.model ?? ''
+    )
+    await registry.updateEntity(e.id, { previs: { ...(e.previs ?? {}), ...look } })
+    const partCount = look.model?.parts.length ?? 0
+    message.success(partCount ? `已按描述搭好白模：${partCount} 块体块` : '已按描述生成白模参数')
+  } catch (err) {
+    message.error(`AI 生成白模失败：${(err as Error).message || '生成失败'}`, { duration: 8000 })
+  } finally {
+    aiLookBusy.value = false
+  }
+}
+
+/** 只清模型体块，环境 / 空间绑定保留 —— 重新生成或回到默认模板都还能用 */
+function clearSceneModel() {
+  patchPrevis({ model: null })
+}
+
 /* ------------------------------ 新增 / 删除 ------------------------------ */
 
 const nameInput = ref<InstanceType<typeof NInput> | null>(null)
 
-async function removeCur() {
-  const e = cur.value
+/**
+ * 删除一个主体。卡片和抽屉详情共用这一份 —— 两个入口，一套后果。
+ *
+ * 只摘主体本身和它的参考图 / 设定图组：引用它的片段**不动**，
+ * 让它们以「未绑定」显形（domain/beats.ts 的既定口径），比悄悄改别人的绑定安全。
+ */
+async function removeSubject(e: Entity) {
   if (!e) return
   const a = assetOf(e)
-  await registry.removeEntity(e.id)
-  if (a) await registry.removeAsset(a.id)
-  selectedId.value = null
-  detailOpen.value = false
-  message.success(`已删除「${e.name}」`)
+  // 先记下引用数：删完片段还在，但这里要给一条"哪些页面会提醒你"的回执
+  const refs = refsOf(e.id)
+  try {
+    await registry.removeEntity(e.id)
+    if (a) await registry.removeAsset(a.id)
+  } catch (err) {
+    message.error(`删除「${e.name}」失败：${(err as Error).message}`)
+    return
+  }
+  if (cur.value?.id === e.id) {
+    selectedId.value = null
+    detailOpen.value = false
+  }
+  message.success(
+    `已删除「${e.name}」${refs ? `：本集 ${refs} 段现在未绑定，②③④⑤ 会标出位置` : ''}`
+  )
+}
+
+function removeCur() {
+  const e = cur.value
+  if (e) void removeSubject(e)
 }
 
 /* --------------------------- 项目 ↔ 集的流转 --------------------------- */
@@ -555,43 +763,23 @@ const cardsEl = ref<HTMLElement | null>(null)
 const { presets: handedPresets, seq: registerSeq } = useEntityRegister()
 
 /**
- * 这一集的原文。
+ * 这一集的原文：多条图文单元（useStoryBlocks 的模块级单例）。
  *
- * 左栏和「② 拆解」读写的是同一份 project.story —— 主体拆分必须先有原文，
- * 让人为了粘一段稿子来回切页没道理。
- *
- * 本地留一份草稿而不是直接绑 project.current.story：用户正在往框里粘的时候，
- * 别处（拆解页 / 后端推送）改了一次，直接同步会把正在输入的内容冲掉。
- * 只有「本地没动过」才跟着外部变。
+ * 左栏和「② 拆解」挂的是同一份状态 —— 主体拆分必须先有原文，
+ * 让人为了粘一段稿子来回切页没道理。这里只取按段序拼好的纯文本合稿，
+ * 下面所有认主体 / 拆主体的逻辑一行都不用改。
+ * 名字沿用 storyDraft，是为了不把模板里十几处判断全翻一遍。
  */
-const storyDraft = ref('')
-const storyDirty = ref(false)
+const {
+  text: storyText,
+  dirty: storyDirty,
+  saveBlocks
+} = useStoryBlocks()
+const storyDraft = computed(() => storyText.value)
 const story = computed(() => storyDraft.value)
 
-function loadStory() {
-  storyDraft.value = project.current?.story ?? ''
-  storyDirty.value = false
-}
-
-onMounted(loadStory)
-watch(() => project.currentId, loadStory)
-watch(
-  () => project.current?.story,
-  (v) => {
-    if (v === undefined || storyDirty.value) return
-    if (v !== storyDraft.value) storyDraft.value = v
-  }
-)
-
-function onStoryInput(v: string) {
-  storyDraft.value = v
-  storyDirty.value = true
-}
-
 async function saveStory() {
-  if (!project.current) return
-  await project.patch(project.current.id, { story: storyDraft.value })
-  storyDirty.value = false
+  await saveBlocks()
   message.success('原文已保存')
 }
 
@@ -982,6 +1170,8 @@ async function extractFromStory() {
     message.warning('请先在模型设置里填好 Base URL / Key / 模型名')
     return
   }
+  // 要求输入框防抖落库，先固定这一刻的字再发请求
+  await saveRequirement()
   extracting.value = true
   try {
     const list = await pipeline.runEntityExtract(
@@ -989,6 +1179,7 @@ async function extractFromStory() {
       registry.entities.map((e) => e.name),
       project.settings,
       {
+        requirement: storyRequirement.value || undefined,
         projectSubjects: remoteEntities.value
           .filter((m) => m.projectId === props.seriesId)
           .map((m) => ({
@@ -1125,23 +1316,17 @@ const usageOfCur = computed(() => {
       <div class="sm-side-head">
         <span class="row" style="gap: 0; align-items: center">
           故事原文
-          <InfoTip :width="300" text="先在这里把这一集有谁拆出来，再去「② 拆解」分镜。" />
+          <InfoTip :width="320" text="可以分多段写，每段都能挂一张参考图。先在这里把这一集有谁拆出来，再去「② 拆解」分镜；按段序拼好的文字就是原文。" />
         </span>
         <span v-if="storyDirty" class="sm-side-dirty">未保存</span>
         <n-button size="tiny" quaternary @click="saveStory">保存</n-button>
       </div>
 
       <div class="scroll-pane sm-side-body">
-        <div class="sm-side-story">
-          <n-input
-            :value="storyDraft"
-            type="textarea"
-            size="small"
-            placeholder="粘贴故事 / 剧本 / 分场稿"
-            :input-props="{ style: 'height:100%; font-size:12.5px; line-height:1.75' }"
-            @update:value="onStoryInput"
-          />
-        </div>
+        <StoryBlocksEditor />
+
+        <!-- 要求模块：与「② 拆解」共用同一份，原文 + 要求一起进「模型认」 -->
+        <StoryRequirementPanel />
 
         <!-- 第 1 步：拆分主体。动作挂在标题行右侧，省掉一整行 -->
         <section class="sm-step">
@@ -1199,7 +1384,7 @@ const usageOfCur = computed(() => {
             />
             <span class="sm-step-sp" />
             <n-button size="tiny" quaternary title="原文里有母版没收录的名字，就在这里加" @click="openNew()">
-              ＋ 新建
+              ＋ 按名字新建
             </n-button>
           </div>
           <div class="sm-step-b">
@@ -1232,31 +1417,6 @@ const usageOfCur = computed(() => {
               </n-button>
             </div>
             <div v-if="pendNote" class="sm-step-note">{{ pendNote }}</div>
-
-            <!-- 新建主体：就地竖排一行，不弹窗 —— 名字照原文写 -->
-            <div v-if="newOpen" class="sm-newrow is-side">
-              <n-input
-                ref="newNameEl"
-                v-model:value="newName"
-                size="small"
-                placeholder="名字，和原文里写的一致"
-                @keyup.enter="createNamed"
-              />
-              <div class="sm-newrow-foot">
-                <n-select v-model:value="newType" size="small" :options="typeOptions" style="width: 84px; flex: none" />
-                <n-button size="small" type="primary" :loading="newBusy" @click="createNamed">创建</n-button>
-                <n-button size="small" quaternary @click="newOpen = false">取消</n-button>
-              </div>
-              <n-checkbox v-if="seriesId" v-model:checked="toProject" size="small" title="存进项目母版，下一集能直接取用">
-                同时存进项目层
-              </n-checkbox>
-              <div v-if="newHit" class="sm-newrow-hit">项目里已有同名，会直接取用</div>
-              <div v-else-if="newAlias" class="sm-newrow-alias">
-                项目里有「{{ newAlias.name }}」，<button @click="useAlias">用它</button>
-              </div>
-              <div v-else-if="newMentions" class="sm-newrow-ctx">原文提到 {{ newMentions }} 次</div>
-              <div v-else-if="newName.trim()" class="sm-newrow-miss">原文里没找到这个名字</div>
-            </div>
           </div>
         </section>
       </div>
@@ -1302,8 +1462,30 @@ const usageOfCur = computed(() => {
         </div>
       </section>
 
-      <!-- 项目层的新建行：横排就够宽 -->
-      <div v-if="newOpen && !isEpisode" class="sm-newrow">
+      <div class="panel-head" style="border-radius: 0">
+        <div class="row" style="gap: 10px; min-width: 0">
+          <span>{{ isEpisode ? '本集主体' : '主体清单' }}</span>
+          <n-tag size="small" :bordered="false">已登记 {{ registry.entities.length }}</n-tag>
+          <n-tag v-if="isEpisode && pending.length" size="small" :bordered="false" type="warning">
+            待登记 {{ pending.length }}<template v-if="mentionedPending"> · 原文提到 {{ mentionedPending }}</template>
+          </n-tag>
+        </div>
+        <div class="row" style="gap: 8px; align-items: center">
+          <div v-if="isEpisode" class="sm-seg">
+            <button class="sm-seg-b" :class="{ on: viewMode === 'all' }" @click="viewMode = 'all'">全部</button>
+            <button class="sm-seg-b" :class="{ on: viewMode === 'pending' }" @click="viewMode = 'pending'">
+              待登记<span v-if="pending.length" class="sm-seg-n">{{ pending.length }}</span>
+            </button>
+          </div>
+          <!-- 集层原来只有左栏底部一颗灰色小字「＋新建」，扫一眼看不出主体能新建 —— 和母版页对齐 -->
+          <n-button v-if="isEpisode" size="small" type="primary" ghost @click="openNew()">
+            ＋ 新建主体
+          </n-button>
+        </div>
+      </div>
+
+      <!-- 新建行：两种作用域共用，落在卡片流最上面，点完「＋」就在眼前填名字 -->
+      <div v-if="newOpen" class="sm-newrow">
         <span class="sm-newrow-t">新建主体</span>
         <n-input
           ref="newNameEl"
@@ -1314,29 +1496,23 @@ const usageOfCur = computed(() => {
           @keyup.enter="createNamed"
         />
         <n-select v-model:value="newType" size="small" :options="typeOptions" style="width: 92px; flex: none" />
+        <n-checkbox
+          v-if="isEpisode && seriesId"
+          v-model:checked="toProject"
+          size="small"
+          title="存进项目母版，下一集能直接取用"
+        >
+          同时存进项目层
+        </n-checkbox>
         <span v-if="newHit" class="sm-newrow-hit">项目里已有同名，会直接取用</span>
         <span v-else-if="newAlias" class="sm-newrow-alias">
           项目里有「{{ newAlias.name }}」，<button @click="useAlias">用它</button>
         </span>
+        <span v-else-if="newMentions" class="sm-newrow-ctx">原文提到 {{ newMentions }} 次</span>
+        <span v-else-if="newName.trim()" class="sm-newrow-miss">原文里没找到这个名字</span>
         <div style="flex: 1" />
         <n-button size="small" quaternary @click="newOpen = false">取消</n-button>
         <n-button size="small" type="primary" :loading="newBusy" @click="createNamed">创建</n-button>
-      </div>
-
-      <div class="panel-head" style="border-radius: 0">
-        <div class="row" style="gap: 10px; min-width: 0">
-          <span>{{ isEpisode ? '本集主体' : '主体清单' }}</span>
-          <n-tag size="small" :bordered="false">已登记 {{ registry.entities.length }}</n-tag>
-          <n-tag v-if="isEpisode && pending.length" size="small" :bordered="false" type="warning">
-            待登记 {{ pending.length }}<template v-if="mentionedPending"> · 原文提到 {{ mentionedPending }}</template>
-          </n-tag>
-        </div>
-        <div v-if="isEpisode" class="sm-seg">
-          <button class="sm-seg-b" :class="{ on: viewMode === 'all' }" @click="viewMode = 'all'">全部</button>
-          <button class="sm-seg-b" :class="{ on: viewMode === 'pending' }" @click="viewMode = 'pending'">
-            待登记<span v-if="pending.length" class="sm-seg-n">{{ pending.length }}</span>
-          </button>
-        </div>
       </div>
 
       <!-- 工具条：搜索 / 类型 -->
@@ -1451,6 +1627,7 @@ const usageOfCur = computed(() => {
               :scope="scope"
               :used="usedBy[e.id]?.length ?? 0"
               @open="openDetail(e)"
+              @remove="removeSubject(e)"
             />
           </div>
           <div v-else class="sm-grp-empty">
@@ -1491,7 +1668,7 @@ const usageOfCur = computed(() => {
     </div>
 
     <!-- 详情抽屉：卡片只做「看」，改描述 / 音色 / 设定图在这里 -->
-    <n-drawer v-model:show="detailOpen" :width="1040" placement="right">
+    <n-drawer v-model:show="detailOpen" :width="detailWidth" placement="right">
       <!-- 右：详情 -->
       <section class="sm-main scroll-pane">
       <template v-if="cur">
@@ -1516,6 +1693,10 @@ const usageOfCur = computed(() => {
             <n-switch :value="cur.kind === 'speaking'" size="small" @update:value="setKind" />
             <span>会说话</span>
           </div>
+          <div v-if="typeHint.canSpeak" class="sm-kind" title="旁白 / 画外音：不占 <Subject N>、不进画面，只给台词配音频关键帧">
+            <n-switch :value="!!cur.voiceOnly" size="small" @update:value="setVoiceOnly" />
+            <span>只有声音</span>
+          </div>
           <span v-else class="sm-kind sm-kind-off" :title="`${ENTITY_TYPE_LABEL[cur.type]}不发声，不占 (Sx)`">
             不发声
           </span>
@@ -1536,13 +1717,19 @@ const usageOfCur = computed(() => {
         </div>
 
         <div class="sm-tags">
-          <n-tag v-if="cur.subjectN != null" size="small" :bordered="false" type="info">
-            S{{ cur.subjectN }}
+          <n-tag v-if="cur.voiceOnly" size="small" :bordered="false" type="success" title="旁白 / 画外音：不占 <Subject N>，只用于台词配音">
+            只有声音
           </n-tag>
-          <n-tag v-if="cur.pictureN" size="small" :bordered="false">
-            &lt;Picture {{ cur.pictureN }}&gt;
-          </n-tag>
-          <n-tag v-else size="small" :bordered="false" type="warning">纯文本（无参考图）</n-tag>
+          <n-tag v-if="cur.voiceOnly" size="small" :bordered="false">不进画面</n-tag>
+          <template v-else>
+            <n-tag v-if="cur.subjectN != null" size="small" :bordered="false" type="info">
+              S{{ cur.subjectN }}
+            </n-tag>
+            <n-tag v-if="cur.pictureN" size="small" :bordered="false">
+              &lt;Picture {{ cur.pictureN }}&gt;
+            </n-tag>
+            <n-tag v-else size="small" :bordered="false" type="warning">纯文本（无参考图）</n-tag>
+          </template>
           <n-tag v-if="sourceLabel(cur)" size="small" :bordered="false">{{ sourceLabel(cur) }}</n-tag>
           <span v-if="!isEpisode && usageOfCur.length" class="muted" style="font-size: 12px">
             已被 {{ usageOfCur.map(episodeName).join('、') }} 取用
@@ -1557,20 +1744,45 @@ const usageOfCur = computed(() => {
 
         <!-- 场景 / 道具：单张参考图 + 描述 + 备注 -->
         <div v-else class="sm-card">
-          <div class="sm-card-h">参考图与描述</div>
-          <div class="sm-img-wrap" @click="pickImage">
-            <img v-if="curImageUrl" :src="curImageUrl" alt="" />
-            <div v-else class="sm-img-empty">
-              <div>点这里上传参考图</div>
-              <div class="sm-img-empty-sub">有图会占一个 &lt;Picture N&gt; 槽位</div>
-            </div>
+          <div class="sm-card-h">
+            参考图与描述
+            <span style="flex: 1" />
+            <span class="sm-card-note">{{ ENTITY_TYPE_LABEL[cur.type]}}一张图就够，不用拼三视图</span>
           </div>
-          <div class="row" style="gap: 6px; flex-wrap: wrap">
-            <n-button size="small" @click="pickImage">{{ curImageUrl ? '换一张' : '上传' }}</n-button>
-            <n-button size="small" @click="genTarget = cur">AI 生成 / 图生图</n-button>
-            <n-button v-if="curAsset" size="small" quaternary type="error" @click="clearImage">
-              移除
-            </n-button>
+
+          <div class="sm-sd">
+            <!-- 图收成缩略尺寸 + 点开看大图：原来 1:1 铺满整个抽屉，看一个场景要滚一屏 -->
+            <div class="sm-sd-img" :class="{ 'is-thumb': !!curImageUrl }" @click="onThumbClick">
+              <img v-if="curImageUrl" :src="curImageUrl" alt="" />
+              <div v-else class="sm-img-empty">
+                <div>点这里上传参考图</div>
+                <div class="sm-img-empty-sub">有图会占一个 &lt;Picture N&gt; 槽位</div>
+              </div>
+              <span v-if="curImageUrl" class="sm-sd-zoom">看大图</span>
+            </div>
+
+            <div class="sm-sd-side">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <n-button size="small" @click="pickImage">{{ curImageUrl ? '换一张' : '上传' }}</n-button>
+                <n-button size="small" @click="genTarget = cur">AI 生成 / 图生图</n-button>
+                <n-button v-if="curAsset" size="small" quaternary type="error" @click="clearImage">
+                  移除
+                </n-button>
+              </div>
+              <n-input
+                v-if="curAsset"
+                class="sm-imgdesc"
+                type="textarea"
+                size="small"
+                :rows="4"
+                :value="curAsset.desc ?? ''"
+                placeholder="图片说明：图里到底画了什么（供大模型理解参考图，不进最终提示词）"
+                @update:value="(v: string) => curAsset && registry.updateAsset(curAsset.id, { desc: v })"
+              />
+              <div v-else class="muted sm-sd-tip">
+                没有参考图时，出片只能靠下面那段文字描述这个{{ ENTITY_TYPE_LABEL[cur.type]}}。
+              </div>
+            </div>
           </div>
           <input
             ref="imgInput"
@@ -1579,18 +1791,6 @@ const usageOfCur = computed(() => {
             style="display: none"
             @change="onPickImage"
           />
-          <template v-if="curAsset">
-            <n-input
-              class="sm-imgdesc"
-              type="textarea"
-              size="small"
-              :rows="2"
-              :value="curAsset.desc ?? ''"
-              placeholder="图片说明：图里到底画了什么（供大模型理解参考图，不进最终提示词）"
-              style="margin-top: 8px"
-              @update:value="(v: string) => curAsset && registry.updateAsset(curAsset.id, { desc: v })"
-            />
-          </template>
 
           <div class="sm-grp-h">
             {{ typeHint.desc }}
@@ -1629,6 +1829,180 @@ const usageOfCur = computed(() => {
           />
         </div>
 
+        <!-- 白模预演：主体的尺寸 / 环境参数，只影响预演，不进提示词 -->
+        <div class="sm-card sm-previs-card">
+          <div class="sm-card-h">
+            白模预演
+            <span style="flex: 1" />
+            <n-button
+              size="tiny"
+              secondary
+              :loading="aiLookBusy"
+              :disabled="!provider.ready"
+              :title="
+                provider.ready
+                  ? '按设定生成：场景直接搭体块（地面 / 墙 / 陈设），角色推断体型身高，道具推断尺寸'
+                  : '先在「模型设置」里配置文本模型'
+              "
+              @click="aiGenerateLook"
+            >
+              AI 按描述生成
+            </n-button>
+            <span class="sm-card-note">
+              {{
+                cur.type === 'character'
+                  ? '身高 / 体宽决定预演里的小人'
+                  : cur.type === 'scene'
+                    ? 'AI 按设定搭出地面 / 墙 / 陈设，预演台直接用这套模型'
+                    : '尺寸决定预演里的方块'
+              }}
+            </span>
+          </div>
+
+          <!-- 顶部就是预演里的那个白模：改身高 / 体宽 / 尺寸 / 环境时会跟着重建 -->
+          <div class="sm-pv-model">
+            <SubjectWhiteModel :entity="cur" />
+          </div>
+
+          <template v-if="cur.type === 'character'">
+            <div class="sm-pv-row">
+              <span class="sm-pv-label">体型</span>
+              <n-select
+                size="small"
+                style="width: 150px"
+                :value="previsLook.body ?? 'adult'"
+                :options="bodyOptions"
+                @update:value="onBodyChange"
+              />
+              <span class="sm-pv-label">身高</span>
+              <n-input-number
+                size="small"
+                style="width: 120px"
+                :min="0.3"
+                :max="2.6"
+                :step="0.01"
+                :value="previsLook.heightM ?? null"
+                :placeholder="`默认 ${bodyDefaultH}`"
+                @update:value="onHeightChange"
+              />
+              <span class="muted">米（不填按体型）</span>
+            </div>
+            <div class="sm-pv-row">
+              <span class="sm-pv-label">体宽</span>
+              <n-input-number
+                size="small"
+                style="width: 120px"
+                :min="PREVIS_GIRTH_MIN"
+                :max="PREVIS_GIRTH_MAX"
+                :step="0.05"
+                :value="previsLook.girth ?? null"
+                :placeholder="`默认 ${PREVIS_GIRTH_DEFAULT}`"
+                @update:value="onGirthChange"
+              />
+              <span class="muted">×（1 = 标准，越小越瘦）</span>
+            </div>
+          </template>
+
+          <template v-else-if="cur.type === 'scene'">
+            <div v-if="previsLook.model?.parts?.length" class="sm-pv-row">
+              <span class="sm-pv-label">模型</span>
+              <span class="muted">
+                {{ previsLook.model?.summary || '已按描述搭好体块' }}（{{ previsLook.model?.parts?.length }} 块）
+              </span>
+              <span style="flex: 1" />
+              <n-button size="tiny" quaternary @click="clearSceneModel">清除模型</n-button>
+            </div>
+            <div class="sm-pv-row">
+              <span class="sm-pv-label">环境</span>
+              <n-select
+                size="small"
+                style="width: 120px"
+                :value="previsLook.envKind ?? 'auto'"
+                :options="envOptions"
+                @update:value="onEnvKindChange"
+              />
+              <span class="muted">自动推断 = 按场景名与描述</span>
+            </div>
+            <div class="sm-pv-row">
+              <span class="sm-pv-label">空间</span>
+              <span class="muted">宽</span>
+              <n-input-number
+                size="small"
+                style="width: 96px"
+                :min="4"
+                :max="30"
+                :step="0.5"
+                :value="previsLook.room?.width ?? null"
+                :placeholder="roomPlaceholder('width')"
+                @update:value="(v: number | null) => onRoomChange('width', v)"
+              />
+              <span class="muted">深</span>
+              <n-input-number
+                size="small"
+                style="width: 96px"
+                :min="3"
+                :max="40"
+                :step="0.5"
+                :value="previsLook.room?.depth ?? null"
+                :placeholder="roomPlaceholder('depth')"
+                @update:value="(v: number | null) => onRoomChange('depth', v)"
+              />
+              <span class="muted">墙高</span>
+              <n-input-number
+                size="small"
+                style="width: 96px"
+                :min="0.5"
+                :max="8"
+                :step="0.1"
+                :value="previsLook.room?.wallH ?? null"
+                :placeholder="roomPlaceholder('wallH')"
+                @update:value="(v: number | null) => onRoomChange('wallH', v)"
+              />
+              <span class="muted">米（不填按环境默认）</span>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="sm-pv-row">
+              <span class="sm-pv-label">尺寸</span>
+              <span class="muted">宽</span>
+              <n-input-number
+                size="small"
+                style="width: 96px"
+                :min="0.05"
+                :max="6"
+                :step="0.05"
+                :value="previsLook.size?.w ?? null"
+                :placeholder="String(PREVIS_PROP_SIZE)"
+                @update:value="(v: number | null) => onPropSizeChange('w', v)"
+              />
+              <span class="muted">高</span>
+              <n-input-number
+                size="small"
+                style="width: 96px"
+                :min="0.05"
+                :max="6"
+                :step="0.05"
+                :value="previsLook.size?.h ?? null"
+                :placeholder="String(PREVIS_PROP_SIZE)"
+                @update:value="(v: number | null) => onPropSizeChange('h', v)"
+              />
+              <span class="muted">深</span>
+              <n-input-number
+                size="small"
+                style="width: 96px"
+                :min="0.05"
+                :max="6"
+                :step="0.05"
+                :value="previsLook.size?.d ?? null"
+                :placeholder="String(PREVIS_PROP_SIZE)"
+                @update:value="(v: number | null) => onPropSizeChange('d', v)"
+              />
+              <span class="muted">米（不填 {{ PREVIS_PROP_SIZE }}³）</span>
+            </div>
+          </template>
+        </div>
+
         <div class="sm-foot">
           <template v-if="isEpisode">
             <n-button size="small" type="primary" ghost @click="pushToProject">
@@ -1652,7 +2026,20 @@ const usageOfCur = computed(() => {
             <template #trigger>
               <n-button size="small" quaternary type="error">删除主体</n-button>
             </template>
-            删除「{{ cur.name }}」及其参考图？
+            <div>
+              删除「{{ cur.name }}」及其参考图？
+              <div class="sm-del-sub">
+                {{
+                  isEpisode
+                    ? refsOf(cur.id)
+                      ? `本集 ${refsOf(cur.id)} 段在用：删掉后这些片段的场景 / 说话人会变成未绑定，②③④⑤ 会标出位置。`
+                      : '没有片段在用。'
+                    : usageOfCur.length
+                      ? `已被 ${usageOfCur.length} 集取用：各集里的副本不受影响，但母版删了以后取不到。`
+                      : '还没有集取用过。'
+                }}
+              </div>
+            </div>
           </n-popconfirm>
         </div>
       </template>
@@ -1714,8 +2101,30 @@ const usageOfCur = computed(() => {
       :default-prompt="images.subjectPrompt(genTarget)"
       :base-image-url="curImageUrl"
       default-size="1280x720"
+      :task-bind="genTaskBind"
+      task-label="主体参考图"
       @done="onGenerated"
       @update:show="(v: boolean) => { if (!v) genTarget = null }"
+    />
+
+    <!-- 缩略图看不清细节，点开看大图 —— 和角色设定图组用同一个预览弹窗 -->
+    <AssetPreview
+      v-model:show="previewOpen"
+      :asset="curAsset"
+      :hint="cur ? `「${cur.name}」的参考图` : ''"
+      :prompt="curAsset?.genPrompt ?? ''"
+    />
+
+    <!-- 主体页只改主体：分镜与段字段不在这里动 -->
+    <StageAdvice
+      stage="subjects"
+      scope="entities"
+      :presets="[
+        '还有哪些该出现的主体没登记，帮我补上',
+        '有几个主体类型写错了（人物/场景/道具）',
+        '同一场景的不同叫法合并成一个',
+        '有些主体只出声、不出镜，帮我标出来'
+      ]"
     />
   </div>
 </template>
@@ -1978,25 +2387,6 @@ const usageOfCur = computed(() => {
   font-size: 11px;
   text-decoration: underline;
   cursor: pointer;
-}
-
-/* 左栏里的新建行：380px 放不下一整排，改竖排 */
-.sm-newrow.is-side {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 5px;
-  padding: 7px;
-  border: 1px solid var(--accent-line);
-  border-radius: 8px;
-  background: var(--accent-soft);
-}
-.sm-newrow-foot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.sm-newrow-foot > :nth-child(2) {
-  margin-left: auto;
 }
 
 /* 工具条：搜索 / 类型 / 视图切换 */
@@ -2334,6 +2724,33 @@ const usageOfCur = computed(() => {
   font-weight: 600;
   color: var(--text);
 }
+.sm-previs-card {
+  margin-top: 12px;
+}
+/* 白模预览：固定高度，宽度跟卡片；具体画什么由 SubjectWhiteModel 决定 */
+.sm-pv-model {
+  height: 210px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #16181c;
+}
+/* 白模预演一行：标签 + 控件排一行，空间不够就折行 */
+.sm-pv-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.sm-pv-row + .sm-pv-row {
+  margin-top: 8px;
+}
+.sm-pv-label {
+  color: var(--label);
+  font-size: 12px;
+}
 /* 卡片内部的分段标题（声音描述 / 音色包 / 备注）：不是卡头，是卡内的一道分隔，
    和交付页 .fieldset-head 同一套：小字 + 前面一道模块色短横。 */
 .sm-grp-h {
@@ -2357,22 +2774,65 @@ const usageOfCur = computed(() => {
   opacity: 0.85;
   transform: translateY(-3px);
 }
-.sm-img-wrap {
+/*
+ * 场景 / 道具详情：图收成一块缩略 + 右边留给操作和图片说明。
+ * 原来是 width:100% 的 1:1，摊在 1040 宽的抽屉里就成了 1000px 见方 ——
+ * 看一张场景图要先滚半屏，描述和备注被顶到屏幕外面。
+ */
+.sm-sd {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.sm-sd-img {
   position: relative;
-  width: 100%;
-  aspect-ratio: 1 / 1;
+  flex: none;
+  width: 212px;
+  aspect-ratio: 16 / 10;
   border-radius: 8px;
   overflow: hidden;
   background: var(--panel-3);
   cursor: pointer;
-  margin-bottom: 8px;
   border: 1px dashed var(--line-strong);
 }
-.sm-img-wrap img {
+.sm-sd-img.is-thumb {
+  border-style: solid;
+}
+.sm-sd-img img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+/* 角标：缩略这块看不清全图，得说明点开还有大图 */
+.sm-sd-zoom {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 15px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+}
+.sm-sd-side {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sm-sd-tip {
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+/* 卡头右边那句灰字：说清这一类和角色的差别 */
+.sm-card-note {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted-3);
 }
 .sm-img-empty {
   position: absolute;
@@ -2399,6 +2859,15 @@ const usageOfCur = computed(() => {
   margin-top: 16px;
   padding-top: 12px;
   border-top: 1px solid var(--line);
+}
+/* 删除确认里的第二行：说清"删下去会牵连什么"，不是拦人不让删 */
+.sm-del-sub {
+  max-width: 260px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  font-weight: 400;
+  color: var(--muted);
 }
 .sm-empty {
   height: 100%;

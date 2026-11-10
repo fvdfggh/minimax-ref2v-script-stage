@@ -17,6 +17,7 @@ import {
   type DropdownOption
 } from 'naive-ui'
 import { useAuthStore } from '@/stores/auth'
+import { clearScriptNav } from '@/composables/useScriptNav'
 import InfoTip from '@/components/common/InfoTip.vue'
 
 const auth = useAuthStore()
@@ -58,6 +59,8 @@ function openPassword(): void {
 
 async function doLogout(): Promise<void> {
   await auth.logout()
+  // 上一个账号停在哪一集、哪个阶段，不该带给下一个登录的人
+  clearScriptNav()
   message.success('已退出登录')
   await router.replace({ name: 'login' })
 }

@@ -18,7 +18,7 @@
  * 片段的标题 / 类型 / 台词 / 帧数属于拆解阶段，这里不重复放，避免两处都能改。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { NAlert, NButton, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
+import { NAlert, NButton, NPopover, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
@@ -31,6 +31,7 @@ import EnrichBeatCard from '@/components/EnrichBeatCard.vue'
 import BatchKeyframeDialog from '@/components/BatchKeyframeDialog.vue'
 import AssetPreview from '@/components/AssetPreview.vue'
 import { beatIssueLabel, isSplitPair, makeEntityResolver, splitPieceMap } from '@/domain/beats'
+import { blockingGroupsOf } from '@/domain/blocking'
 import { frameLabel, keyframesOf, slotDraftsOf, startFrameLabel } from '@/domain/references'
 import { keyframeDrift } from '@/domain/keyframeDrift'
 import { beatFrames } from '@/domain/timing'
@@ -38,6 +39,7 @@ import { useSlotBatch, type SlotPair } from '@/composables/useSlotBatch'
 import { needsVoiceSlot, redundantVoiceSlots } from '@/domain/voiceover'
 import type { Asset, Beat, ID } from '@/domain/types'
 
+const props = defineProps<{ focusBeatId?: string | null }>()
 const emit = defineEmits<{ changed: [] }>()
 
 const project = useProjectStore()
@@ -68,7 +70,10 @@ watch(variant, (v) => localStorage.setItem(VARIANT_KEY, v))
 type FilterMode = 'all' | 'todo' | 'ready'
 const filterMode = ref<FilterMode>('all')
 
-const hasIssue = (b: Beat) => !!beatIssueLabel(b)
+const hasIssue = (b: Beat) => !!beatIssueLabel(b, registry.entityById)
+
+/** 还要 AI 填一遍的段：没填过，或者填了但主体还是空的 */
+const needsFill = (b: Beat) => !b.enriched || !b.entities.length
 
 const missingCount = computed(() => list.value.filter(hasIssue).length)
 const readyCount = computed(() => list.value.length - missingCount.value)
@@ -218,7 +223,7 @@ const visible = computed(() => {
 /** 侧边目录跟可见列表走，否则点过滤后目录里的项根本不在 DOM 里 */
 const beatNav = computed<SectionNavItem[]>(() =>
   visible.value.map((b) => {
-    const issue = beatIssueLabel(b)
+    const issue = beatIssueLabel(b, registry.entityById)
     return {
       id: `en-b-${b.id}`,
       label: `${list.value.indexOf(b) + 1} ${b.title || '（未命名）'}`,
@@ -258,6 +263,16 @@ async function expandTo(id: ID) {
   document.getElementById('en-b-' + id)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
+/** 白模页点「第 N 拍」跳过来：先放开筛选，再把那张卡滚到视野中间 */
+watch(
+  () => props.focusBeatId,
+  (id) => {
+    if (!id) return
+    if (filterMode.value !== 'all') filterMode.value = 'all'
+    void nextTick(() => expandTo(id))
+  }
+)
+
 /* ------------------------------ 批量出图 ------------------------------ */
 
 /*
@@ -270,6 +285,19 @@ async function expandTo(id: ID) {
 const pickMode = ref(false)
 const picked = ref<Set<ID>>(new Set())
 const batchOpen = ref(false)
+
+/**
+ * 「提意见修改」沿用勾选模式的那批片段，但单独存一份**快照**：
+ * 退出勾选 / AI 填充把已跑的段摘掉之后，上次的选块范围仍能在提意见抽屉里用。
+ */
+const adviceRef = ref<InstanceType<typeof StageAdvice> | null>(null)
+const adviceFocusIds = ref<ID[]>([])
+
+function advisePicked() {
+  if (!picked.value.size) return
+  adviceFocusIds.value = [...picked.value]
+  adviceRef.value?.openWithFocus()
+}
 
 const pickedBeats = computed(() => list.value.filter((b) => picked.value.has(b.id)))
 
@@ -294,6 +322,13 @@ function pickMissing() {
 function startPick() {
   pickMode.value = true
   pickMissing()
+}
+
+/** 勾选模式里直接挑「还没填过」的段：只重填这些，不动别的 */
+function pickNeedsFill() {
+  pickMode.value = true
+  picked.value = new Set(list.value.filter(needsFill).map((b) => b.id))
+  if (!picked.value.size) message.info('每一段都填过了：想重填就在卡片上勾')
 }
 
 /**
@@ -335,6 +370,56 @@ function onBatchDone(ids: ID[]) {
   emit('changed')
 }
 
+/* ---------------------------- 站位变化判定 ---------------------------- */
+
+/*
+ * 站位 = 谁在场、各自站在哪儿、彼此朝哪。换机位 / 景别 / 反打都不算变化 ——
+ * 只有人进出画面、走动换位或换场地才算。
+ *
+ * 判定结果落在每一拍的 blockingGroup / blockingLabel 上：相邻且没有变化的
+ * 连续片段共用一个组号，卡片头部显示「站位 N」。这是给后续"按站位合段 /
+ * 共用一张占位图裁切"用的标记，不改动任何现有字段。
+ */
+const blockingRunning = ref(false)
+const blockingGroups = computed(() => blockingGroupsOf(list.value))
+const blockingDone = computed(() => blockingGroups.value.length > 0)
+
+async function runBlocking() {
+  if (!provider.ready) {
+    message.warning('请先在模型设置里配置好供应商')
+    return
+  }
+  if (!list.value.length) return
+  blockingRunning.value = true
+  try {
+    const marks = await pipeline.detectBlocking(list.value, registry.entityById)
+    await beats.patchBeats(
+      marks.map((m) => ({
+        id: m.id,
+        patch: { blockingGroup: m.group, blockingLabel: m.label }
+      }))
+    )
+    emit('changed')
+    const groups = new Set(marks.map((m) => m.group)).size
+    message.success(`已按站位变化把 ${marks.length} 个片段归为 ${groups} 类`)
+  } catch (e) {
+    message.error((e as Error).message)
+  } finally {
+    blockingRunning.value = false
+  }
+}
+
+async function clearBlocking() {
+  await beats.patchBeats(
+    list.value.map((b) => ({
+      id: b.id,
+      patch: { blockingGroup: undefined, blockingLabel: undefined }
+    }))
+  )
+  emit('changed')
+  message.success('已清除站位标记')
+}
+
 /* ---------------------------- 素材预览 ---------------------------- */
 
 /*
@@ -365,15 +450,18 @@ const previewHint = computed(() => {
 /* ------------------------------ 选项表 ------------------------------ */
 
 const entityOptions = computed(() =>
-  registry.sortedEntities.map((e) => ({
-    label: `${e.name}${e.subjectN != null ? `（S${e.subjectN}）` : ''}${e.kind === 'speaking' ? ' · 说话' : ''}`,
-    value: e.id
-  }))
+  registry.sortedEntities
+    // 旁白只有声音，不是画面主体
+    .filter((e) => !e.voiceOnly)
+    .map((e) => ({
+      label: `${e.name}${e.subjectN != null ? `（S${e.subjectN}）` : ''}${e.kind === 'speaking' ? ' · 说话' : ''}`,
+      value: e.id
+    }))
 )
 
 const speakerOptions = computed(() =>
   registry.speakingEntities.map((e) => ({
-    label: `${e.name}${e.sx != null ? `（S${e.sx}）` : ''}`,
+    label: `${e.name}${e.voiceOnly ? '（旁白）' : e.sx != null ? `（S${e.sx}）` : ''}`,
     value: e.id
   }))
 )
@@ -396,8 +484,6 @@ async function patch(id: ID, p: Partial<Beat>) {
 
 const BATCH_OPTIONS = [6, 8, 12, 16, 24, 40].map((n) => ({ label: `${n} 拍`, value: n }))
 
-const needsFill = (b: Beat) => !b.enriched || !b.entities.length
-
 /** 本次填充会被切成几批（与 runFill 的目标选择保持一致） */
 const fillBatches = computed(() => {
   const pending = list.value.filter(needsFill).length
@@ -410,18 +496,23 @@ async function setBatchSize(v: number) {
   await project.updateSettings({ beatBatchSize: v })
 }
 
-async function runFill() {
+/**
+ * 只填传进来的这些片段 —— 勾选单张 / 几张卡片时走这里，
+ * 没勾的段连提示词都不带，模型不可能顺手把它们改掉。
+ */
+async function fillBeats(targets: Beat[]): Promise<boolean> {
   if (!provider.ready) {
     message.warning('请先在模型设置里配置好供应商')
-    return
+    return false
   }
   if (!registry.entities.length) {
     message.warning('请先在「主体登记」tab 里登记角色、场景等主体')
-    return
+    return false
   }
-  const pending = list.value.filter(needsFill)
-  const targets = pending.length ? pending : list.value
-  if (!targets.length) return
+  if (!targets.length) {
+    message.info('没有需要填充的片段')
+    return false
+  }
 
   try {
     const details = await pipeline.runStage2(targets, registry.entities, project.settings)
@@ -454,9 +545,28 @@ async function runFill() {
         )
       message.warning(bits.join('；'))
     }
+    return true
   } catch (e) {
     message.error((e as Error).message)
+    return false
   }
+}
+
+/** 顶部整表填充：待填的优先；全填过时才整片重填 */
+async function runFill() {
+  const pending = list.value.filter(needsFill)
+  await fillBeats(pending.length ? pending : list.value)
+}
+
+/** 勾选填充：只填勾中的那几张卡，做完把它们从勾选里摘掉 */
+async function fillPicked() {
+  const targets = pickedBeats.value
+  if (!targets.length) return
+  const ok = await fillBeats(targets)
+  if (!ok) return
+  const set = new Set(picked.value)
+  for (const b of targets) set.delete(b.id)
+  picked.value = set
 }
 
 async function confirmAllReady() {
@@ -493,7 +603,7 @@ async function confirmAllReady() {
         <span class="muted" style="font-size: 12px; white-space: nowrap">
           {{ fillBatches }} 批
         </span>
-        <n-button size="small" quaternary @click="confirmAllReady">全部确认</n-button>
+        <n-button size="small" @click="confirmAllReady">全部确认</n-button>
         <n-button
           size="small"
           type="primary"
@@ -612,15 +722,17 @@ async function confirmAllReady() {
         </n-button>
       </div>
 
-      <!-- 按模板批量出图：勾段 → 一次提交 → 结果各自挂回原段（没有配置时的老路子） -->
+      <!--
+        勾选模式：选几张卡，只对它们做 AI 填充 / 出图。
+        不是"全片跑一遍再挑" —— 模型只收到勾中的那几段，别的段碰不到。
+      -->
       <template v-if="!pickMode">
         <n-button
           size="small"
-          quaternary
-          title="按模板批量出图：勾选若干段，一次出多张关键帧（不用先在卡上写配置）"
+          title="勾选若干片段，只对它们做 AI 填充或出图（不用先在卡上写配置）"
           @click="startPick"
         >
-          勾选出图
+          勾选片段
         </n-button>
         <!-- 出图之后改了台词 / 画面描述的段：图还在，但已经不是这一段现在的样子 -->
         <n-button
@@ -636,17 +748,40 @@ async function confirmAllReady() {
       </template>
       <template v-else>
         <span class="en-picked mono">已选 {{ picked.size }}</span>
-        <n-button size="small" quaternary @click="pickMissing()">选空缺</n-button>
+        <n-button size="small" title="勾上还没 AI 填过的段" @click="pickNeedsFill()">
+          选待填
+        </n-button>
+        <n-button size="small" title="勾上还没有关键帧的段" @click="pickMissing()">
+          选出图空缺
+        </n-button>
         <n-button
           size="small"
-          quaternary
           :disabled="!staleBeatIds.size"
           :title="`挑出关键帧已失效的 ${staleBeatIds.size} 段`"
           @click="pickStale()"
         >
           选失效 {{ staleBeatIds.size || '' }}
         </n-button>
-        <n-button size="small" quaternary @click="picked = new Set()">清空</n-button>
+        <n-button size="small" @click="picked = new Set()">清空</n-button>
+        <n-button
+          size="small"
+          type="primary"
+          secondary
+          :loading="pipeline.running"
+          :disabled="!picked.size || pipeline.running"
+          title="只对勾中的片段调用一次模型，补场景 / 主体 / 说话人 / 运镜 / 画面"
+          @click="fillPicked"
+        >
+          AI 填充 {{ picked.size || '' }}
+        </n-button>
+        <n-button
+          size="small"
+          :disabled="!picked.size"
+          title="只对勾中的片段提意见：先圈定要改的字段块，模型只改这几块，其余片段不动"
+          @click="advisePicked"
+        >
+          提意见修改 {{ picked.size || '' }}
+        </n-button>
         <n-button
           size="small"
           type="primary"
@@ -655,8 +790,43 @@ async function confirmAllReady() {
         >
           出图 {{ picked.size || '' }}
         </n-button>
-        <n-button size="small" quaternary @click="stopPick">退出</n-button>
+        <n-button size="small" @click="stopPick">退出</n-button>
       </template>
+
+      <div class="en-blocking">
+        <n-button
+          size="small"
+          tertiary
+          :loading="blockingRunning"
+          :disabled="!list.length || blockingRunning"
+          title="让模型判断相邻片段之间人物的站位有没有变化：没有变化的连续片段归为一类，并在卡片上打「站位 N」标签"
+          @click="runBlocking"
+        >
+          判定站位
+        </n-button>
+        <n-popover
+          v-if="blockingDone"
+          trigger="hover"
+          placement="bottom-start"
+          style="max-width: 400px"
+        >
+          <template #trigger>
+            <n-tag size="small" type="success" :bordered="false" style="cursor: default">
+              {{ blockingGroups.length }} 类站位
+            </n-tag>
+          </template>
+          <div class="en-blocking-pop">
+            <div v-for="g in blockingGroups" :key="g.group" class="en-blocking-row">
+              <b class="mono">站位 {{ g.group }}</b>
+              <span class="en-blocking-label">{{ g.label || '（没写标签）' }}</span>
+              <span class="muted mono">{{ g.beats.length }} 段</span>
+            </div>
+            <n-button size="tiny" quaternary style="margin-top: 6px" @click="clearBlocking">
+              清除标记
+            </n-button>
+          </div>
+        </n-popover>
+      </div>
 
       <div class="en-bar-mid">
         <div class="en-progress">
@@ -674,10 +844,14 @@ async function confirmAllReady() {
     </div>
 
     <StageAdvice
+      ref="adviceRef"
       stage="enrich"
       scope="beats"
+      :focus-beat-ids="adviceFocusIds"
+      block-picker
       :presets="[
-        '运镜太单一了，多换几种景别',
+        '大部分镜头改成固定机位的切镜，只在必须时保留运镜',
+        '景别太单一了，换几种不同景别',
         '有几个片段的主体绑错了',
         '画面描述太空，补上参考图里的特征'
       ]"
@@ -759,6 +933,9 @@ async function confirmAllReady() {
   display: flex;
   align-items: center;
   gap: 12px;
+  /* 勾选模式下按钮变多（填充 / 出图 / 选待填…），窄窗口换行总比挤出屏幕强 */
+  flex-wrap: wrap;
+  row-gap: 6px;
   flex: none;
   padding: 7px 16px;
   background: var(--panel);
@@ -785,6 +962,39 @@ async function confirmAllReady() {
   flex: none;
   font-weight: 600;
   font-size: 12.5px;
+}
+/* 站位判定：一次只读判定，和批量出图 / 合成分开一条竖线 */
+.en-blocking {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+.en-blocking :deep(.n-button) {
+  flex: none;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.en-blocking-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+}
+.en-blocking-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+.en-blocking-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .en-act-ico {
   width: 14px;

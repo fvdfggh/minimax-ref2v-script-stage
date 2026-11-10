@@ -59,6 +59,9 @@ class Slot:
     error: str = ""
     est_mb: int = 0
     real_mb: int = 0
+    #: 进入 loading 的单调时钟。看门狗靠它判断「加载是不是卡死了」；
+    #: 进程重启后残留的 state.json 不会带这个值，那种槽一律不认加载中。
+    loading_since: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.est_mb:
@@ -78,6 +81,10 @@ class Slot:
             "loadedAt": int(self.loaded_at * 1000) if self.loaded_at else 0,
             "lastUsedAt": int(self.last_used * 1000) if self.last_used else 0,
             "idleSec": int(time.monotonic() - self.last_used) if self.last_used else 0,
+            "loadingSec": (
+                int(time.monotonic() - self.loading_since)
+                if self.state == "loading" and self.loading_since else 0
+            ),
             "error": self.error,
             "managesProcess": manages,
             "runtime": self.loaded.to_dict() if self.loaded else None,
@@ -99,7 +106,12 @@ class Hub:
             m.id: Slot(m) for m in cfg.models
         }
         self._cond = threading.Condition(threading.RLock())
+        #: 加载闸门。看门狗判定卡死时会**换一把新锁**：Python 的 Lock 不能由
+        #: 别的线程释放，卡死的线程还攥着旧的；换锁之后新请求不必再等它。
         self._load_lock = threading.Lock()
+        #: 每复位一次 +1。旧加载线程回来时凭这个号认出自己是上一代，
+        #: 结果直接作废，不许把「过期」的 ready 写回槽位。
+        self._load_generation = 0
         self._events: deque[dict[str, Any]] = deque(maxlen=cfg.event_limit)
         self._subs: list[queue.Queue] = []
         self._stop_flag = threading.Event()
@@ -114,6 +126,75 @@ class Hub:
 
     def driver(self, spec: ModelSpec):
         return self._drivers.get(spec.driver) or get_driver(spec.driver)
+
+    # ------------------------------------------------------------ 共享运行时
+
+    def _runtime_peers(self, spec: ModelSpec) -> list[str]:
+        """和 spec 共用**同一份运行时**的槽位 id（含自己）。
+
+        ``get_driver()`` 返回全局单例：image.generate 与 image.edit 两个 spec
+        指向的是同一个 qwen21 常驻 worker、同一把 RPC 锁、同一份权重。原来
+        按 spec.id 各开一个 Slot，于是「给一张参考图」就会对一台已经活着的
+        worker 再走一遍 acquire → loading → start，一旦这一步卡住，整台服务
+        就再也不能出图。这里把「一个驱动实例」识别成一份运行时。
+        """
+        try:
+            drv = self.driver(spec)
+        except Exception:  # noqa: BLE001 - 未知驱动就当独立运行时
+            return [spec.id]
+        if not getattr(drv, "shared_runtime", False):
+            return [spec.id]
+        peers = []
+        for s in self._slots.values():
+            if s.spec.group_key != spec.group_key:
+                continue
+            try:
+                if self.driver(s.spec) is drv:
+                    peers.append(s.spec.id)
+            except Exception:  # noqa: BLE001
+                continue
+        return peers or [spec.id]
+
+    def _reusable_runtime(self, spec: ModelSpec, own_id: str) -> tuple[str, Loaded] | None:
+        """必须在 ``with self._cond`` 内调用：找一个已就绪的兄弟槽，直接复用。"""
+        peers = self._runtime_peers(spec)
+        if len(peers) < 2:
+            return None
+        for sid in peers:
+            if sid == own_id:
+                continue
+            s = self._slots.get(sid)
+            if s and s.state == "ready" and s.loaded:
+                return sid, s.loaded
+        return None
+
+    def _invalidate_runtime(self, spec: ModelSpec, why: str) -> list[str]:
+        """worker 级别的故障：把整份运行时判为失效，不许再复用死 pid。
+
+        原来 ``run()`` 里 invoke 抛错后只减引用，槽位仍是 ready 且
+        ``loaded.pid`` 指向已经死掉的进程 —— 后面每一次请求都会拿它去
+        发 RPC，于是「失败一次，之后张张失败」。
+        """
+        changed: list[str] = []
+        with self._cond:
+            for sid in self._runtime_peers(spec):
+                s = self._slots.get(sid)
+                if not s or not s.loaded:
+                    continue
+                s.loaded = None
+                s.state = "error"
+                s.error = why[:300]
+                s.real_mb = 0
+                s.loaded_at = 0
+                s.refs = 0
+                s.loading_since = 0.0
+                changed.append(sid)
+            if changed:
+                self._save_state_locked()
+                self._cond.notify_all()
+        if changed:
+            self._emit("runtime.invalidated", model=spec.id, slots=changed, error=why[:300])
+        return changed
 
     # ------------------------------------------------------------ 生命周期
 
@@ -144,8 +225,15 @@ class Hub:
         while not self._stop_flag.wait(self.cfg.gc_interval):
             try:
                 self.gc()
+                self._watchdog_tick()
             except Exception:  # noqa: BLE001
                 self._emit("gc.error", error=traceback.format_exc(limit=2))
+
+    def _watchdog_tick(self) -> None:
+        """没有请求进来时也要清掉僵尸 loading，否则 /v1/status 会一直骗人。"""
+        with self._cond:
+            for slot in self._slots.values():
+                self._reset_if_stuck(slot)
 
     # ------------------------------------------------------------ 事件
 
@@ -274,7 +362,16 @@ class Hub:
         with self._cond:
             slots = [s.to_dict() for s in self._slots.values()]
             resident = [
-                {"id": s.spec.id, "capability": s.spec.capability, "refs": s.refs}
+                {
+                    "id": s.spec.id,
+                    "capability": s.spec.capability,
+                    "refs": s.refs,
+                    "state": s.state,
+                    "loadingSec": (
+                        int(time.monotonic() - s.loading_since)
+                        if s.state == "loading" and s.loading_since else 0
+                    ),
+                }
                 for s in self._slots.values()
                 if s.state in ("ready", "loading")
             ]
@@ -295,6 +392,8 @@ class Hub:
             rotation = {
                 "exclusive": self.cfg.gpu.exclusive,
                 "swapWaitSec": self.cfg.gpu.swap_wait,
+                "watchdogSec": self._watchdog_sec(),
+                "loadGeneration": self._load_generation,
                 "swaps": self._swap_count,
                 "last": self._last_swap,
                 "recent": list(self._swaps)[-6:],
@@ -598,6 +697,91 @@ class Hub:
             return spec
         return self.cfg.default_for(capability)
 
+    # ------------------------------------------------------------ 加载看门狗
+
+    def _watchdog_sec(self) -> float:
+        """看门狗阈值：比 load_timeout 短是刻意的。
+
+        卡死后还要留时间让「重新加载」在调用方超时之前给出结论：
+        watchdog(120s) + worker 启动上限(180s) = 300s，剧本台单张等 420s，
+        所以最坏情况是拿到一条明确的 503，而不是又一次读超时。
+        """
+        return max(5.0, min(float(self.cfg.load_timeout), 120.0))
+
+    def _reset_if_stuck(self, slot: Slot) -> bool:
+        """加载超过 ``load_timeout`` 还没结束 ⇒ 判卡死，复位槽位并换一把闸门。
+
+        必须在 ``with self._cond`` 内调用。为什么是「换锁」而不是「解锁」：
+        Python 的 Lock 只能由持有它的线程释放，而卡住的那条线程可能永远不回来。
+        换一把新锁后，后续请求立刻能在新闸门上重新加载；旧线程回来时凭
+        ``_load_generation`` 认出自己是上一代，结果作废、不再写回槽位。
+        """
+        since = slot.loading_since
+        limit = self._watchdog_sec()
+        if slot.state != "loading" or not since or time.monotonic() - since < limit:
+            return False
+        self._load_lock = threading.Lock()
+        self._load_generation += 1
+        slot.state = "error"
+        slot.error = f"加载卡死（{limit:.0f}s 没结束），看门狗已复位，下一次请求会重新加载"
+        slot.loaded = None
+        slot.refs = 0
+        slot.loading_since = 0.0
+        self._cond.notify_all()
+        self._emit(
+            "load.error", model=slot.spec.id,
+            error=slot.error, watchdog=True, waitedSec=int(limit),
+        )
+        return True
+
+    def _fail_load(self, slot: Slot, generation: int, message: str) -> None:
+        """加载失败的收尾。只有「还是这一代」才允许改槽位。
+
+        看门狗换过闸门后，上一代线程可能这时才抛异常；它若把槽位写成 error，
+        会把新线程刚拉起来的 ready 覆盖掉，等于白复位一次。
+        """
+        with self._cond:
+            if self._load_generation != generation:
+                self._cond.notify_all()
+                return
+            slot.state = "error"
+            slot.error = message
+            slot.loaded = None
+            slot.refs = 0
+            slot.loading_since = 0.0
+            self._cond.notify_all()
+
+    @contextmanager
+    def _load_gate(self, spec: ModelSpec, deadline: float, generation: int) -> Iterator[None]:
+        """带超时的加载闸门 —— **等锁本身**也必须受 deadline 约束。
+
+        踩过的坑：原来 ``with self._load_lock`` 是无限等。上一次加载卡住后，
+        新请求既不进 ready 也不报错，一路挂到调用方 900s 超时。
+        """
+        gate = self._load_lock
+        wait = max(0.0, deadline - time.monotonic())
+        if not gate.acquire(timeout=wait or 0.05):
+            raise HubError(
+                f"{spec.title} 的上一次加载还没结束，等加载锁 {wait:.0f}s 没拿到；"
+                "这次先放弃（看门狗会复位卡住的槽位，可稍后重试）",
+                status=503,
+            )
+        try:
+            yield
+            if self._load_generation != generation:
+                raise HubError(
+                    f"{spec.title} 的加载被看门狗判为卡死，这一轮结果作废", status=503,
+                )
+        finally:
+            gate.release()
+
+    def _discard_runtime(self, spec: ModelSpec, loaded: Loaded) -> None:
+        """被作废的一代刚拉起的进程要收掉，别留个没人管的东西占着卡。"""
+        try:
+            self.driver(spec).stop(spec, loaded, self.cfg, self.gpu)
+        except Exception as exc:  # noqa: BLE001
+            self._emit("unload.error", model=spec.id, error=f"作废的一代没驱干净：{exc}"[:300])
+
     def acquire(self, capability: str, model_id: str | None = None, timeout: float | None = None) -> Loaded:
         spec = self._pick(capability, model_id)
         if spec is None:
@@ -607,6 +791,7 @@ class Hub:
             )
         limit = float(timeout if timeout is not None else self.cfg.load_timeout)
         deadline = time.monotonic() + limit
+        reused: tuple[str, Loaded] | None = None
         with self._cond:
             slot = self._slots[spec.id]
             while True:
@@ -615,6 +800,14 @@ class Hub:
                     slot.last_used = time.monotonic()
                     return slot.loaded
                 if slot.state == "loading":
+                    # 加载卡死是这套服务最坏的故障：一条线程攥着加载锁不回来，
+                    # 后面每个请求都会挂到调用方超时（剧本台那边是 15 分钟）。
+                    # 超过 load_timeout 就复位槽位并换闸门，本请求立刻重来。
+                    if self._reset_if_stuck(slot):
+                        # 复位之后是「本请求」负责重新加载，得重新给足时间；
+                        # 否则旧 deadline 早过了，第一次让位就会被误判成换模型超时。
+                        deadline = time.monotonic() + limit
+                        continue
                     remain = deadline - time.monotonic()
                     if remain <= 0:
                         raise HubError(
@@ -626,37 +819,53 @@ class Hub:
                 if slot.state == "unloading":
                     self._cond.wait(0.3)
                     continue
-                # idle 或 error：由本请求负责把它拉起来
+                # idle 或 error：同一份 worker 已经有兄弟槽就绪时**直接复用**。
+                # 带参考图的生图走 image.edit，不该再对同一个活着的进程
+                # 发起一次「加载」—— 那次加载正是 11/09 卡死的起点。
+                reuse = self._reusable_runtime(spec, slot.spec.id)
+                if reuse is not None:
+                    from_id, shared = reuse
+                    slot.state = "ready"
+                    slot.loaded = shared
+                    slot.refs = 1
+                    slot.loaded_at = slot.last_used = time.monotonic()
+                    slot.loading_since = 0.0
+                    slot.real_mb = shared.real_vram_mb or slot.est_mb
+                    slot.error = ""
+                    self._save_state_locked()
+                    self._cond.notify_all()
+                    reused = (from_id, shared)
+                    break
+                # 由本请求负责把它拉起来
                 slot.state = "loading"
+                slot.loading_since = time.monotonic()
                 slot.error = ""
+                generation = self._load_generation
                 break
+        if reused is not None:
+            from_id, shared = reused
+            self._emit("load.reuse", model=spec.id, from_=from_id, pid=shared.pid)
+            return shared
         try:
-            loaded = self._bring_up(spec, deadline)
+            loaded = self._bring_up(spec, deadline, generation)
         except HubError as exc:
             # 让位被拒（409）、腾不出显存（503）也算这次加载失败：
             # 状态必须从 loading 退出来，否则后面的请求会一直等一个不会来的结果
-            with self._cond:
-                slot.state = "error"
-                slot.error = str(exc)
-                slot.loaded = None
-                slot.refs = 0
-                self._cond.notify_all()
+            self._fail_load(slot, generation, str(exc))
             self._emit("load.error", model=spec.id, error=str(exc)[:500])
             raise
         except Exception as exc:  # noqa: BLE001
-            with self._cond:
-                slot.state = "error"
-                slot.error = str(exc)
-                slot.loaded = None
-                slot.refs = 0
-                self._cond.notify_all()
+            self._fail_load(slot, generation, str(exc))
             self._emit("load.error", model=spec.id, error=str(exc)[:500])
             raise HubError(f"{spec.title} 加载失败：{exc}", status=503) from exc
         with self._cond:
+            if self._load_generation != generation:
+                raise HubError(f"{spec.title} 的加载已被看门狗作废，请重试", status=503)
             slot.state = "ready"
             slot.loaded = loaded
             slot.refs = 1
             slot.loaded_at = slot.last_used = time.monotonic()
+            slot.loading_since = 0.0
             slot.real_mb = loaded.real_vram_mb or slot.est_mb
             slot.error = ""
             self._save_state_locked()
@@ -689,8 +898,8 @@ class Hub:
 
     # ------------------------------------------------------------ 加载 / 卸载
 
-    def _bring_up(self, spec: ModelSpec, deadline: float) -> Loaded:
-        with self._load_lock:
+    def _bring_up(self, spec: ModelSpec, deadline: float, generation: int = 0) -> Loaded:
+        with self._load_gate(spec, deadline, generation):
             self._emit("load.start", model=spec.id, capability=spec.capability)
             t0 = time.monotonic()
             # 端口被别的进程占着时，起进程会失败；但更坏的情况是它**没失败** ——
@@ -734,6 +943,11 @@ class Hub:
                 vramMb=loaded.real_vram_mb or need,
                 pid=loaded.pid,
             )
+            if self._load_generation != generation:
+                self._discard_runtime(spec, loaded)
+                raise HubError(
+                    f"{spec.title} 的加载被看门狗判为卡死，这一轮结果作废", status=503,
+                )
             return loaded
 
     def _own_pids(self, exclude: str | None = None) -> set[int]:
@@ -899,6 +1113,18 @@ class Hub:
         ready = [s for s in ready if not self._same_group(s.spec, target)]
         # 共用同一个上游进程的不算"别人"（生图 ↔ 图片编辑）
         ready = [s for s in ready if not self._same_upstream(s.spec, target)]
+        # 共享运行时只留一个代表：两个槽指向同一个 worker，重复算显存会让
+        # 让位判断失真，重复 stop 更会把刚拉起的进程再杀一次。
+        seen_runtime: set[int] = set()
+        unique: list[Any] = []
+        for s in ready:
+            drv = self.driver(s.spec)
+            key = id(drv) if getattr(drv, "shared_runtime", False) else id(s)
+            if key in seen_runtime:
+                continue
+            seen_runtime.add(key)
+            unique.append(s)
+        ready = unique
 
         # 严格轮转：**跨组**时卡上只留本组的。装得下也换 —— 用户要的是
         # 「轮到谁就把谁搬上来」，不是「能塞就都塞进去」。
@@ -954,6 +1180,19 @@ class Hub:
             slot.state = "idle"
             slot.real_mb = 0
             slot.loaded_at = 0
+            # 同一份 worker 的其它槽也是这次停掉的：一起清，否则它们会
+            # 继续 ready 并指向一个刚被关掉的 pid。
+            for sid in self._runtime_peers(slot.spec):
+                if sid == model_id:
+                    continue
+                peer = self._slots.get(sid)
+                if peer and peer.loaded is loaded:
+                    peer.loaded = None
+                    peer.state = "idle"
+                    peer.real_mb = 0
+                    peer.loaded_at = 0
+                    peer.refs = 0
+                    peer.loading_since = 0.0
             self._save_state_locked()
             self._cond.notify_all()
         self._emit(
@@ -1032,6 +1271,12 @@ class Hub:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._emit("invoke.error", model=spec.id, error=str(exc)[:300])
+                # 运行时坏了（worker 死 / 管道断 / RPC 超时）就立刻判整份
+                # 运行时失效；否则槽位还 ready 着一个死 pid，后面的请求
+                # 会一张接一张地重复同一个错误。业务错误（prompt 不行、
+                # 权重不匹配等）worker 还活着，保持 ready 让它继续复用。
+                if getattr(exc, "fatal", False):
+                    self._invalidate_runtime(spec, str(exc))
                 raise HubError(f"{spec.title} 调用失败：{exc}", status=502) from exc
             # 跑完再量一次显存：ComfyUI 是「跑起来才把模型搬进去」，启动那一刻
             # 只有个 CUDA context，账本按那个数就少记一整个模型

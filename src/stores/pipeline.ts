@@ -10,16 +10,22 @@ import {
   buildStage2Messages
 } from '@/core/llm/prompts'
 import { buildAdviceMessages } from '@/core/llm/advice'
+import { buildBlockingMessages } from '@/core/llm/blocking'
+import { assignBlocking } from '@/domain/blocking'
+import { charactersOfScene, groupByScene } from '@/domain/plate'
+import type { BlockingAssignment } from '@/domain/blocking'
 import {
   buildBeatSplitMessages,
   buildBeatWriteMessages,
-  buildEntityWriteMessages
+  buildEntityWriteMessages,
+  buildSheetPromptMessages
 } from '@/core/llm/assist'
 import type {
   BeatSplitInput,
   BeatSplitPart,
   BeatWriteInput,
-  EntityWriteInput
+  EntityWriteInput,
+  SheetPromptInput
 } from '@/core/llm/assist'
 import { chunkBy, splitStory } from '@/domain/chunk'
 import { splitCostumeOf } from '@/domain/refSheet'
@@ -31,15 +37,19 @@ import type {
   AdviceFieldPatch,
   AdviceGroupPatch,
   AdviceInput,
+  AdvicePrevisOp,
+  AdvicePrevisPatch,
   StageAdvice
 } from '@/core/llm/advice'
 import type { EntityKind, EntityType } from '@/domain/types'
 import { ENTITY_TYPES as ENTITY_TYPES_LIST, normalizeEntityType } from '@/domain/types'
+import { AUTO_KINDS, isVoiceOnly } from '@/domain/types'
 import type {
   Beat,
   Entity,
   FieldSchema,
   ID,
+  Lang,
   ProjectSettings,
   SeamAnalysis
 } from '@/domain/types'
@@ -136,6 +146,13 @@ async function retryOnce<T>(fn: () => Promise<T>): Promise<T> {
 
 const BEAT_OPS = new Set(['update', 'insert', 'delete'])
 const GROUP_OPS = new Set(['split', 'merge', 'refPrev'])
+const PREVIS_OPS = new Set<string>([
+  'camera',
+  'blocking',
+  'action-insert',
+  'action-update',
+  'action-delete'
+])
 const ENTITY_TYPES = new Set<string>(ENTITY_TYPES_LIST)
 
 function str(v: unknown): string | undefined {
@@ -159,6 +176,20 @@ function textPatch(v: unknown): string | null | undefined {
 function num(v: unknown): number | undefined {
   const n = Number(v)
   return Number.isFinite(n) ? Math.round(n) : undefined
+}
+
+/** 秒数 / 角度 / 米这类连续量不能取整，否则 0.6 秒的走位会变成 1 秒 */
+function dec(v: unknown): number | undefined {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : undefined
+}
+
+/** 三个分量的坐标；任何一个不是数就整条丢掉，免得写出 NaN 坐标 */
+function vec3(v: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(v) || v.length !== 3) return undefined
+  const out = v.map((x) => Number(x))
+  if (out.some((x) => !Number.isFinite(x))) return undefined
+  return [out[0], out[1], out[2]]
 }
 
 /**
@@ -310,12 +341,69 @@ export function normalizeAdvice(raw: StageAdvice | undefined): StageAdvice {
     const segment = num(p?.segment)
     const key = str(p?.key)
     if (!segment || segment < 1 || !key) continue
+    const lang = str(p?.lang)
     fields.push({
       segment,
       key,
       value: p?.value == null ? '' : String(p.value),
+      lang: lang === 'zh' || lang === 'en' ? lang : undefined,
       reason: str(p?.reason)
     })
+  }
+
+  const previs: AdvicePrevisPatch[] = []
+  for (const p of Array.isArray(src.previs) ? src.previs : []) {
+    const op = str(p?.op) as AdvicePrevisOp | undefined
+    const shot = num(p?.shot)
+    if (!op || !PREVIS_OPS.has(op) || !shot || shot < 1) continue
+    const who = str(p?.who)
+    const patch: AdvicePrevisPatch = {
+      op,
+      shot,
+      who,
+      action: num(p?.action),
+      actionId: str(p?.actionId),
+      startSec: dec(p?.startSec),
+      durationSec: dec(p?.durationSec),
+      distance: dec(p?.distance),
+      turn: dec(p?.turn),
+      position: vec3(p?.position),
+      rotationY: dec(p?.rotationY),
+      cameraPosition: vec3(p?.cameraPosition),
+      cameraTarget: vec3(p?.cameraTarget),
+      fov: dec(p?.fov),
+      cameraMove: str(p?.cameraMove),
+      reason: str(p?.reason)
+    }
+    if (patch.action !== undefined && patch.action < 1) continue
+    if (patch.durationSec !== undefined && patch.durationSec <= 0) continue
+
+    if (op === 'camera') {
+      if (
+        !patch.cameraPosition &&
+        !patch.cameraTarget &&
+        patch.fov === undefined &&
+        !patch.cameraMove
+      ) continue
+    } else {
+      // 站位 / 动作都落在具体人物身上，没名字就无从定位
+      if (!who) continue
+      if (op === 'blocking') {
+        if (!patch.position && patch.rotationY === undefined) continue
+      } else if (op === 'action-insert') {
+        if (!patch.actionId) continue
+        patch.startSec = patch.startSec ?? 0
+      } else {
+        if (!patch.action) continue
+        if (op === 'action-update' &&
+          !patch.actionId &&
+          patch.startSec === undefined &&
+          patch.durationSec === undefined &&
+          patch.distance === undefined &&
+          patch.turn === undefined) continue
+      }
+    }
+    previs.push(patch)
   }
 
   return {
@@ -324,6 +412,7 @@ export function normalizeAdvice(raw: StageAdvice | undefined): StageAdvice {
     entities,
     groups,
     fields,
+    previs,
     notes: str(src.notes)
   }
 }
@@ -420,7 +509,7 @@ function normalizeProposals(
       textDesc: master?.textDesc ?? '',
       costumeDesc: master?.costumeDesc ?? '',
       note: master
-        ? '项目主体，由片段引用自动取用'
+        ? '项目主体，登记时从项目取用到本集'
         : isScene
           ? '模型未登记的场景，由片段引用反推'
           : '模型未登记，由片段引用反推',
@@ -454,7 +543,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
     story: string,
     entityNames: string[],
     settings: ProjectSettings,
-    opts: { projectSubjects?: ProjectSubjectBrief[] } = {}
+    opts: { projectSubjects?: ProjectSubjectBrief[]; requirement?: string } = {}
   ): Promise<Stage1Result> {
     const provider = requireProvider()
     running.value = true
@@ -485,8 +574,11 @@ export const usePipelineStore = defineStore('pipeline', () => {
               newEntities?: Stage1NewEntity[]
             }>(
               buildStage1Messages(text, [...known], {
-                language: settings.workLanguage,
+                // 拆解是「建中文底稿」环节：固定中文，不跟随 workLanguage
+                language: 'zh',
                 projectSubjects,
+                // 原文下面的「要求」：每一批都带同一段，不能只在第一批生效
+                requirement: opts.requirement,
                 batch: {
                   index: i + 1,
                   total: chunks.length,
@@ -499,7 +591,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
                     .filter(Boolean)
                 }
               }),
-              { temperature: 0.35 }
+              { temperature: 0.35, label: `拆第 ${paraFrom}~${paraTo} 段` }
             )
           )
 
@@ -538,7 +630,8 @@ export const usePipelineStore = defineStore('pipeline', () => {
         dialogue: b.dialogue != null ? String(b.dialogue).trim() : undefined,
         scene: b.scene ? String(b.scene).trim() : undefined,
         entities: toStringArray(b.entities),
-        speaker: b.speaker ? String(b.speaker).trim() : undefined
+        speaker: b.speaker ? String(b.speaker).trim() : undefined,
+        voice: b.voice === 'voiceover' || b.voice === 'inner' ? b.voice : undefined
       }))
 
       // 跨批累积后统一归一化，refCount 才是全片的真实次数
@@ -559,7 +652,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
     story: string,
     entityNames: string[],
     settings: ProjectSettings,
-    opts: { projectSubjects?: ProjectSubjectBrief[] } = {}
+    opts: { projectSubjects?: ProjectSubjectBrief[]; requirement?: string } = {}
   ): Promise<EntityProposal[]> {
     const provider = requireProvider()
     running.value = true
@@ -581,10 +674,12 @@ export const usePipelineStore = defineStore('pipeline', () => {
         const data = await retryOnce(() =>
           provider.callJson<{ newEntities?: Stage1NewEntity[] }>(
             buildEntityExtractMessages(chunk.text, [...known], {
-              language: settings.workLanguage,
-              projectSubjects
+              // 实体梳理是「建中文底稿」环节：固定中文，不跟随 workLanguage
+              language: 'zh',
+              projectSubjects,
+              requirement: opts.requirement
             }),
-            { temperature: 0.35 }
+            { temperature: 0.35, label: `梳理实体：第 ${i + 1}/${chunks.length} 批` }
           )
         )
 
@@ -629,14 +724,17 @@ export const usePipelineStore = defineStore('pipeline', () => {
         const data = await retryOnce(() =>
           provider.callJson<{ details?: Stage2BeatDetail[] }>(
             buildStage2Messages(batch, entities, {
-              language: settings.workLanguage,
+              // 阶段二是「建中文底稿」的环节：固定输出中文，不跟随 workLanguage。
+              // 英文只由④本地化产生 —— 否则切到英文终稿后，这里会跟着出英文，
+              // 跟"按 tab 顺序先中后英"的预期相悖。
+              language: 'zh',
               batch: { index: i + 1, total: batches.length },
               // 只带最后几条，够对齐措辞风格就行，不要把上文越滚越长
               contextDetails: out.slice(-3),
               // 参考图 / 参考音频的 desc 作为只读上下文交给模型（不进最终提示词）
               assets: useRegistryStore().assets
             }),
-            { temperature: 0.4 }
+            { temperature: 0.4, label: `填细节：第 ${i + 1}/${batches.length} 批` }
           )
         )
 
@@ -658,6 +756,71 @@ export const usePipelineStore = defineStore('pipeline', () => {
     }
   }
 
+  /* --------------------------- 站位变化判定 --------------------------- */
+
+  /**
+   * 判定站位变化：一次请求看全片，返回每一拍的站位组号。
+   *
+   * 不走 `running` —— 那是整批流水线的闸，会把「AI 填充细节」那颗按钮一起
+   * 转圈；这里只是一次只读判定，按钮自己转圈就够了。
+   *
+   * 自动镜头（预拍 / 尾切 / 黑屏）不进提示词：它们没有人物、也就没有站位，
+   * 由 assignBlocking 跟随前一组。
+   */
+  async function detectBlocking(
+    beats: Beat[],
+    entityById: Map<ID, Entity>
+  ): Promise<BlockingAssignment[]> {
+    const provider = requireProvider()
+    const narrative = beats.filter((b) => !AUTO_KINDS.includes(b.kind))
+    if (!narrative.length) throw new Error('没有可判定的片段')
+
+    // 本场站位顺序：与占位图共用同一份（先出场的站左边），模型才知道"谁在哪"
+    const sceneCast = new Map<string, Entity[]>()
+    for (const g of groupByScene(beats, entityById)) {
+      sceneCast.set(g.sceneId, charactersOfScene(g.beats, entityById))
+    }
+    const nameOf = (id?: ID): string | undefined => (id ? entityById.get(id)?.name : undefined)
+
+    const input = narrative.map((b, i) => {
+      const ids = new Set<ID>(b.entities ?? [])
+      if (b.focusEntityId) ids.add(b.focusEntityId)
+      if (b.speakerId) ids.add(b.speakerId)
+      const cast = (sceneCast.get(b.sceneId ?? '') ?? [])
+        .filter((e) => ids.has(e.id))
+        .map((e) => e.name)
+      // 站位表里没有的（场景未绑、后补的聚焦人）：按绑定量补在末尾
+      for (const id of ids) {
+        const e = entityById.get(id)
+        if (!e || e.type !== 'character' || isVoiceOnly(e) || cast.includes(e.name)) continue
+        cast.push(e.name)
+      }
+      return {
+        index: i + 1,
+        title: b.title,
+        kind: b.kind,
+        scene: nameOf(b.sceneId),
+        cast,
+        focus: nameOf(b.focusEntityId),
+        direction: b.direction,
+        visualDesc: b.visualDesc,
+        dialogue: b.dialogue,
+        transitionIn: b.transitionIn
+      }
+    })
+
+    const data = await retryOnce(() =>
+      provider.callJson<{ groups?: unknown }>(buildBlockingMessages({ beats: input }), {
+        temperature: 0.2,
+        label: '判定站位变化'
+      })
+    )
+    if (!Array.isArray(data?.groups) || !data.groups.length) {
+      throw new Error('模型没有返回站位分组，可以再点一次')
+    }
+    return assignBlocking(beats, data)
+  }
+
   /* --------------------------- 阶段三 --------------------------- */
 
   /**
@@ -677,7 +840,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
         // 参考图 / 参考音频的 desc 作为只读上下文交给模型（不进最终提示词）
         assets: useRegistryStore().assets
       }),
-      { temperature: 0.5 }
+      { temperature: 0.5, label: `补全第 ${input.segmentIndex}/${input.segmentTotal} 段` }
     )
 
     const targets = input.schema.filter((f) => f.source === 'llm')
@@ -701,7 +864,8 @@ export const usePipelineStore = defineStore('pipeline', () => {
     tasks: SegmentFillTask[],
     settings: ProjectSettings,
     onOne: (taskId: string, fields: Record<string, string>, err?: string) => void | Promise<void>,
-    concurrency = 2
+    concurrency = 2,
+    language: Lang = 'zh'
   ): Promise<{ ok: number; failed: number }> {
     running.value = true
     error.value = null
@@ -729,7 +893,9 @@ export const usePipelineStore = defineStore('pipeline', () => {
               existing: task.existing,
               segmentIndex: task.index,
               segmentTotal: total,
-              frames: task.frames
+              frames: task.frames,
+              // 语言由调用方决定：组合与缝合（本地化前）传 zh，交付补全传 en
+              language
             },
             settings
           )
@@ -786,8 +952,16 @@ export const usePipelineStore = defineStore('pipeline', () => {
 
     const outB: GlossaryBeatPatch[] = []
     const outE: GlossaryEntityPatch[] = []
-    /** 已定稿译名：实体批先跑，后面所有批次都必须复用 */
+    /**
+     * 已定稿译名：实体批先跑，后面所有批次都必须复用。
+     * 只翻其中几条时（勾选翻译），不在本批的实体已有的英文名也要带进来 ——
+     * 否则片段批会自己另起一套译名，和已经落库的对不上。
+     */
     const fixedNames: Record<string, string> = {}
+    for (const e of useRegistryStore().entities) {
+      const en = (e.nameEn ?? '').trim()
+      if (en && !entityIds.has(e.id)) fixedNames[e.name] = en
+    }
     let done = 0
 
     const call = async (input: Parameters<typeof buildGlossaryMessages>[0], label: string) => {
@@ -797,7 +971,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
         provider.callJson<{
           entities?: GlossaryEntityPatch[]
           beats?: GlossaryBeatPatch[]
-        }>(buildGlossaryMessages(input), { temperature: 0.2 })
+        }>(buildGlossaryMessages(input), { temperature: 0.2, label: `本地化词条 · ${label}` })
       )
       done++
       return data
@@ -886,7 +1060,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
     }
     const data = await provider.callJson<Record<string, unknown>>(
       buildLocalizeFieldsMessages(input),
-      { temperature: 0.2 }
+      { temperature: 0.2, label: `本地化第 ${task.index}/${task.total} 段` }
     )
 
     const targets = task.schema.filter((f) => f.source === 'llm')
@@ -961,7 +1135,8 @@ export const usePipelineStore = defineStore('pipeline', () => {
     progress.value = '正在分析你的意见…'
     try {
       const data = await provider.callJson<StageAdvice>(buildAdviceMessages(input), {
-        temperature: 0.2
+        temperature: 0.2,
+        label: '分析你的意见'
       })
       return normalizeAdvice(data)
     } catch (e) {
@@ -999,7 +1174,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
           // 参考图 / 参考音频的 desc 作为只读上下文交给模型（不进最终提示词）
           assets: useRegistryStore().assets
         }),
-        { temperature: 0.25 }
+        { temperature: 0.25, label: '修复校验问题' }
       )
 
       const validKeys = new Set(input.schema.map((f) => f.key))
@@ -1047,7 +1222,9 @@ export const usePipelineStore = defineStore('pipeline', () => {
   /** 只写一拍的镜头 / 画面描述 */
   async function writeBeatField(input: BeatWriteInput): Promise<string> {
     const provider = requireProvider()
-    const text = await retryOnce(() => provider.callText(buildBeatWriteMessages(input), { temperature: 0.5 }))
+    const text = await retryOnce(() =>
+      provider.callText(buildBeatWriteMessages(input), { temperature: 0.5, label: `写这一拍 · ${input.field}` })
+    )
     const clean = cleanSingle(text)
     if (!clean) throw new Error('模型没有返回内容')
     return clean
@@ -1060,7 +1237,10 @@ export const usePipelineStore = defineStore('pipeline', () => {
   async function splitBeatByAi(input: BeatSplitInput): Promise<BeatSplitPart[]> {
     const provider = requireProvider()
     const data = await retryOnce(() =>
-      provider.callJson<{ beats?: unknown }>(buildBeatSplitMessages(input), { temperature: 0.4 })
+      provider.callJson<{ beats?: unknown }>(buildBeatSplitMessages(input), {
+        temperature: 0.4,
+        label: '把这一拍拆细'
+      })
     )
     const parts = normalizeSplitParts(data?.beats)
     if (parts.length < 2) throw new Error('模型没有拆出多拍：可以补一句要求再试')
@@ -1070,7 +1250,23 @@ export const usePipelineStore = defineStore('pipeline', () => {
   /** 只写主体的一个描述字段（长相 / 服装 / 音色） */
   async function writeEntityDesc(input: EntityWriteInput): Promise<string> {
     const provider = requireProvider()
-    const text = await retryOnce(() => provider.callText(buildEntityWriteMessages(input), { temperature: 0.55 }))
+    const text = await retryOnce(() =>
+      provider.callText(buildEntityWriteMessages(input), {
+        temperature: 0.55,
+        label: `写主体 · ${input.entity.name || input.field}`
+      })
+    )
+    const clean = cleanSingle(text)
+    if (!clean) throw new Error('模型没有返回内容')
+    return clean
+  }
+
+  /** 为三视图设定图写一句英文出图提示词（基于长相 / 服装 / 造型变体） */
+  async function writeSheetPrompt(input: SheetPromptInput): Promise<string> {
+    const provider = requireProvider()
+    const text = await retryOnce(() =>
+      provider.callText(buildSheetPromptMessages(input), { temperature: 0.6, label: '写设定图提示词' })
+    )
     const clean = cleanSingle(text)
     if (!clean) throw new Error('模型没有返回内容')
     return clean
@@ -1089,6 +1285,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
     runStage1,
     runEntityExtract,
     runStage2,
+    detectBlocking,
     runSegmentFill,
     fillSegments,
     runGlossary,
@@ -1099,6 +1296,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
     writeBeatField,
     splitBeatByAi,
     writeEntityDesc,
+    writeSheetPrompt,
     reset
   }
 })

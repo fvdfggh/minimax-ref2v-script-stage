@@ -19,14 +19,15 @@
  * 落点是每行自己的帧号，不是全局的"首帧 / 尾帧"：每段长度不一样，
  * "第 40 帧"在各段里根本不是同一件事。没有 AI 建议时也能自己填。
  *
- * 本地通道下 N 条提示词是同一张图里的 N 条支路，共用一套加载器 ——
- * 文本编码器只加载一次、所有提示词先编码完再逐张采样（见 server/imagegen.py）。
- * 所以这里不能做成"循环调用单张生成"，否则就退化成 N 次独立任务了。
+ * 一次提交是这批图唯一划算的走法：聚合服务在单卡上只装得下一套加载器，
+ * N 条提示词共用它 —— 文本编码器只加载一次，所有提示词先编码完再逐张采样。
+ * 所以这里不能做成"循环调用单张生成"，那张数一多，装卸模型的时间会把采样
+ * 时间整个盖过去（实测单张采样 21s，一次装卸各要 70s）。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NAlert, NButton, NInput, NInputNumber, NModal, NSelect, NSpin, useMessage } from 'naive-ui'
 import { DEFAULT_SIZE, normalizeSize, sizeOptions } from '@/domain/imageSize'
-import { useImageStore, type RefCandidate } from '@/stores/images'
+import { useImageStore, type ImageRef, type RefCandidate } from '@/stores/images'
 import { useRegistryStore } from '@/stores/registry'
 import { useProjectStore } from '@/stores/project'
 import { useProviderStore } from '@/stores/provider'
@@ -43,7 +44,7 @@ import {
   refClause
 } from '@/domain/references'
 import { beatFrames } from '@/domain/timing'
-import type { ComfyRef } from '@/core/comfyImage'
+import type { HubBindItem, HubKeyframeBind } from '@/domain/hubJob'
 import type { Asset, Beat, ID } from '@/domain/types'
 import InfoTip from '@/components/common/InfoTip.vue'
 
@@ -193,13 +194,8 @@ const rowsWithoutPlate = computed(
     }).length
 )
 
-/** 参考图这一路能不能用：本地通道 + 工作流编码器吃图 */
-const refUsable = computed(() => images.usingComfy && images.refSupport > 0)
-
 /** 勾了参考图的行数：跑之前让人一眼看到"这次有几张是照着人画的" */
-const refCount = computed(
-  () => pickedRows.value.filter((r) => refUsable.value && r.picked.length).length
-)
+const refCount = computed(() => pickedRows.value.filter((r) => r.picked.length).length)
 
 /** 这一段的参考图候选（场景总图排第一） */
 function refsOfBeat(beatId: ID): RefCandidate[] {
@@ -238,12 +234,12 @@ function promptOfBeat(beatId: ID, action?: string): string {
 
 /** 一行最终勾上的参考图（带 label）：拼提示词要点名，光传图不说话等于白传 */
 function rowPicked(row: Row): RefCandidate[] {
-  if (!refUsable.value || !row.picked.length) return []
+  if (!row.picked.length) return []
   return row.refs.filter((c) => row.picked.includes(c.key))
 }
 
-/** 一行最终交给后端的参考图，顺序 = 候选顺序（image_1 就是第一个） */
-function rowRefs(row: Row): ComfyRef[] {
+/** 一行最终交给服务的参考图，顺序 = 候选顺序（image_1 就是第一个） */
+function rowRefs(row: Row): ImageRef[] {
   return rowPicked(row).map((c) => c.ref)
 }
 
@@ -259,16 +255,19 @@ function toggleRowRef(row: Row, key: ID) {
     : [...row.picked, key]
 }
 
-const channelText = computed(() =>
-  images.usingComfy
-    ? `本地 ComfyUI · ${images.comfy.workflow || '未选工作流'}`
-    : '云端 API · 逐张生成（本地通道才能"先统一编码再采样"）'
-)
+/** 这批图会交给谁出：出图只有聚合服务这一条路，写清楚是谁、哪个图片模型 */
+const engineText = computed(() => {
+  if (!provider.ready) return '未配置模型'
+  const p = provider.current
+  const model = p?.imageModel || p?.model || ''
+  return [p?.name, model].filter(Boolean).join(' · ')
+})
 
 const runHint = computed(() => {
   if (aiBusy.value) return '模型正在读这几段的运镜 / 画面 / 台词，排帧位……'
   if (!rows.value.length) return '没有要出图的片段：先在下面「加一张」，或者回去勾选片段'
   if (!pickedRows.value.length) return '至少勾一张再开始：AI 只给建议，出图由你点'
+  if (!provider.ready) return '还没配好模型：出图要用聚合服务，先去「模型设置」里把地址和模型名填全'
   const n = pickedRows.value.length
   const head = `已勾 ${n} 张${aiRows.value ? `（${aiRows.value} 张来自 AI 建议，可改可退）` : '，还没让 AI 排过：也可以自己填帧位'}`
   // 总图这步必须写在明面上：它会真的花显卡，而且出完会停下来让人过目
@@ -277,18 +276,10 @@ const runHint = computed(() => {
     : plateRows.value
       ? `；${plateRows.value} 张按场景总图编辑（只动机位）`
       : ''
-  if (images.usingComfy) {
-    if (!images.comfy.workflow) {
-      return `${head}${plateBit}；还没选工作流：先去任意一段的「生成首帧」弹窗里挑一份（选过一次就记住了）`
-    }
-    const refBit = refUsable.value
-      ? refCount.value
-        ? `；其中 ${refCount.value} 张另挂了人物参考图`
-        : '；只挂场景总图（人物已经在总图里）'
-      : '；这份工作流的编码器不吃参考图：只能按纯文本编辑，底图会被系统拦下'
-    return `${head}${plateBit}${refBit}；开跑后一次提交，先统一编码，再逐张采样，每张按自己的帧号落位`
-  }
-  return `${head}${plateBit}；云端通道会一条条生成 ${n} 张`
+  const refBit = refCount.value
+    ? `；其中 ${refCount.value} 张另挂了人物参考图`
+    : '；只挂场景总图（人物已经在总图里）'
+  return `${head}${plateBit}${refBit}；开跑后一次提交，先统一编码，再逐张采样，每张按自己的帧号落位`
 })
 
 function nextKey(): string {
@@ -404,15 +395,11 @@ function buildRows() {
 
 watch(
   () => props.show,
-  async (v) => {
+  (v) => {
     if (v) {
       rows.value = []
       elapsed.value = 0
       buildRows()
-      // 通道配置是懒加载的：不先读回来，界面会先显示"云端 API"，
-      // 而真正开跑时又按本地通道走 —— 说的和做的对不上。
-      await images.loadComfy()
-      if (images.usingComfy && !images.workflows.length) void images.refreshWorkflows()
     } else {
       stopTimer()
     }
@@ -609,14 +596,34 @@ async function genMissingPlates(): Promise<{ ok: number; fail: number }> {
      */
     refs: []
   }))
-  const results = await images.generateBatch(items, { size: PLATE_SIZE })
+  const byKey: Record<string, HubBindItem> = {}
+  for (const id of ids) byKey[id] = images.plateBind(id)
+  const results = await images.generateBatch(items, {
+    size: PLATE_SIZE,
+    task: {
+      label: `场景总图 ${ids.length} 张`,
+      byKey,
+      episodeId: String(project.currentId ?? ''),
+      episodeName: project.current?.name ?? ''
+    }
+  })
   let ok = 0
   let fail = 0
   for (const r of results) {
+    /*
+     * `applied` = 这一张由后端队列直接落进素材库了（挂了 bind，字节不再回传）。
+     * 关窗、切页都不影响它 —— 这正是把落库交给队列的意义：
+     * 总图跑一张要一分多钟，弹窗等不到那时候。
+     */
+    if (r.applied) {
+      ok += 1
+      continue
+    }
     if (!r.blob) {
       fail += 1
       continue
     }
+    // 走不到队列的那条路（远端供应商 / 后端没起）：字节还在手上，就地入库
     try {
       await images.attachPlateImage(r.key, r.blob)
       ok += 1
@@ -723,7 +730,7 @@ async function run() {
             { duration: 12000 }
           )
         } else {
-          message.error(`${n} 张场景总图都没生成出来：先查 ComfyUI，再试一次`, { duration: 12000 })
+          message.error(`${n} 张场景总图都没生成出来：先确认模型服务（聚合服务）在跑，再试一次`, { duration: 12000 })
         }
       } catch (e) {
         message.error(`场景总图没生成出来：${(e as Error).message || '失败'}`, { duration: 12000 })
@@ -752,7 +759,7 @@ async function run() {
     if (dropped) message.info(`有 ${dropped} 张与本段另一张撞在同一帧，已跳过`)
     /*
      * 每条提示词都要带上「哪张图是谁」（Reference images: <image1> = ...）。
-     * 只把图塞进工作流、不点名，模型不知道该照哪张的脸 —— 最容易出的错就是
+     * 只把图发过去、不点名，模型不知道该照哪张的脸 —— 最容易出的错就是
      * 两个人的身份互换。所以这句话在这里拼，且下面溯源存的就是拼好的这句：
      * 存原始短句的话，卡片会误判成"提示词被改过、这张图过期了"。
      */
@@ -761,6 +768,31 @@ async function run() {
       const key = `${r.beatId}#${r.frame}`
       sentOf.set(key, [r.prompt.trim(), refClause(rowPicked(r))].filter(Boolean).join(' '))
     }
+    /*
+     * 每一行的落点在**下单之前**算好，跟着这批提示词一起交给队列（`byKey`）。
+     *
+     * 为什么不能等跑完再在这儿算：一张图几十秒，几十张就是十几分钟，那时候这个
+     * 弹窗多半已经被关掉、页面也被切走了。而"该留段首还是段尾""要腾掉哪一格旧的"
+     * 依据的是按下按钮这一刻画面上的素材 —— 那正是用户勾选时看到的样子。
+     */
+    const bindOf = new Map<string, HubKeyframeBind>()
+    for (const r of items) {
+      const key = `${r.beatId}#${r.frame}`
+      const old = existingOf(r)
+      // 正好覆盖原来那张、且它本来就贴边（段首 / 段尾）时，身份留着 ——
+      // 覆盖一张尾帧不该把它悄悄降成普通锚点。其余一律按指定帧写。
+      const keep = old && placementOf(old) !== 'at' ? placementOf(old) : 'at'
+      // 第四参数是**这一行真正发出的提示词**：之后这段文本一改，卡片上就能
+      // 算出"这张图是旧的"，而不会把用户自己润色的词当成改动。
+      bindOf.set(
+        key,
+        images.keyframeBind(r.beatId, keep, keep === 'at' ? r.frame : undefined, sentOf.get(key) ?? r.prompt, {
+          replaceAssetId: old?.id
+        })
+      )
+    }
+    const byKey: Record<string, HubBindItem> = {}
+    for (const [k, v] of bindOf) byKey[k] = v
     const results = await images.generateBatch(
       items.map((r) => {
         const key = `${r.beatId}#${r.frame}`
@@ -770,10 +802,32 @@ async function run() {
           refs: rowRefs(r)
         }
       }),
-      { size: size.value }
+      {
+        size: size.value,
+        task: {
+          label: `批量出图 ${items.length} 张`,
+          byKey,
+          episodeId: String(project.currentId ?? ''),
+          episodeName: project.current?.name ?? '',
+          noWait: true
+        }
+      }
     )
+    /*
+     * 整批都进了队列：立刻收工，界面不再挂着一条几分钟的请求转圈。
+     * 图跑完由后台自己挂到片段上（`hub` store 照 bind 落库），失败的看「运行状态」页。
+     * 没进队列的那条路（远端供应商 / 后端没起）仍旧留在原地逐张写回。
+     */
+    if (results.length && results.every((r) => r.queued)) {
+      const beats = Array.from(new Set(items.map((r) => r.beatId)))
+      message.success(
+        `已排进后台队列：${items.length} 张一次提交，跑完自动挂到片段上。可以关掉这个窗口、切去别的页面，这一跑不会断。`,
+        { duration: 10000 }
+      )
+      emit('done', beats)
+      return
+    }
     let ok = 0
-    let replaced = 0
     let fail = 0
     let firstError = ''
     const okIds: ID[] = []
@@ -786,22 +840,17 @@ async function run() {
       }
       if (!row) continue
       try {
-        // 同一帧只能有一张：先删旧的，再按这一行的帧号写回（与"重新合成"同一套语义）
-        const old = existingOf(row)
-        if (old) {
-          await registry.removeAsset(old.id)
-          replaced += 1
+        const bind = bindOf.get(res.key)
+        const oldId = bind?.replaceAssetId
+        if (oldId) {
+          // 同一帧只能有一张：先删旧的，再按这一行的帧号写回（与"重新合成"同一套语义）
+          await registry.removeAsset(oldId)
         }
-        // 正好覆盖原来那张、且它本来就贴边（段首 / 段尾）时，身份留着 ——
-        // 覆盖一张尾帧不该把它悄悄降成普通锚点。其余一律按指定帧写。
-        const keep = old && placementOf(old) !== 'at' ? placementOf(old) : 'at'
-        // 第五个参数把**这一行真正发出的提示词**带进去：之后这段文本一改，
-        // 卡片上就能算出"这张图是旧的"，而不会把用户自己润色的词当成改动。
         await images.attachBeatKeyframe(
           row.beatId,
           res.blob,
-          keep,
-          keep === 'at' ? row.frame : undefined,
+          bind?.placement ?? 'at',
+          bind?.frameIdx,
           sentOf.get(res.key) ?? row.prompt
         )
         ok += 1
@@ -812,7 +861,7 @@ async function run() {
       }
     }
     const bits = [`${ok} 张已挂到片段`]
-    if (replaced) bits.push(`覆盖了 ${replaced} 张旧的`)
+    if (okIds.length < items.length && !fail) bits.push(`${items.length - okIds.length} 张没出成`)
     if (fail) bits.push(`${fail} 张失败${firstError ? `：${firstError}` : ''}`)
     const text = bits.join('，')
     if (fail) message.error(text, { duration: 9000 })
@@ -885,9 +934,9 @@ onBeforeUnmount(stopTimer)
         <span class="bkd-lb">尺寸</span>
         <n-select v-model:value="size" :options="sizeChoices" filterable tag size="small" style="width: 250px" :disabled="busy" @update:value="setSize" />
       </div>
-      <div class="bkd-field bkd-channel" :title="channelText">
-        <span class="bkd-lb">通道</span>
-        <b>{{ images.usingComfy ? '本地 ComfyUI' : '云端 API' }}</b>
+      <div class="bkd-field bkd-channel" :title="engineText">
+        <span class="bkd-lb">出图</span>
+        <b>{{ engineText }}</b>
       </div>
     </div>
 
@@ -1007,7 +1056,7 @@ onBeforeUnmount(stopTimer)
             @update:value="row.edited = true"
           />
           <!-- 参考图：勾上就是照这个人画。逐行各自选，绝不能一批共用一套 -->
-          <div v-if="refUsable && row.refs.length" class="bkd-refs">
+          <div v-if="row.refs.length" class="bkd-refs">
             <span class="bkd-lb">参考</span>
             <button
               v-for="c in row.refs"

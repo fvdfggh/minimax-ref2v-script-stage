@@ -2,8 +2,21 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { db, kvGet, kvSet, saveOne } from '@/db'
 import { uid, now } from '@/core/id'
-import { chat, chatJson, extractJson, listModels } from '@/core/llm/openai'
+import { hubListModels } from '@/core/backend'
+import {
+  chat,
+  chatJson,
+  chatJsonWith,
+  extractJson,
+  listModels,
+  type ChatOptions,
+  type TextCall
+} from '@/core/llm/openai'
+import { hubTargetFor } from '@/domain/hubJob'
+import type { AnyChatMessage } from '@/core/llm/types'
 import type { Provider } from '@/domain/types'
+import { useHubStore } from './hub'
+import { useProjectStore } from './project'
 
 export const useProviderStore = defineStore('provider', () => {
   /**
@@ -121,7 +134,11 @@ export const useProviderStore = defineStore('provider', () => {
     busy.value = true
     lastError.value = null
     try {
-      return await listModels(p)
+      // 聚合服务（本机回环）一律由后端去连：和真正的调用同一个出口，
+      // 也不会出现"列表直连能拿到、一发请求就被 CORS 挡"的分裂。
+      return hubTargetFor(p.baseUrl, 'chat')
+        ? await hubListModels(p.baseUrl, p.apiKey)
+        : await listModels(p)
     } catch (e) {
       lastError.value = (e as Error).message
       throw e
@@ -130,23 +147,62 @@ export const useProviderStore = defineStore('provider', () => {
     }
   }
 
+  /**
+   * 能不能把这次文本调用挂进后端队列（`server/hubwatch.py`）。
+   *
+   * 只认本机回环上的聚合服务 —— 远端供应商（DeepSeek 之类）返回 null，
+   * 由调用方直连，后端不替远端保管 Key。
+   *
+   * 回环服务**不看队列读没读通**：浏览器直连本机聚合服务这条路本身就该没有，
+   * 读失败时该报错，不能悄悄绕过后端。由调用方决定任务名 —— 运行状态页上
+   * 「写文本」这种标签没人看得懂是哪一步。
+   */
+  function hubCall(p: Provider, label: string): TextCall | null {
+    const target = hubTargetFor(p.baseUrl, 'chat')
+    if (!target) return null
+    const hub = useHubStore()
+    const project = useProjectStore()
+    return async (messages, o: ChatOptions) =>
+      await hub.submitForText(
+        {
+          kind: 'text',
+          hubBase: target.hubBase,
+          path: target.path,
+          projectId: String(project.currentId ?? ''),
+          label,
+          // 和直连时一字不差的那份参数：后端不重新拼，免得两边口径对不上
+          body: {
+            model: p.model,
+            messages,
+            temperature: o.temperature ?? 0.7,
+            top_p: o.top_p,
+            max_tokens: o.max_tokens,
+            seed: o.seed,
+            stop: o.stop,
+            response_format: o.response_format,
+            stream: false
+          }
+        },
+        o.signal
+      )
+  }
+
   /** 统一的 JSON 调用入口 */
   async function callJson<T = any>(
-    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-    options: { temperature?: number; max_tokens?: number } = {}
+    messages: AnyChatMessage[],
+    options: { temperature?: number; max_tokens?: number; label?: string } = {}
   ): Promise<T> {
     const p = resolved()
     if (!p) throw new Error('未配置模型供应商')
     busy.value = true
     lastError.value = null
-    const started = performance.now()
+    const params: ChatOptions = { temperature: options.temperature ?? 0.4, max_tokens: options.max_tokens }
     try {
-      const result = await chatJson<T>(p, messages, {
-        temperature: options.temperature ?? 0.4,
-        max_tokens: options.max_tokens
-      })
+      const call = hubCall(p, options.label ?? '写提示词')
+      const result = call
+        ? await chatJsonWith<T>(call, messages, params)
+        : await chatJson<T>(p, messages, params)
       lastUsage.value = null
-      void started
       return result
     } catch (e) {
       lastError.value = (e as Error).message
@@ -157,19 +213,17 @@ export const useProviderStore = defineStore('provider', () => {
   }
 
   async function callText(
-    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-    options: { temperature?: number; max_tokens?: number } = {}
+    messages: AnyChatMessage[],
+    options: { temperature?: number; max_tokens?: number; label?: string } = {}
   ): Promise<string> {
     const p = resolved()
     if (!p) throw new Error('未配置模型供应商')
-    const started = performance.now()
+    const params: ChatOptions = { temperature: options.temperature ?? 0.6, max_tokens: options.max_tokens }
+    const call = hubCall(p, options.label ?? '写文本')
     try {
-      const { text, usage } = await chat(p, messages, {
-        temperature: options.temperature ?? 0.6,
-        max_tokens: options.max_tokens
-      })
+      if (call) return await call(messages, params)
+      const { text, usage } = await chat(p, messages, params)
       if (usage) lastUsage.value = usage
-      void started
       return text
     } catch (e) {
       lastError.value = (e as Error).message

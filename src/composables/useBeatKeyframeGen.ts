@@ -22,6 +22,7 @@ import { useImageStore } from '@/stores/images'
 import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
 import { PLACEMENT_LABEL, actAsOf, placementOf } from '@/domain/references'
+import type { HubBind, HubGenBindCtx, HubKeyframeBind } from '@/domain/hubJob'
 import type { Asset, ID, KeyframePlacement } from '@/domain/types'
 
 export interface BeatGenCtx {
@@ -146,7 +147,46 @@ export function useBeatKeyframeGen(ctx: BeatGenCtx) {
     return plateAsset.value ? [plateAsset.value.id] : []
   })
 
-  async function onGenerated(blob: Blob, prompt?: string, pickedRefs?: ID[]) {
+  /**
+   * 这一跑的落库意图，交给 ImageGenModal 在真正下单那一刻用最终参数算出来。
+   *
+   * 和 onGenerated 用的是同一份 `images.keyframeBind` + 同样的 replace/draft
+   * 收尾，队列落库与（远端直连时的）本地落库才不会慢慢漂移成两套语义。
+   */
+  function genBind(at: HubGenBindCtx): HubBind | null {
+    const placement = genPlacement.value ?? 'head'
+    const a = genAsset.value
+    const one = images.keyframeBind(
+      ctx.beatId(),
+      placement,
+      placement === 'at' ? genFrameIdx.value : undefined,
+      at.prompt,
+      {
+        actAs: a ? actAsOf(a) : undefined,
+        prompt: a ? images.materialPromptBody(a) : undefined,
+        promptBrief: a?.promptBrief,
+        refAssetIds: at.refIds,
+        replaceAssetId: genReplaceId.value ?? undefined
+      }
+    ) as HubKeyframeBind
+    // 草稿出图后自己要让位：原来这是 onGenerated 里单做的第二步
+    if (a?.draft) one.extraReplaceAssetIds = [a.id]
+    return { one }
+  }
+
+  async function onGenerated(
+    blob: Blob,
+    prompt?: string,
+    pickedRefs?: ID[],
+    queuedApplied = false
+  ) {
+    if (queuedApplied) {
+      // 后台队列已认领这一跑：入库、占位让位、草稿让位都由它做，这里只收尾
+      message.success('已交给后台队列，入库后会自动更新这一格')
+      closeGen()
+      ctx.onDone?.()
+      return
+    }
     const placement = genPlacement.value ?? 'head'
     const asset = genAsset.value
     try {
@@ -191,6 +231,7 @@ export function useBeatKeyframeGen(ctx: BeatGenCtx) {
     openGen,
     openGenForAsset,
     closeGen,
+    genBind,
     onGenerated
   }
 }

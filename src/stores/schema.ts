@@ -16,12 +16,25 @@ import { kvGet, kvSet } from '@/db'
 import { getBackendBase } from '@/core/backend'
 import { comfyProxy } from '@/core/comfy'
 import { DEFAULT_COMFY_URL } from '@/domain/run'
+import { normalizeBaseUrl } from '@/domain/cacheBind'
 import { mergeSchemas, normalizeObjectInfo, normalizeSourceScan } from '@/domain/schema'
 import type { NodeSchema } from '@/domain/schema'
 import { useLocalStore } from './local'
 
 const KV_ONLINE = 'comfyObjectInfo'
 
+/**
+ * 节点表是**按 ComfyUI 服务**算的，不是按剧本台算的。
+ *
+ * 一个人可能同时开着两台（本机 8188 跑老工作流、局域网那台跑新节点），不同集
+ * 连不同服务 —— 两台的节点、枚举候选、显存档位都不一样。只留一份表，
+ * 切到另一台的集就会拿上一台的枚举去套参数：界面上看着是个正常下拉，
+ * 提交过去是个那台机器不存在的选项。
+ *
+ * 所以内存里按地址分桶。**磁盘只持久化最近用过的那一台**：一台的
+ * `/object_info` 归一化后就有 2MB，N 台全塞进 kv 会把后端目录和首读都拖垮，
+ * 而切回旧服务时重拉一次只要一两秒，代价远小于每次进页解析 10MB。
+ */
 export const useSchemaStore = defineStore('schema', () => {
   const online = ref<NodeSchema[]>([])
   const offline = ref<NodeSchema[]>([])
@@ -30,6 +43,8 @@ export const useSchemaStore = defineStore('schema', () => {
   /** 在线那份是什么时候拉的、从哪个地址拉的 —— 用户要能判断它还新不新 */
   const onlineAt = ref(0)
   const onlineBase = ref('')
+  /** 地址 → 这一台的节点表；切换服务时在这里取，取不到才回源 */
+  const byBase = new Map<string, { at: number; nodes: NodeSchema[] }>()
 
   const all = computed(() => mergeSchemas(online.value, offline.value))
 
@@ -48,10 +63,12 @@ export const useSchemaStore = defineStore('schema', () => {
    * 不是原始响应 —— 原始响应塞进 kv 会把后端目录撑大且毫无用处。
    */
   async function fetchOnline(base: string, opts: { cache?: boolean } = {}) {
+    const key = normalizeBaseUrl(base)
+    if (!key) return
     loading.value = true
     error.value = ''
     try {
-      const res = await comfyProxy<unknown>(base, 'GET', '/object_info', undefined, 60)
+      const res = await comfyProxy<unknown>(key, 'GET', '/object_info', undefined, 60)
       if (!res.ok) {
         error.value = `ComfyUI 返回 HTTP ${res.status}`
         return
@@ -63,15 +80,42 @@ export const useSchemaStore = defineStore('schema', () => {
       }
       online.value = list
       onlineAt.value = Date.now()
-      onlineBase.value = base
+      onlineBase.value = key
+      byBase.set(key, { at: onlineAt.value, nodes: list })
       if (opts.cache !== false) {
-        await kvSet(KV_ONLINE, { at: onlineAt.value, base, nodes: list })
+        await kvSet(KV_ONLINE, { at: onlineAt.value, base: key, nodes: list })
       }
     } catch (err) {
       error.value = err instanceof Error ? err.message : String(err)
     } finally {
       loading.value = false
     }
+  }
+
+  /**
+   * 确保「这一台」的节点表在位。切集 / 换服务时调它。
+   *
+   * - 已经在位：什么都不做（同集反复进页不会重拉 2MB）
+   * - 这台之前拉过：直接换指针，不发请求
+   * - 没拉过：**先把旧表清掉再回源**。清掉是因为旧表是另一台服务的，
+   *   留着只会让 `refineParamsWithSchema` 拿错的枚举去套 —— 宁可退化到手写
+   *   规格（前端本来就能用），也别拿 A 的选项喂给 B。
+   */
+  async function ensureFor(base: string) {
+    const key = normalizeBaseUrl(base)
+    if (!key) return
+    if (onlineBase.value === key && online.value.length) return
+    const hit = byBase.get(key)
+    if (hit?.nodes?.length) {
+      online.value = hit.nodes
+      onlineAt.value = hit.at
+      onlineBase.value = key
+      return
+    }
+    online.value = []
+    onlineAt.value = 0
+    onlineBase.value = ''
+    await fetchOnline(key)
   }
 
   /* ------------------------------ 离线 ------------------------------ */
@@ -99,10 +143,15 @@ export const useSchemaStore = defineStore('schema', () => {
       KV_ONLINE,
       null
     )
-    if (cached?.nodes?.length) {
+    if (!cached?.nodes?.length) return
+    const key = normalizeBaseUrl(cached.base ?? '')
+    if (key) byBase.set(key, { at: cached.at ?? 0, nodes: cached.nodes })
+    // 只在当前没有表时才顶上来：切集时 `ensureFor` 会按当前地址决定用哪份，
+    // 这里抢先占位会把另一台的表当成这台的。
+    if (!online.value.length) {
       online.value = cached.nodes
       onlineAt.value = cached.at ?? 0
-      onlineBase.value = cached.base ?? ''
+      onlineBase.value = key
     }
   }
 
@@ -127,6 +176,7 @@ export const useSchemaStore = defineStore('schema', () => {
     load,
     refresh,
     fetchOnline,
+    ensureFor,
     scanOffline
   }
 })

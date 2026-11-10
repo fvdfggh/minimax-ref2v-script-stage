@@ -608,8 +608,11 @@ export function refProblemOf(e: {
   pictureN?: number | null
   refSheet?: RefSheet | null
   type?: string
+  voiceOnly?: boolean
 }): string | null {
   if (e.type && e.type !== 'character') return null
+  // 旁白只有声音，不进画面，也就不需要「组头 + 三视图」
+  if (e.voiceOnly) return null
   const kind = refKindOf(e)
   if (kind === 'compose') return null
   if (kind === 'none') return '还没有参考图：必须是「组头 + 三视图」拼成的一张，缺就先补齐'
@@ -626,4 +629,24 @@ export function refProblemOf(e: {
  */
 export function composableGroupOf(sheet: RefSheet): RefSheetGroup | null {
   return sheet.groups.find((g) => !!g.headId && g.viewIds.length > 0) ?? null
+}
+
+/**
+ * 拼接参考图的备注，一份算法两处共用。
+ *
+ * 本地「确认使用」和后台队列落库都会重拼一次参考图，备注写的是同一条
+ * asset.desc —— 两边各拼一遍，用户就会看到「图换了、说明还是上一版」。
+ */
+export function composeNoteOf(
+  e: { textDesc?: string | null; costumeDesc?: string | null } | null | undefined,
+  sheet: RefSheet
+): string {
+  const parts: string[] = []
+  if (e?.textDesc) parts.push(`基模头：${e.textDesc}`)
+  if (e?.costumeDesc) parts.push(`服装与身形：${e.costumeDesc}`)
+  if (sheet.active?.groupId) {
+    const g = findGroup(sheet, sheet.active.groupId)
+    if (g?.variant) parts.push(`造型变体：${g.variant}`)
+  }
+  return parts.join('。')
 }

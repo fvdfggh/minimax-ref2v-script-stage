@@ -64,15 +64,24 @@ function toParamValue(v: unknown): ParamValue | null {
   return null
 }
 
+/** 候选列表只认标量，复合结构（DYNAMICCOMBO 的分支对象）留给专用面板处理 */
+function toStringList(list: unknown[]): string[] {
+  const out: string[] = []
+  for (const x of list) {
+    if (typeof x !== 'string' && typeof x !== 'number') continue
+    const s = String(x)
+    if (!out.includes(s)) out.push(s)
+  }
+  return out
+}
+
 function normalizeOne(name: string, raw: RawInput, section: 'required' | 'optional'): ParamSpec | null {
   if (!Array.isArray(raw)) return null
   const [typeOrList, opts = {}] = raw as [unknown, Record<string, unknown>]
 
   // 候选数组直接当枚举（ComfyUI 的 COMBO 就这么表示）
   if (Array.isArray(typeOrList)) {
-    const options = typeOrList
-      .map((x) => (typeof x === 'string' || typeof x === 'number' ? String(x) : null))
-      .filter((x): x is string => x !== null)
+    const options = toStringList(typeOrList)
     if (!options.length) return null
     const def = toParamValue(opts.default) ?? options[0]
     return {
@@ -82,6 +91,22 @@ function normalizeOne(name: string, raw: RawInput, section: 'required' | 'option
       default: def,
       options,
       hint: typeof opts.tooltip === 'string' ? opts.tooltip : ''
+    }
+  }
+
+  // 新式 COMBO：`["COMBO", { options: [...] }]`（2026 版节点把候选挪进了配置，
+  // 类型名只剩 "COMBO" 这个壳）。不认这一条，模型/卡号这类下拉就只剩空列表。
+  if (String(typeOrList).toUpperCase() === 'COMBO' && Array.isArray(opts.options)) {
+    const options = toStringList(opts.options as unknown[])
+    if (options.length) {
+      return {
+        key: name,
+        label: name,
+        kind: 'enum',
+        default: toParamValue(opts.default) ?? options[0],
+        options,
+        hint: typeof opts.tooltip === 'string' ? opts.tooltip : ''
+      }
     }
   }
 
@@ -204,4 +229,51 @@ export function mergeSchemas(online: NodeSchema[], offline: NodeSchema[]): NodeS
   for (const n of offline) map.set(n.type, n)
   for (const n of online) map.set(n.type, n)
   return [...map.values()].sort((a, b) => a.type.localeCompare(b.type))
+}
+
+/* ------------------------------------------------------------------ *
+ * 用节点定义修正「从 API 工作流推断出来的参数」
+ * ------------------------------------------------------------------ */
+
+/**
+ * 把 ComfyUI 报的节点定义贴到参数规格上。
+ *
+ * 为什么需要：控制台的参数表是从**导入的 API 工作流**反推的，而 API format
+ * 里一个 Combo 输入只剩**当前值**（`"sampler_name": "euler"`），反推只能得到
+ * 「这是个字符串」—— 于是采样器、调度器、任务类型全渲染成自由输入框，
+ * 用户既看不到合法取值，也没法确认自己拼的字符串对不对。
+ *
+ * `/object_info` 给出的才是权威清单（ComfyUI 里 45 个采样器、11 个调度器都在上面），
+ * 所以这里让定义**覆盖**推断结果：枚举候选、数值上下限、提示文案都以节点定义为准。
+ *
+ * 唯一的例外是手写规格已经写死的东西：放大节点那套三/四模式联动不靠 schema
+ * （它的 `mode` 是 DYNAMICCOMBO，object_info 里根本没有扁平候选），所以只在
+ * 「定义确实给了候选」时才改 kind，绝不把已写死的枚举清空。
+ */
+export function refineParamsWithSchema(params: ParamSpec[], node: NodeSchema | null): ParamSpec[] {
+  if (!node || !node.params.length) return params
+  const byKey = new Map(node.params.map((p) => [p.key, p]))
+  return params.map((spec) => {
+    const s = byKey.get(spec.key)
+    if (!s) return spec
+    const out: ParamSpec = { ...spec }
+
+    if (s.kind === 'enum' && s.options?.length) {
+      // 定义给了候选 → 一律是选择器（这正是用户要的「能选」）
+      out.kind = 'enum'
+      out.options = s.options
+    } else if (spec.kind === 'text' || spec.kind === 'enum') {
+      // 定义说是布尔/数字就按它走；反过来不认 —— 手写规格更懂这个节点的语义
+      if (s.kind === 'bool' || s.kind === 'int' || s.kind === 'float') out.kind = s.kind
+    }
+
+    if (s.kind === 'int' || s.kind === 'float') {
+      for (const k of ['min', 'max', 'step'] as const) {
+        const v = s[k]
+        if (typeof v === 'number' && Number.isFinite(v)) out[k] = v
+      }
+    }
+    if (!out.hint && s.hint) out.hint = s.hint
+    return out
+  })
 }

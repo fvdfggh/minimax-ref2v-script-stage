@@ -1,7 +1,30 @@
 ﻿<script setup lang="ts">
+import { watch } from 'vue'
 import { NConfigProvider, NDialogProvider, NMessageProvider, zhCN, dateZhCN } from 'naive-ui'
 import type { GlobalThemeOverrides } from 'naive-ui'
 import RunStatusDock from '@/components/run/RunStatusDock.vue'
+import GlobalBusy from '@/components/common/GlobalBusy.vue'
+import { useAuthStore } from '@/stores/auth'
+import { useHubStore } from '@/stores/hub'
+import { routeCacheKey, shouldCacheRoute } from '@/composables/keepAliveView'
+
+/*
+ * 聚合模型队列：登录之后就开始读。
+ *
+ * 挂在这里而不是某个页面，因为它管的是「后台在不在干活」：出图下单之后用户
+ * 立刻切页、关掉弹窗，产物落地的那一刻得有人把它登记进素材库 —— 那个「有人」
+ * 就是这个 store 的轮询，不能跟着哪个组件一起被卸载。
+ * 未登录不读：必然 401，还会把「队列不可用」的错误显示出来。
+ */
+const auth = useAuthStore()
+const hub = useHubStore()
+watch(
+  () => auth.isLoggedIn,
+  (yes) => {
+    if (yes) void hub.load()
+  },
+  { immediate: true }
+)
 
 /*
  * 关于 template 根节点上的 class="app-root"：
@@ -103,12 +126,40 @@ const themeOverrides: GlobalThemeOverrides = {
   >
     <n-message-provider>
       <n-dialog-provider>
-        <router-view />
+        <!--
+          视图保活：从运行台切回剧本台，不再把整个工作台连根卸载重建。
+          阶段 tab、展开的面板、弹窗、滚动位置、没提交的草稿、选中的任务详情
+          都留在实例里 —— 上一版只记了「地址 + 阶段」，那些内容还是会被销毁。
+
+          key 只认路由名，连集 id 都不带：运行台 ?view= 是页内切换；而工作台
+          各阶段组件读的是全局 project.current，按集各存一份实例会让失活那份
+          把草稿写到当前集上。换集沿用同一实例重新读数据，详见 keepAliveView.ts。
+
+          登录页走 v-if 那条不缓存的分支，切过去时 KeepAlive 自身被卸载，
+          顺手清空所有缓存实例 —— 登出之后不会留下上一个账号的页面内容。
+          代价与配套见 composables/keepAliveView.ts：onUnmounted 不再触发，
+          各视图的定时器 / 后端订阅 / 路由身份都改成按激活态启停。
+        -->
+        <router-view v-slot="{ Component, route }">
+          <component
+            :is="Component"
+            v-if="!shouldCacheRoute(route)"
+            :key="routeCacheKey(route)"
+          />
+          <keep-alive v-else :max="12">
+            <component :is="Component" :key="routeCacheKey(route)" />
+          </keep-alive>
+        </router-view>
         <!--
           全局运行状态浮窗：挂在路由之外，所以切页面也跟着走。
           它内部按路由自己决定显不显示（登录页和运行页不显示）。
         -->
         <RunStatusDock />
+        <!--
+          全局加载遮罩：和上面同一个理由挂在路由之外 —— 交付页在等异步字段、
+          别处在跑模型的时候，切到哪个 tab 都该继续挡着，而不是切走就漏了。
+        -->
+        <GlobalBusy />
       </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>

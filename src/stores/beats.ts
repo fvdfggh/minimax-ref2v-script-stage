@@ -72,11 +72,19 @@ export const useBeatStore = defineStore('beats', () => {
     const normalized = normalizeOrders(
       list.map((b) => normalizeBeat(invalidateTranslations(prevById.get(b.id), b)))
     )
-    await saveMany(db.beats, normalized)
-    const ids = new Set(normalized.map((b) => b.id))
-    const removed = beats.value.filter((b) => !ids.has(b.id)).map((b) => b.id)
-    if (removed.length) await db.beats.bulkDelete(removed)
+    // ★ 乐观更新：先改响应式状态（输入框立刻有反馈），再后台保存。
+    //   原来 await saveMany 在前，后端一慢打字就没反应。
     beats.value = normalized
+    try {
+      await saveMany(db.beats, normalized)
+      const ids = new Set(normalized.map((b) => b.id))
+      const removed = prevById.size - normalized.length
+        ? [...prevById.keys()].filter((id) => !ids.has(id))
+        : []
+      if (removed.length) await db.beats.bulkDelete(removed)
+    } catch (e) {
+      console.error('[beats] persist 保存失败（状态已乐观更新）', e)
+    }
     return normalized
   }
 
@@ -95,7 +103,12 @@ function asBool(v: unknown): boolean | undefined {
 
   /* ---------------------- 阶段一：拆解结果入库 ---------------------- */
 
-  async function replaceAll(projectId: ID, drafts: Stage1Beat[]) {
+  async function replaceAll(
+    projectId: ID,
+    drafts: Stage1Beat[],
+    /** 按段拆解时每拍来自哪一条 StoryBlock；整篇拆解不传 */
+    blockIds?: Array<ID | undefined>
+  ) {
     await db.beats.where('projectId').equals(projectId).delete()
     const list = drafts.map((d, i) =>
       newBeat(projectId, {
@@ -103,8 +116,10 @@ function asBool(v: unknown): boolean | undefined {
         kind: normalizeKind(d.kind),
         title: d.title,
         dialogue: d.kind === 'dialogue' ? (d.dialogue ?? '').trim() : undefined,
+        voiceMode: d.voice === 'voiceover' || d.voice === 'inner' ? d.voice : undefined,
         entities: [],
         transitionIn: asBool(d.transition),
+        storyBlockId: blockIds?.[i],
         enriched: false
       })
     )
@@ -113,7 +128,12 @@ function asBool(v: unknown): boolean | undefined {
     return beats.value
   }
 
-  async function appendDrafts(projectId: ID, drafts: Stage1Beat[], atIndex?: number) {
+  async function appendDrafts(
+    projectId: ID,
+    drafts: Stage1Beat[],
+    atIndex?: number,
+    blockIds?: Array<ID | undefined>
+  ) {
     const start = atIndex ?? beats.value.length
     const list = drafts.map((d, i) =>
       newBeat(projectId, {
@@ -121,8 +141,10 @@ function asBool(v: unknown): boolean | undefined {
         kind: normalizeKind(d.kind),
         title: d.title,
         dialogue: d.kind === 'dialogue' ? (d.dialogue ?? '').trim() : undefined,
+        voiceMode: d.voice === 'voiceover' || d.voice === 'inner' ? d.voice : undefined,
         entities: [],
         transitionIn: asBool(d.transition),
+        storyBlockId: blockIds?.[i],
         enriched: false
       })
     )

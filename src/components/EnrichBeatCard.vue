@@ -62,8 +62,15 @@ import {
   strengthOf,
   suggestPlacement
 } from '@/domain/references'
-import { AUTO_KINDS } from '@/domain/types'
-import type { Asset, AssetActAs, Beat, Entity, ID, ProjectSettings } from '@/domain/types'
+import { AUTO_KINDS, isVoiceOnly } from '@/domain/types'
+import type { Asset, AssetActAs, Beat, Entity, ID, ProjectSettings, VoiceMode } from '@/domain/types'
+import {
+  VOICE_MODES,
+  VOICE_MODE_HINT,
+  VOICE_MODE_LABEL,
+  isOffScreenVoice,
+  voiceModeOf
+} from '@/domain/voiceMode'
 import AiWrite from '@/components/common/AiWrite.vue'
 import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
@@ -71,20 +78,17 @@ import type { BeatWriteField } from '@/core/llm/assist'
 import { useAudioPlayback } from '@/composables/useAudioPlayback'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
-import { voiceSpeak } from '@/core/voice'
-import {
-  VOICEOVER_LABEL,
-  hasVoiceover,
-  isVoiceover,
-  timelineVoiceOf,
-  voiceSlotOf,
-  voiceoverCheck
-} from '@/domain/voiceover'
+import { VOICEOVER_LABEL, hasVoiceover, timelineVoiceOf, voiceSlotOf, voiceoverCheck } from '@/domain/voiceover'
 import { speechStyleSummary } from '@/domain/voiceStyle'
-import { secondsLabel, speechFitOf, speechFramePatch } from '@/domain/audioFrames'
+import { secondsLabel, speechFitOf } from '@/domain/audioFrames'
 import { keyframeDrift } from '@/domain/keyframeDrift'
 import { useImageStore } from '@/stores/images'
+import { useHubStore } from '@/stores/hub'
 import StrengthPopover from '@/components/common/StrengthPopover.vue'
+import CameraTemplatePicker from '@/components/common/CameraTemplatePicker.vue'
+import type { CameraTemplate } from '@/data/cameraTemplates'
+import ActionTemplatePicker from '@/components/common/ActionTemplatePicker.vue'
+import type { ActionTemplate } from '@/data/actionTemplates'
 import PickTiles from '@/components/common/PickTiles.vue'
 import ImageGenModal from '@/components/ImageGenModal.vue'
 import SlotConfigDialog, { type SlotConfig } from '@/components/SlotConfigDialog.vue'
@@ -125,6 +129,7 @@ const registry = useRegistryStore()
 const images = useImageStore()
 const pipeline = usePipelineStore()
 const provider = useProviderStore()
+const hub = useHubStore()
 /** 合成动作与页面顶部「批量出图 / 批量合成」共用同一份（见 useSlotBatch） */
 const slotBatch = useSlotBatch()
 /** 兜底路（这一格配音被删掉）也要有念法：现写一条，不落库 */
@@ -132,6 +137,13 @@ const speechStyle = useSpeechStyle()
 
 const b = computed(() => props.beat)
 const isAuto = computed(() => AUTO_KINDS.includes(b.value.kind))
+/*
+ * 这一段的图在后台队列里排到哪儿了 —— 卡片角上那一句。
+ *
+ * 全屏遮罩已经不再为出图而锁（切页面不该被挡住），代价是"点了按钮没反应"的
+ * 错觉，所以每段自己得有个交代。数据来自后端队列，不在前端猜。
+ */
+const queuePhase = computed(() => hub.phaseForBeat(b.value.id))
 const frames = computed(() => beatFrames(b.value, props.settings))
 const seconds = computed(() => secondsFromFrames(frames.value, props.settings.fps))
 
@@ -201,7 +213,7 @@ const framesTip = computed(
     `帧数：${frames.value} 帧 ≈ ${seconds.value.toFixed(2)}s（${props.settings.fps}fps）` +
     `${b.value.manualFrames ? ' · 手动设定' : ' · 自动推算'}；改完按回车或点空白处生效`
 )
-const issue = computed(() => beatIssueLabel(b.value))
+const issue = computed(() => beatIssueLabel(b.value, props.entityById))
 const kindColor = computed(() => BEAT_KIND_COLOR[b.value.kind] ?? '#6b7280')
 
 const stateLabel = computed(() => {
@@ -236,9 +248,10 @@ function tileOf(e: Entity) {
   return {
     id: e.id,
     name: e.name,
-    sub: e.subjectN != null ? `S${e.subjectN}` : '',
+    // 旁白没有 <Subject N>，用「旁白」占住编号的位置，别让它显示成空白
+    sub: e.voiceOnly ? '旁白' : e.subjectN != null ? `S${e.subjectN}` : '',
     img: img ? registry.assetUrl(img) : null,
-    badge: e.pictureN != null ? `P${e.pictureN}` : undefined
+    badge: e.voiceOnly ? '声' : e.pictureN != null ? `P${e.pictureN}` : undefined
   }
 }
 
@@ -260,7 +273,8 @@ const curEntities = computed(() => draftEntities.value ?? b.value.entities ?? []
 const subjectTiles = computed(() =>
   curEntities.value
     .map((id) => props.entityById.get(id))
-    .filter((e): e is Entity => !!e)
+    // 旁白不占「主体」：它只在说话人里出现
+    .filter((e): e is Entity => !!e && !isVoiceOnly(e))
     .map(tileOf)
 )
 
@@ -279,7 +293,7 @@ const speakerTiles = computed(() => {
 /** 聚焦主体图块：单选；空 = 跟随自动推断（台词段跟说话人，其余跟画面主体） */
 const focusTiles = computed(() => {
   const e = b.value.focusEntityId ? props.entityById.get(b.value.focusEntityId) : undefined
-  return e ? [tileOf(e)] : []
+  return e && !isVoiceOnly(e) ? [tileOf(e)] : []
 })
 
 /** 候选：场景 / 主体 / 说话人 / 聚焦各一份，图都取实体自己的参考图（面板里也能看出是谁） */
@@ -292,7 +306,7 @@ const scenePickOptions = computed(() =>
 const entityPickOptions = computed(() =>
   props.entityOptions
     .map((o) => props.entityById.get(o.value))
-    .filter((e): e is Entity => !!e)
+    .filter((e): e is Entity => !!e && !isVoiceOnly(e))
     .map(tileOf)
 )
 const speakerPickOptions = computed(() =>
@@ -315,7 +329,7 @@ const subjectChips = computed(() =>
 
 /** 聚焦主体：没显式选时系统会回退（台词→说话人，其余→画面主体），要说明白 */
 const focusText = computed(() => {
-  const id = resolveSubjectId(b.value)
+  const id = resolveSubjectId(b.value, props.entityById)
   const e = id ? props.entityById.get(id) : undefined
   if (!e) return null
   return b.value.focusEntityId ? e.name : `${e.name}（自动）`
@@ -326,9 +340,23 @@ const focusPickOptions = computed(() => {
   if (b.value.sceneId && !ids.includes(b.value.sceneId)) ids.unshift(b.value.sceneId)
   return ids
     .map((id) => props.entityById.get(id))
-    .filter((e): e is Entity => !!e)
+    .filter((e): e is Entity => !!e && !isVoiceOnly(e))
     .map(tileOf)
 })
+
+/** 台词说话人是旁白：要解释为什么不带主体编号、也不进画面 */
+const speakerIsVoiceOnly = computed(() => {
+  const e = b.value.speakerId ? props.entityById.get(b.value.speakerId) : undefined
+  return !!e && isVoiceOnly(e)
+})
+
+/** 台词方式：对白 / 画外音 / 内心话。旁白（只有声音的主体）不参与，走音频关键帧 */
+const voiceMode = computed(() => voiceModeOf(b.value))
+const isOffScreen = computed(() => isOffScreenVoice(b.value))
+
+function setVoiceMode(m: VoiceMode) {
+  patch({ voiceMode: m === 'spoken' ? undefined : m })
+}
 
 const refSum = computed(() => beatRefSummary(b.value, props.entityById, registry.assets))
 
@@ -600,11 +628,6 @@ async function makeVoiceover() {
    */
   const slot = slotDrafts.value.find((a) => a.media === 'audio' && actAsOf(a) === 'keyframe')
   if (slot) {
-    if (hasVoiceoverNow.value) {
-      for (const old of registry.materialsFor(b.value.id).filter(isVoiceover)) {
-        await registry.removeAsset(old.id)
-      }
-    }
     await synthSlot(slot)
     return
   }
@@ -624,30 +647,32 @@ async function makeVoiceover() {
         style = ''
       }
     }
-    const blob = await voiceSpeak(t.voiceId, t.text, style)
-    for (const old of registry.materialsFor(b.value.id).filter(isVoiceover)) {
-      await registry.removeAsset(old.id)
-    }
-    const file = new File([blob], `voice_${t.voiceId}.wav`, { type: 'audio/wav' })
-    const asset = await registry.addBeatAsset(b.value.projectId, b.value.id, file, {
-      kind: 'material',
+    /*
+     * 交给同一个 speak：能不能进队列、落哪一帧、旧的机器配音怎么让位、段长怎么改，
+     * 都和「保存并配音」/「批量合成」走同一份。
+     *
+     * 原来这里在下单前先把这一段所有 isVoiceover 素材删干净 —— 交给队列之后不能这么办：
+     * 音频还在几分钟后才回来，先删会让这一段静静静音好几分钟，且删得包括用户自己
+     * 传进来的音频。现在只由落库那一步按 `voice_` 前缀换掉机器合成的那一条。
+     */
+    const out = await slotBatch.speak({
+      beat: b.value,
+      voiceId: t.voiceId,
+      text: t.text,
+      style,
       frameIdx: 0,
       label: VOICEOVER_LABEL
     })
-    /*
-     * 帧长交给这句配音来定（speechFramePatch 里有分寸）：
-     * 没手动调过就完全按音频来；手调过只补不足的，不擅自砍掉留白。
-     */
-    const fit = speechFitOf(b.value, registry.assets, props.settings)
-    const framePatch = speechFramePatch(b.value, fit)
-    if (framePatch) emit('patch', b.value.id, framePatch)
-    const sec = secondsLabel(asset.durationSec)
-    const how = !framePatch
-      ? `当前 ${frames.value} 帧够用`
-      : framePatch.estFrames > (fit?.current ?? 0)
-        ? `本段延长到 ${framePatch.estFrames} 帧`
-        : `本段收紧到 ${framePatch.estFrames} 帧`
-    message.success(`「${t.speaker.name}」的台词已合成（${sec || '时长未知'}），${how}`)
+    if (out.queued) {
+      message.info(`已排进后台队列：「${t.speaker.name}」这句台词配完会自动挂回这一段，可以切页面。`)
+    } else if (out.asset) {
+      /*
+       * 帧长交给这句配音来定（speechFramePatch 里有分寸，已经在落库那一步做过）：
+       * 没手动调过就完全按音频来；手调过只补不足的，不擅自砍掉留白。
+       */
+      const sec = secondsLabel(out.asset.durationSec)
+      message.success(`「${t.speaker.name}」的台词已合成（${sec || '时长未知'}）`)
+    }
     emit('changed')
   } catch (e) {
     message.error(e instanceof Error ? e.message : '配音失败')
@@ -767,16 +792,22 @@ async function onSlotSubmit(cfg: SlotConfig, andRun: boolean): Promise<void> {
 }
 
 /**
- * 按一格的配置合成语音，合成成功后占位换成真素材。
+ * 按一格的配置合成语音。
  *
- * 真正的动作在 useSlotBatch.synthOne —— 页面顶部的「批量合成」走的是同一份，
+ * 真正的动作在 useSlotBatch.speak —— 页面顶部的「批量合成」走的是同一份，
  * 否则"卡片上合成"和"批量合成"在落帧、改段长、删占位上迟早不一致。
+ * 进队列时这里拿不到素材：跑完由队列落库，卡片上那一格先显示「排队中 / 正在生成」。
  */
 async function synthSlot(slot: Asset): Promise<void> {
   voicing.value = true
   try {
-    const asset = await slotBatch.synthOne(slot, b.value)
-    message.success(`「${props.entityById.get(slot.voiceSpeakerId ?? '')?.name ?? '语音'}」已合成（${secondsLabel(asset.durationSec) || '时长未知'}）`)
+    const out = await slotBatch.synthOne(slot, b.value)
+    const who = props.entityById.get(slot.voiceSpeakerId ?? '')?.name ?? '语音'
+    if (out.queued) message.info(`「${who}」已排进后台队列，配完自动挂回这一段（切页面不会断）`)
+    else
+      message.success(
+        `「${who}」已合成（${out.asset ? secondsLabel(out.asset.durationSec) || '时长未知' : '时长未知'}）`
+      )
     emit('changed')
   } catch (e) {
     message.error(e instanceof Error ? e.message : '合成失败')
@@ -819,7 +850,7 @@ async function setSlotFrame(slot: Asset, v: number | null): Promise<void> {
  * 提示词取这一格自己写的那句；出完图草稿自己让位成真素材。
  */
 const kfList = computed(() => keyframesOf(registry.assets, b.value.id))
-const { genPlacement, genBaseUrl, genPrompt, genDefaultRefs, openGenForAsset, closeGen, onGenerated } =
+const { genPlacement, genBaseUrl, genPrompt, genDefaultRefs, openGenForAsset, closeGen, genBind, onGenerated } =
   useBeatKeyframeGen({
     beatId: () => b.value.id,
     keyframes: () => kfList.value,
@@ -1288,6 +1319,33 @@ function touch() {
   timer = setTimeout(flush, 600)
 }
 
+/* -------------------- 两个模板库：摄像机管镜头，图片管动作 -------------------- */
+
+const showCameraTemplates = ref(false)
+const showActionTemplates = ref(false)
+
+/**
+ * 选中的模板正文进镜头描述草稿，走同一套防抖落库（不直接写 store）。
+ * 库里每条都是「只写景别 + 角度 + 运镜」的一句通用指令，不含具体人物、
+ * 场景、动作或台词，所以填进去不需要再改，也不会覆盖这一段的剧情信息。
+ */
+function onPickCameraTemplate(t: CameraTemplate) {
+  dDirection.value = t.p
+  touch()
+  message.success(`已填入「${t.t}」，可继续编辑`, { duration: 2600 })
+}
+
+/**
+ * 另一颗图标开的是**动作分镜库**，写的是画面里的人怎么动：招式、发力、
+ * 接触、受击、收势。和镜头库是两份独立数据，互不覆盖 —— 一份填 direction，
+ * 一份填 visualDesc，选中后都只是改本地草稿，由同一个 flush 落库。
+ */
+function onPickActionTemplate(t: ActionTemplate) {
+  dVisual.value = t.p
+  touch()
+  message.success(`已填入「${t.t}」，可继续编辑`, { duration: 2600 })
+}
+
 /* ------------------------------ 单点 AI ------------------------------ */
 
 /**
@@ -1320,7 +1378,7 @@ const aiCast = computed(() => {
 })
 
 const AI_PRESETS: Record<BeatWriteField, string[]> = {
-  direction: ['换个更近的景别', '固定机位，不要运动', '手持跟拍，带一点晃'],
+  direction: ['固定机位，不要运动', '换个更近的景别', '手持跟拍，带一点晃'],
   visualDesc: ['别写动作，只写表情和视线', '补上环境里的具体物件', '台词拍：只写说话那一瞬间']
 }
 
@@ -1337,6 +1395,7 @@ async function aiWrite(field: BeatWriteField, brief: string) {
         title: b.value.title,
         kind: b.value.kind,
         dialogue: b.value.dialogue,
+        voiceMode: b.value.voiceMode,
         frames: frames.value,
         fps: props.settings.fps,
         current: field === 'direction' ? dDirection.value : dVisual.value
@@ -1346,7 +1405,8 @@ async function aiWrite(field: BeatWriteField, brief: string) {
       prevTitle: props.prevTitle,
       nextTitle: props.nextTitle,
       requirement: brief || undefined,
-      language: props.settings.workLanguage
+      // 细节填充固定产中文底稿，不跟随 workLanguage（英文由④本地化产生）
+      language: 'zh'
     })
     // 写本地草稿再 flush：store 那一路有防抖，直接 emit 会被下一拍的回声盖掉
     if (field === 'direction') dDirection.value = text
@@ -1484,7 +1544,7 @@ function setEnriched(v: boolean) {
       <label
         v-if="pickable"
         class="ebc-pick"
-        :title="picked ? '取消勾选' : '勾上：批量出图时给这一段出关键帧'"
+        :title="picked ? '取消勾选' : '勾上：只对这一些片段做 AI 填充 / 出图'"
         @click.stop
       >
         <input
@@ -1506,8 +1566,21 @@ function setEnriched(v: boolean) {
       >
         拆 {{ splitPiece.index }}/{{ splitPiece.total }}
       </n-tag>
+      <!-- 站位组：连续且没有站位变化的片段共用一个组号（细节填充页「判定站位」写入） -->
+      <n-tag
+        v-if="beat.blockingGroup != null"
+        size="tiny"
+        type="success"
+        :bordered="false"
+        :title="`站位组 ${beat.blockingGroup}${beat.blockingLabel ? ` · ${beat.blockingLabel}` : ''}：和相邻拍相比人物站位没有变化`"
+      >
+        站位{{ beat.blockingGroup }}
+      </n-tag>
       <span class="ebc-title">{{ beat.title || '（未命名）' }}</span>
       <n-tag v-if="isAuto" size="tiny" :bordered="false">自动</n-tag>
+      <n-tag v-if="queuePhase" size="tiny" type="info" :bordered="false" class="ebc-queue">
+        {{ queuePhase }}
+      </n-tag>
       <!--
         帧数就地改：这段够不够长，在细节填充里就能判断，为它切去拆解 / 详情改一趟不值当。
         平时长得跟原来那串「128f · 4.27s」一样，指上去才现边框；紧凑态只读。
@@ -1570,6 +1643,9 @@ function setEnriched(v: boolean) {
       <span v-if="beat.kind === 'dialogue'" class="ebc-quote-t compact">
         「{{ beat.dialogue || '（无台词）' }}」
         <b v-if="speakerName">— {{ speakerName }}</b>
+        <em v-if="isOffScreen" class="ebc-vo-badge" :title="VOICE_MODE_HINT[voiceMode]">
+          {{ VOICE_MODE_LABEL[voiceMode] }}
+        </em>
       </span>
       <span class="ebc-kv" :class="{ warn: !sceneName }">
         <i>场景</i>{{ sceneName ?? '未指定' }}
@@ -1596,6 +1672,27 @@ function setEnriched(v: boolean) {
         <span class="ebc-quote-t">「{{ beat.dialogue || '（无台词）' }}」</span>
         <span v-if="speakerName" class="ebc-quote-s">— {{ speakerName }}</span>
         <span v-else class="ebc-quote-s warn">还没选说话人</span>
+        <!--
+          台词方式：旁白（只有声音的主体）不在这里选 —— 它不进画面、不占编号，
+          声音由音频关键帧提供；H3 的 says 句式只给画面里的角色用。
+        -->
+        <span v-if="speakerIsVoiceOnly" class="ebc-vo-note">旁白走音频关键帧，不写 H3 台词</span>
+        <span v-else class="ebc-vo-modes">
+          <button
+            v-for="m in VOICE_MODES"
+            :key="m"
+            type="button"
+            :class="{ on: voiceMode === m }"
+            :title="VOICE_MODE_HINT[m]"
+            @click="setVoiceMode(m)"
+          >
+            {{ VOICE_MODE_LABEL[m] }}
+          </button>
+        </span>
+      </div>
+      <div v-if="beat.kind === 'dialogue' && isOffScreen" class="ebc-hint ebc-vo-hint">
+        H3 写法：says in an off-screen voiceover: &lt;d&gt;…&lt;/d&gt;<template v-if="voiceMode === 'inner'">
+          · while …'s lips remain completely closed</template>
       </div>
 
       <div class="ebc-grid" :class="beat.kind === 'dialogue' ? 'n4' : 'n3'">
@@ -1665,6 +1762,9 @@ function setEnriched(v: boolean) {
             @swap="swapPicture"
             @preview="previewPicture"
           />
+          <div v-if="speakerIsVoiceOnly" class="ebc-hint">
+            旁白只出声、不进画面：不占 &lt;Subject N&gt;，这一拍按场景与其他主体来写。
+          </div>
         </div>
 
         <div class="ebc-f" data-ef="focus">
@@ -1697,29 +1797,37 @@ function setEnriched(v: boolean) {
             这两个框没有标签：一个摄像机、一个图片，图标自己就把"写机位还是写画面"
             说完了，再压一行「镜头描述（英文）」纯属重复 —— 卡片本来就窄，
             两行标签占掉的高度够多写一行的。英文这件事交给占位文案和 title。
+            两颗图标都是按钮：摄像机开镜头模板库，图片开动作分镜模板库。
           -->
           <n-input
             class="ebc-in"
             size="small"
             :value="dDirection"
-            title="镜头描述（英文）：景别 / 机位 / 运镜"
-            placeholder="medium shot, slow push in"
+            title="镜头描述（英文）：景别 / 机位，需要时才加运镜"
+            placeholder="medium shot, eye level"
             :input-props="{ onKeydown: onDirectionKey }"
             @update:value="(v: string) => { dDirection = v; touch() }"
             @blur="flush"
           >
             <template #prefix>
-              <span class="ebc-in-ico">
+              <!-- 这颗摄像机不只是装饰：点它开通用镜头库，可模糊搜索 -->
+              <button
+                type="button"
+                class="ebc-in-ico ebc-in-ico-btn"
+                title="打开镜头模板库（通用运镜 · 可模糊搜索）"
+                aria-label="打开镜头模板库"
+                @click.stop="showCameraTemplates = true"
+              >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="m22 8-6 4 6 4V8Z" />
                   <rect width="14" height="12" x="2" y="6" rx="2" ry="2" />
                 </svg>
-              </span>
+              </button>
             </template>
             <template #suffix>
               <AiWrite
                 title="镜头描述"
-                hint="只写景别 + 角度 + 一个运镜，不碰动作和台词。"
+                hint="只写景别 + 角度，默认固定机位；不碰动作和台词。"
                 :presets="AI_PRESETS.direction"
                 :busy="aiBusy === 'direction'"
                 :disabled="!provider.ready || (!!aiBusy && aiBusy !== 'direction')"
@@ -1744,13 +1852,20 @@ function setEnriched(v: boolean) {
             @blur="flush"
           >
             <template #prefix>
-              <span class="ebc-in-ico">
+              <!-- 这颗图片图标同样不只是装饰：点它开动作分镜库（招式 / 攻防，可模糊搜索） -->
+              <button
+                type="button"
+                class="ebc-in-ico ebc-in-ico-btn"
+                title="打开动作分镜模板库（通用招式 · 可模糊搜索）"
+                aria-label="打开动作分镜模板库"
+                @click.stop="showActionTemplates = true"
+              >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
                   <circle cx="9" cy="9" r="2" />
                   <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
                 </svg>
-              </span>
+              </button>
             </template>
             <template #suffix>
               <AiWrite
@@ -2245,6 +2360,8 @@ function setEnriched(v: boolean) {
       :refs="images.refCandidatesFor(beat.id)"
       :default-picked="genDefaultRefs"
       default-size="1280x720"
+      :task-bind="genBind"
+      task-label="关键帧"
       @done="onGenerated"
       @update:show="(v: boolean) => { if (!v) closeGen() }"
     />
@@ -2259,6 +2376,19 @@ function setEnriched(v: boolean) {
       :entity-by-id="entityById"
       :frames="frames"
       @submit="onSlotSubmit"
+    />
+
+    <!-- 镜头模板库：由卡片里的摄像机小图标唤起，选中后回填镜头描述 -->
+    <CameraTemplatePicker
+      v-model:show="showCameraTemplates"
+      title="挑一句运镜 / 一个机位"
+      @pick="onPickCameraTemplate"
+    />
+    <!-- 动作分镜模板库：由画面描述前那颗图片图标唤起，选中后回填画面描述 -->
+    <ActionTemplatePicker
+      v-model:show="showActionTemplates"
+      title="挑一拍招式 / 一个动作"
+      @pick="onPickActionTemplate"
     />
   </article>
 </template>
@@ -2322,6 +2452,19 @@ function setEnriched(v: boolean) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ebc-queue {
+  flex: 0 0 auto;
+  animation: ebc-queue-blink 2.4s ease-in-out infinite;
+}
+@keyframes ebc-queue-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
 }
 .ebc-dur {
   margin-left: auto;
@@ -2560,6 +2703,56 @@ function setEnriched(v: boolean) {
   color: var(--err);
 }
 
+/* 台词方式：三颗小胶囊，选中才上色；不抢台词的视觉重心 */
+.ebc-vo-modes {
+  display: inline-flex;
+  gap: 1px;
+  margin-left: auto;
+  padding: 1px;
+  background: var(--panel, rgba(0, 0, 0, 0.04));
+  border-radius: 5px;
+  flex: none;
+}
+.ebc-vo-modes button {
+  padding: 0 6px;
+  height: 18px;
+  font-size: 10.5px;
+  line-height: 18px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.ebc-vo-modes button:hover {
+  color: var(--ok-ink);
+}
+.ebc-vo-modes button.on {
+  color: var(--ok-ink);
+  background: var(--ok);
+  font-weight: 600;
+}
+.ebc-vo-note {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--muted-3);
+  flex: none;
+}
+.ebc-vo-badge {
+  margin-left: 5px;
+  padding: 0 5px;
+  font-style: normal;
+  font-size: 10px;
+  color: var(--ok-ink);
+  background: var(--ok);
+  border-radius: 3px;
+  vertical-align: 1px;
+}
+.ebc-vo-hint {
+  margin: -3px 0 7px;
+  font-family: var(--mono);
+}
+
 .ebc-grid {
   display: grid;
   gap: 7px 10px;
@@ -2610,6 +2803,12 @@ function setEnriched(v: boolean) {
   color: var(--err-ink);
   background: var(--err-soft);
   border-radius: 3px;
+}
+.ebc-hint {
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 
 .ebc-texts {
@@ -2663,6 +2862,28 @@ function setEnriched(v: boolean) {
 }
 .ebc-in:focus-within .ebc-in-ico {
   color: var(--accent);
+}
+/* 两颗前缀图标（摄像机 / 图片）都是按钮：保留图标尺寸，但要让人看出点得动。
+   各开各的模板库，选中后分别回填镜头描述与画面描述。 */
+.ebc-in-ico-btn {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  transition: color 0.15s ease, transform 0.12s ease;
+}
+.ebc-in-ico-btn:hover {
+  color: var(--accent);
+  transform: scale(1.16);
+}
+.ebc-in-ico-btn:active {
+  transform: scale(0.94);
+}
+.ebc-in-ico-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 /* 多行框：图标对齐第一行，跟着框高居中会飘到两行正中间，像另一个控件。
    7px = 框内上内边距 + 半行高，减图标半高（实测对齐第一行文字中线）。 */

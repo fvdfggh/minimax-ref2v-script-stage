@@ -405,7 +405,7 @@ describe('组合引擎', () => {
     return assemble(beats, defaultStrategy(S, 'fill_max'), { settings: S })
   }
 
-  it('每一组都不超过 141 帧', () => {
+  it('每一组都不超过单段上限', () => {
     const beats: Beat[] = []
     for (let i = 0; i < 12; i++) {
       beats.push(

@@ -16,16 +16,19 @@
 import { computed, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
-import { useBeatStore } from '@/stores/beats'
 import { useRegistryStore } from '@/stores/registry'
 import { useImageStore } from '@/stores/images'
+import { useHubStore } from '@/stores/hub'
+import { useVoiceoverStore } from '@/stores/voiceover'
+import { useProviderStore } from '@/stores/provider'
 import { voiceSpeak } from '@/core/voice'
 import { useSpeechStyle } from '@/composables/useSpeechStyle'
-import { VOICEOVER_LABEL, VOICEOVER_PREFIX } from '@/domain/voiceover'
-import { secondsLabel, speechFitOf, speechFramePatch } from '@/domain/audioFrames'
+import { composeSpeechText } from '@/domain/voiceStyle'
+import { secondsLabel } from '@/domain/audioFrames'
 import { beatFrames } from '@/domain/timing'
 import { actAsOf, frameOf, materialFrameOf } from '@/domain/references'
-import type { Asset, Beat } from '@/domain/types'
+import { hubTargetFor, voiceoverBind, type HubKeyframeBind, type HubVoiceoverBind } from '@/domain/hubJob'
+import type { Asset, AssetActAs, Beat, ID } from '@/domain/types'
 
 /** 一格占位 + 它属于哪一段 */
 export interface SlotPair {
@@ -40,14 +43,33 @@ export interface SlotRunResult {
   firstErr: string
 }
 
+/**
+ * 一次配音的结果。
+ *
+ * `queued` 表示字节还没回来 —— 这一跑在后端队列里，跑完由队列落库。
+ * 返回 `Asset` 反而会是错的：那意味着"现在就有这张音频"，而它此刻还不存在。
+ */
+export interface SpeakOutcome {
+  queued: boolean
+  asset?: Asset
+}
+
 const EMPTY: SlotRunResult = { total: 0, ok: 0, fail: 0, firstErr: '' }
 
 export function useSlotBatch() {
   const project = useProjectStore()
-  const beats = useBeatStore()
   const registry = useRegistryStore()
   const images = useImageStore()
+  const hub = useHubStore()
+  const voiceover = useVoiceoverStore()
+  const provider = useProviderStore()
   const message = useMessage()
+  /*
+   * 出图和配音都不挡全屏：两样都交给后端队列，产物由队列落库。
+   * 原来批量配音是几十次浏览器直连的串行长请求，busy 只是这个 composable 里的
+   * 局部 ref —— 别的页面看不见，于是能在半批结果没回来时去改同一批格子；
+   * 现在这一跑整个搬进队列，切页面、关抽屉都不影响它，也就没有理由按住应用。
+   */
 
   const settings = computed(() => project.settings)
   const speechStyle = useSpeechStyle()
@@ -83,55 +105,84 @@ export function useSlotBatch() {
   }
 
   /**
-   * 按一格的配置合成语音。成功返回新落库的音频素材，失败抛错（调用方决定怎么说）。
+   * 一次配音：能进后端队列就下单不等，进不去才当场直连。
    *
-   * 帧长只在**落时间轴**的那一格上跟着音频改：参考语音不占时间轴，
-   * 拿它去改段长会把一段画面无缘无故拉长。
+   * 为什么留两条路：后端还是旧版（没有 /api/hub）时队列读必然失败，
+   * 这时候把配音交给队列等于配音整体做不了；退回浏览器直连最多是"切页面会断"。
+   * 两条路的落库收尾都走 `voiceover.attach` 那一份，不会一处删旧配音一处不删。
    */
-  async function synthOne(slot: Asset, beat: Beat): Promise<Asset> {
+  async function speak(a: {
+    beat: Beat
+    voiceId: ID
+    text: string
+    style?: string | null
+    frameIdx?: number
+    actAs?: AssetActAs
+    replaceAssetId?: ID
+    label?: string
+  }): Promise<SpeakOutcome> {
+    const pid = a.beat.projectId
+    if (hub.queueReady) {
+      const bind: HubVoiceoverBind = voiceoverBind(a.beat.id, a.voiceId, {
+        frameIdx: a.frameIdx,
+        actAs: a.actAs,
+        label: a.label,
+        replaceAssetId: a.replaceAssetId
+      })
+      // hubBase 只用来让队列去轮「装模型 / 模型就位」那句进度；本地任务不拿它发请求
+      const target = hubTargetFor(provider.current?.baseUrl ?? '', 'audio')
+      await hub.submit({
+        kind: 'voice',
+        hubBase: target?.hubBase ?? '',
+        path: '',
+        projectId: pid,
+        episodeId: String(project.currentId ?? ''),
+        episodeName: project.current?.name ?? '',
+        label: a.label ? `${a.label} · ${a.beat.title || '片段'}` : `配音 · ${a.beat.title || '片段'}`,
+        body: { voiceId: a.voiceId, text: composeSpeechText(a.text, a.style) },
+        bind: { one: bind }
+      })
+      return { queued: true }
+    }
+    const blob = await voiceSpeak(a.voiceId, a.text, a.style)
+    const file = new File([blob], `voice_${a.voiceId}.wav`, { type: 'audio/wav' })
+    const asset = await voiceover.attach(pid, a.beat.id, file, {
+      voiceId: a.voiceId,
+      frameIdx: a.frameIdx,
+      actAs: a.actAs,
+      replaceAssetId: a.replaceAssetId,
+      label: a.label
+    })
+    return { queued: false, asset }
+  }
+
+  /**
+   * 按一格的配置合成语音。
+   *
+   * 帧长、占位让位、旧配音让位这些收尾都在 `voiceover.attach` 里，
+   * 这里只负责"这一格该念什么、落在哪一帧"。
+   */
+  async function synthOne(slot: Asset, beat: Beat): Promise<SpeakOutcome> {
     const speaker = slot.voiceSpeakerId ? registry.entityById.get(slot.voiceSpeakerId) : undefined
     const text = (slot.voiceText ?? '').trim()
     if (!text) throw new Error('这格还没写要念的文本')
     if (!speaker?.voicePack) throw new Error('这格还缺音色：先选一个已固定音色的说话人')
 
     const frames = beatFrames(beat, settings.value)
-    const onTimeline = actAsOf(slot) === 'keyframe'
     // s2-pro 的情绪靠文本里的标签，所以先把"怎么念"写出来再送合成（见 domain/voiceStyle）
     const style = await styleOf(slot, beat, text)
-    const blob = await voiceSpeak(speaker.voicePack.id, text, style)
-    const file = new File([blob], `voice_${speaker.voicePack.id}.wav`, { type: 'audio/wav' })
-    const asset = await registry.addBeatAsset(beat.projectId, beat.id, file, {
-      kind: 'material',
+    return speak({
+      beat,
+      voiceId: speaker.voicePack.id,
+      text,
+      style,
       actAs: actAsOf(slot),
       frameIdx: materialFrameOf(slot, frames),
-      label: onTimeline ? (beat.kind === 'dialogue' ? VOICEOVER_LABEL : '合成语音') : '参考语音'
+      replaceAssetId: slot.id
     })
-    // 占位让位：本体已经有了，留着它只会让人以为还要再合成一次
-    await registry.removeAsset(slot.id)
-    if (onTimeline) {
-      /*
-       * 重配：这一段上一条**机器合成的**台词配音也一起让位。
-       *
-       * 只认文件名前缀 voice_（合成产物的固定前缀），不认 label —— 用户自己传
-       * 进来的音频万一同名，按 label 匹配就会把人家的东西删掉。
-       * 不删的话，同一段上会同时躺着两条「音·台词配音」，打包进时间轴后两句
-       * 话叠在一起念，谁也听不出哪条是新的。
-       */
-      for (const old of registry.assets) {
-        if (old.id === asset.id || old.refId !== beat.id || old.media !== 'audio') continue
-        if (old.draft || !(old.originalName ?? '').startsWith(VOICEOVER_PREFIX)) continue
-        await registry.removeAsset(old.id)
-      }
-    }
-    if (onTimeline) {
-      const fit = speechFitOf(beat, registry.assets, settings.value)
-      const framePatch = speechFramePatch(beat, fit)
-      if (framePatch) await beats.updateBeat(beat.id, framePatch)
-    }
-    return asset
   }
 
-  /** 一批音频格：一条一条来（语音服务本身不并发，并发只是排队 + 进度没法看） */
+  /** 一批音频格：一次全排进队列（一条占卡，剩下的在后端按提交顺序等着） */
   async function runSynth(pairs: SlotPair[]): Promise<SlotRunResult | null> {
     if (synthing.value || !pairs.length) return null
     synthing.value = true
@@ -141,10 +192,12 @@ export function useSlotBatch() {
     let ok = 0
     let fail = 0
     let firstErr = ''
+    let queuedAny = false
     try {
       for (const { slot, beat } of pairs) {
         try {
-          await synthOne(slot, beat)
+          const out = await synthOne(slot, beat)
+          if (out.queued) queuedAny = true
           ok += 1
         } catch (e) {
           fail += 1
@@ -157,7 +210,12 @@ export function useSlotBatch() {
       synthing.value = false
     }
     const styled = synthStyled.value ? `（其中 ${synthStyled.value} 格现场补写了说话提示词）` : ''
-    if (fail) message.warning(`合成完成 ${ok} 格，${fail} 格失败：${firstErr}`)
+    if (fail) message.warning(`排进队列 ${ok} 格，${fail} 格失败：${firstErr}`)
+    else if (queuedAny)
+      message.success(
+        `已排进后台队列：${ok} 格配音，跑完自动挂到各自的片段上。可以切页面、关掉这个窗口，这一跑不会断。`,
+        { duration: 10000 }
+      )
     else message.success(`已合成 ${ok} 格语音，占位换成了真素材${styled}`)
     return { total: pairs.length, ok, fail, firstErr }
   }
@@ -177,8 +235,8 @@ export function useSlotBatch() {
   }
 
   /**
-   * 一批图片格：本地通道一次提交所有提示词（统一编码、逐张采样），
-   * 云端通道在 images.generateBatch 里自动退化成逐条。
+   * 一批图片格：一次 `generateBatch` 提交所有提示词（先统一编码参考图，再在服务侧逐张采样）。
+   * 一次提交不是省事的写法，是单卡的硬要求 —— 逐张调用等于每张都把权重卸了再装。
    *
    * 不在这里重算提示词：提示词就是这一格配置里那句（`materialPrompt` 会把
    * 它引用到的 <Picture N> 也拼上）—— 批量出的图和单张「保存并出图」出的
@@ -193,36 +251,66 @@ export function useSlotBatch() {
     let fail = 0
     let firstErr = ''
     try {
-      const items = pairs.map(({ slot, beat }) => ({
-        key: slot.id,
-        prompt: images.materialPrompt(slot),
-        refs: refsOf(beat.id, slot.refAssetIds)
-      }))
-      const results = await images.generateBatch(items, { size: '1280x720' })
-      const byKey = new Map(results.map((r) => [r.key, r]))
-      for (const { slot, beat } of pairs) {
-        const res = byKey.get(slot.id)
-        if (!res?.blob) {
+      const planned = pairs.map(({ slot, beat }) => {
+        const prompt = images.materialPrompt(slot)
+        return {
+          slot,
+          beat,
+          item: { key: slot.id, prompt, refs: refsOf(beat.id, slot.refAssetIds) },
+          /*
+           * 每一格跑完落到哪儿、腾掉哪一格占位 —— 交给队列，而不是等在这里的 for 循环。
+           * 这一批要跑十几分钟，人早切走了；回来时图已经在素材库里才是对的。
+           */
+          bind: images.keyframeBind(beat.id, 'at', frameOf(slot, beatFrames(beat, settings.value)), prompt, {
+            actAs: actAsOf(slot),
+            // 存正文：参考图引用段是按 refAssetIds 现拼的，不该固化进正文
+            prompt: images.materialPromptBody(slot),
+            promptBrief: slot.promptBrief,
+            refAssetIds: slot.refAssetIds,
+            replaceAssetId: slot.id
+          })
+        }
+      })
+      const byKey: Record<string, HubKeyframeBind> = {}
+      for (const one of planned) byKey[one.item.key] = one.bind
+      const results = await images.generateBatch(planned.map((one) => one.item), {
+        size: '1280x720',
+        task: {
+          label: `批量出图 ${pairs.length} 格`,
+          byKey,
+          episodeId: String(project.currentId ?? ''),
+          episodeName: project.current?.name ?? ''
+        }
+      })
+      const got = new Map(results.map((r) => [r.key, r]))
+      for (const one of planned) {
+        const res = got.get(one.item.key)
+        /*
+         * 队列已经认领了这一格（`applied`）：它连字节都不返回，入库和占位让位
+         * 都由队列那边做 —— 这里再 attach 一次就是同一格落两张。
+         * 走不到队列的那条路（远端供应商 / 后端没起）仍旧在原地逐格写回。
+         */
+        if (res?.applied) {
+          ok += 1
+        } else if (!res?.blob) {
           fail += 1
           if (!firstErr) firstErr = res?.error || '没有拿到图'
         } else {
           try {
-            const frames = beatFrames(beat, settings.value)
             await images.attachBeatKeyframe(
-              beat.id,
+              one.beat.id,
               res.blob,
               'at',
-              frameOf(slot, frames),
-              items.find((i) => i.key === slot.id)?.prompt,
+              one.bind.frameIdx,
+              one.item.prompt,
               {
-                actAs: actAsOf(slot),
-                // 存正文：参考图引用段是按 refAssetIds 现拼的，不该固化进正文
-                prompt: images.materialPromptBody(slot),
-                promptBrief: slot.promptBrief,
-                refAssetIds: slot.refAssetIds
+                actAs: one.bind.actAs,
+                prompt: one.bind.prompt,
+                promptBrief: one.bind.promptBrief,
+                refAssetIds: one.bind.refAssetIds
               }
             )
-            await registry.removeAsset(slot.id)
+            await registry.removeAsset(one.slot.id)
             ok += 1
           } catch (e) {
             fail += 1
@@ -253,6 +341,7 @@ export function useSlotBatch() {
   )
 
   return {
+    speak,
     synthOne,
     runSynth,
     runGen,

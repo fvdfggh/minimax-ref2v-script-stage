@@ -9,6 +9,10 @@
  * 留档是**覆盖**语义：键相同就替换文件（seg01 永远是那一份最新的），
  * 不做版本堆叠 —— 否则每导一次就多一份几百兆的 mp4，磁盘先爆。
  *
+ * 而「同一份来源原样再存一次」是**幂等**：后端看出处没变且本地文件还在就
+ * 跳过，不下载、不刷 at、不写 clips.json。前端每次刷新页面都会重扫历史
+ * 任务，靠这条才不会每进一次就搬一遍。用户显式重留传 force。
+ *
  * 键的约定（后端按 ASCII 清洗，这里只用它们）：
  *   `seg01` / `seg01-seg03`  —— 逐段 / 连段导出的文件，按文件名去扩展名
  *   `full`                   —— 整片
@@ -85,12 +89,20 @@ export const useClipsStore = defineStore('clips', () => {
     }
   }
 
-  async function archive(pid: string, sources: ClipSource[]): Promise<ArchivedClip[]> {
+  /**
+   * @param force 跳过后端幂等、强制重新拉一份。只给用户显式点的「留档 /
+   *              导出」用；自动留档必须走幂等，否则每进一次页面就重搬一遍。
+   */
+  async function archive(
+    pid: string,
+    sources: ClipSource[],
+    force = false
+  ): Promise<ArchivedClip[]> {
     if (!pid || !sources.length) return []
     archiving.value = true
     lastFailed.value = []
     try {
-      const res = await backendArchiveClips(pid, sources)
+      const res = await backendArchiveClips(pid, sources, force)
       items.value = res.items ?? []
       projectId.value = pid
       lastFailed.value = res.failed ?? []

@@ -4,7 +4,7 @@ import {
   LlmError,
   mapHttpError,
   modelsUrl,
-  type ChatMessage,
+  type AnyChatMessage,
   type ChatParams,
   type StreamHandlers,
   type Usage
@@ -22,6 +22,24 @@ function headersFor(provider: Provider): Record<string, string> {
   }
 }
 
+/**
+ * 少数视觉模型把 message.content 回成 `[{type:'text',text:'…'}]` 而不是字符串。
+ * 下游（JSON 提取、流式拼接）都只认字符串，在这里一次收敛掉。
+ */
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((p) =>
+        p && typeof p === 'object' && 'text' in p
+          ? String((p as { text: unknown }).text ?? '')
+          : ''
+      )
+      .join('')
+  }
+  return ''
+}
+
 export interface ChatOptions extends ChatParams {
   signal?: AbortSignal
 }
@@ -29,7 +47,7 @@ export interface ChatOptions extends ChatParams {
 /** 非流式调用，返回完整文本 */
 export async function chat(
   provider: Provider,
-  messages: ChatMessage[],
+  messages: AnyChatMessage[],
   options: ChatOptions = {}
 ): Promise<{ text: string; usage?: Usage; reasoning?: string }> {
   const url = chatCompletionsUrl(provider)
@@ -62,7 +80,7 @@ export async function chat(
   const data = await res.json()
   const choice = data?.choices?.[0]
   return {
-    text: choice?.message?.content ?? '',
+    text: textOf(choice?.message?.content),
     reasoning: choice?.message?.reasoning_content ?? undefined,
     usage: data?.usage
       ? {
@@ -77,7 +95,7 @@ export async function chat(
 /** 流式调用 */
 export async function chatStream(
   provider: Provider,
-  messages: ChatMessage[],
+  messages: AnyChatMessage[],
   params: ChatParams,
   handlers: StreamHandlers = {},
   signal?: AbortSignal
@@ -137,9 +155,10 @@ export async function chatStream(
         continue
       }
       const delta = json?.choices?.[0]?.delta
-      if (delta?.content) {
-        full += delta.content
-        handlers.onDelta?.(delta.content)
+      const piece = textOf(delta?.content)
+      if (piece) {
+        full += piece
+        handlers.onDelta?.(piece)
       }
       if (delta?.reasoning_content) handlers.onReasoning?.(delta.reasoning_content)
       if (json?.usage) {
@@ -256,10 +275,19 @@ function firstBalancedJson(text: string): string | null {
   return null
 }
 
-/** 带 JSON 约束的调用，失败自动降级重试一次 */
-export async function chatJson<T = any>(
-  provider: Provider,
-  messages: ChatMessage[],
+/** 一句提示词换回一段文本 —— 直连和队列两条路都长得一样 */
+export type TextCall = (messages: AnyChatMessage[], options: ChatOptions) => Promise<string>
+
+/**
+ * 带 JSON 约束的调用 + 降级重试，**怎么拿到文本**由 `call` 决定。
+ *
+ * 单独拆出来是因为现在有两条腿：浏览器直连供应商，和本机聚合服务走后端队列。
+ * 重试口径（解析不出来降温度、服务不认 response_format 就去掉它）只能有一份 ——
+ * 复制一遍的话，改一处漏一处，表现为「同一个提示词，走队列比直连更容易出脏 JSON」。
+ */
+export async function chatJsonWith<T = any>(
+  call: TextCall,
+  messages: AnyChatMessage[],
   options: ChatOptions = {}
 ): Promise<T> {
   const withFormat: ChatOptions = {
@@ -269,18 +297,45 @@ export async function chatJson<T = any>(
   }
 
   try {
-    const { text } = await chat(provider, messages, withFormat)
-    return extractJson<T>(text)
+    return extractJson<T>(await call(messages, withFormat))
   } catch (e) {
-    if (e instanceof LlmError && e.kind === 'parse') {
-      const { text } = await chat(provider, messages, { ...options, temperature: 0.2 })
-      return extractJson<T>(text)
+    if (isParseFailure(e)) {
+      return extractJson<T>(await call(messages, { ...options, temperature: 0.2 }))
     }
-    if (e instanceof LlmError && (e.kind === 'not_found' || e.kind === 'forbidden')) {
+    if (isFormatUnsupported(e)) {
       // 有些不支持 response_format，去掉再试
-      const { text } = await chat(provider, messages, { ...options, temperature: 0.4 })
-      return extractJson<T>(text)
+      return extractJson<T>(await call(messages, { ...options, temperature: 0.4 }))
     }
     throw e
   }
+}
+
+/** 返回的正文不是合法 JSON（模型写偏了，值得再试一次） */
+function isParseFailure(e: unknown): boolean {
+  return e instanceof LlmError && e.kind === 'parse'
+}
+
+/**
+ * 服务不认 response_format。
+ *
+ * 直连时是 403/404（mapHttpError 给的 kind）；走后端队列时拿到的是 hub 原样抛出的
+ * 那句错误文本，没有状态码可看 —— 所以两种口径都认。
+ */
+function isFormatUnsupported(e: unknown): boolean {
+  if (e instanceof LlmError && (e.kind === 'not_found' || e.kind === 'forbidden')) return true
+  const text = String((e as Error)?.message ?? e)
+  return /response_format/i.test(text)
+}
+
+/** 直连供应商的 JSON 调用 */
+export async function chatJson<T = any>(
+  provider: Provider,
+  messages: AnyChatMessage[],
+  options: ChatOptions = {}
+): Promise<T> {
+  return chatJsonWith<T>(
+    async (m, o) => (await chat(provider, m, o)).text,
+    messages,
+    options
+  )
 }

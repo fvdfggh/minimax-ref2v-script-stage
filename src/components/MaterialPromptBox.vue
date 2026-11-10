@@ -20,6 +20,8 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NInput, useMessage } from 'naive-ui'
+import AiWrite from './common/AiWrite.vue'
+import { useProviderStore } from '@/stores/provider'
 import { useRegistryStore } from '@/stores/registry'
 import { useImageStore } from '@/stores/images'
 import { PLACEMENT_LABEL, actAsOf, placementOf } from '@/domain/references'
@@ -41,6 +43,7 @@ const emit = defineEmits<{
 
 const registry = useRegistryStore()
 const images = useImageStore()
+const provider = useProviderStore()
 const message = useMessage()
 
 /* ------------------------------ 正文 ------------------------------ */
@@ -79,30 +82,24 @@ async function saveBody() {
 
 /* ---------------------------- AI 写提示词 ---------------------------- */
 
-const brief = ref(props.asset.promptBrief ?? '')
-const writing = ref(false)
-
-async function aiWrite() {
-  if (writing.value) return
-  writing.value = true
+async function aiWrite(brief: string) {
+  const trimmed = (brief ?? '').trim()
   try {
     const text = await images.suggestAssetPrompt({
       beatId: props.beat.id,
-      brief: brief.value,
+      brief: trimmed,
       refAssetIds: [...picked.value],
       asReference: isRef.value
     })
     body.value = text
     await registry.updateAsset(props.asset.id, {
       prompt: text,
-      promptBrief: brief.value.trim()
+      promptBrief: trimmed
     })
     message.success('提示词已生成，可以再手改')
     emit('changed')
   } catch (e) {
     message.error((e as Error).message || '生成提示词失败')
-  } finally {
-    writing.value = false
   }
 }
 
@@ -248,16 +245,17 @@ const title = computed(() => {
     />
 
     <div class="mpx-row">
-      <n-input
-        size="tiny"
-        class="mpx-brief"
-        :value="brief"
-        placeholder="一句要求，例如：雨夜巷口，他回头看一眼"
-        @update:value="(v: string) => (brief = v)"
+      <AiWrite
+        title="生成这条素材的提示词"
+        hint="给一句要求，AI 会照着这一段和勾上的参考图写成画面语言。留空也能生成，但效果差很多。"
+        :presets="['雨夜巷口', '统一服装风格', '换个场景']"
+        :busy="false"
+        :disabled="!provider.ready"
+        :disabled-reason="provider.ready ? '' : '还没配置文本模型'"
+        placement="bottom-start"
+        label="AI 写提示词"
+        @run="(brief: string) => aiWrite(brief)"
       />
-      <n-button size="tiny" type="primary" ghost :loading="writing" @click="aiWrite">
-        AI 写提示词
-      </n-button>
       <button type="button" class="mpx-link" title="把系统模板填进上面的框" @click="insertTemplate">
         插模板
       </button>
@@ -360,10 +358,6 @@ const title = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.mpx-brief {
-  flex: 1;
-  min-width: 140px;
 }
 .mpx-link {
   border: none;

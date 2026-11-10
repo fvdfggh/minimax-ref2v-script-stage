@@ -13,6 +13,7 @@
  * 这里只声明它真正用到的形状，装配层传什么都能塞进来。
  */
 import { collectEntities } from './beats'
+import { segmentRefForPack } from './refMerge'
 import { composeSegmentText } from './derive'
 import { promptFields } from './lang'
 import { beatWindowsOf } from './frames'
@@ -31,6 +32,7 @@ import type {
   PackRefImageInput,
   PackSegmentInput
 } from './pack'
+import { isVoiceOnly } from './types'
 import type {
   Asset,
   AssetActAs,
@@ -73,6 +75,11 @@ export interface PackSegSource {
    */
   continuityFromPrev?: boolean
   continuityToNext?: boolean
+  /**
+   * 人工「对齐下段」开关（导演节点接缝焊接），三态：
+   * undefined = 没设过，沿用下面那两个自动/冻结判定；true/false = 人工定死。
+   */
+  alignToNext?: boolean
 }
 
 export interface PackAttachments {
@@ -118,6 +125,21 @@ export interface MergedAttachments {
 }
 
 /**
+ * 摊平段内素材时的附加口径。
+ *
+ * ③ 组合与缝合把 ① 切碎的参考视频按段合并成一条之后，导演包里就不该再出现
+ * 那一堆各自带 `startFrameIdx` 的碎片：一条从段首起、覆盖整段的连续参考视频
+ * 才是导演台好用的形态。`segmentRef` 存在才替换，没合并 / 合并过期时退回
+ * 原样，绝不让一段突然失去参考视频。
+ */
+export interface MergeAttachmentsOptions {
+  /** 有段级合并参考视频时，跳过原始 refclip 碎片 */
+  skipRefClips?: boolean
+  /** 注入这一条段级合并参考视频（帧位固定段首 0） */
+  segmentRef?: Asset | null
+}
+
+/**
  * 把各片段的关键帧 / 音视频摊平到**合并后的整段坐标系**。
  *
  * 位置规则：
@@ -135,7 +157,8 @@ export function mergeAttachments(
   beats: Beat[],
   assets: Asset[],
   settings: ProjectSettings = DEFAULT_SETTINGS,
-  pad?: Record<ID, number> | null
+  pad?: Record<ID, number> | null,
+  opts: MergeAttachmentsOptions = {}
 ): MergedAttachments {
   const keyframes: MergedKeyframe[] = []
   const materials: MergedMaterial[] = []
@@ -178,6 +201,11 @@ export function mergeAttachments(
 
     for (const a of materialsOf(assets, w.beat.id)) {
       if (a.media !== 'audio' && a.media !== 'video') continue
+      // 自动合并产物只通过下面的 segmentRef 注入：它挂在段内第一拍上只是
+      // 借个落库锚点，按拍遍历会把整片那条也当成某一拍的素材重复塞进包。
+      if (a.source === 'refmerged') continue
+      // 该段已经有合并好的连续参考视频时，原始切片不再各自进包
+      if (opts.skipRefClips && a.source === 'refclip') continue
       materials.push({
         beatId: w.beat.id,
         asset: a,
@@ -194,6 +222,21 @@ export function mergeAttachments(
     }
   }
 
+  // 一条覆盖整段的连续参考视频：从第 0 帧起生效，替代上面被跳过的碎片。
+  // 挂在第一个叙事拍上只是让详情弹窗能显示「来自哪一拍」。
+  if (opts.segmentRef) {
+    const anchor = windows.find((w) => !AUTO_KINDS.includes(w.beat.kind)) ?? windows[0]
+    if (anchor) {
+      materials.push({
+        beatId: anchor.beat.id,
+        asset: opts.segmentRef,
+        frameIdx: 0,
+        strength: strengthOf(opts.segmentRef),
+        actAs: 'reference'
+      })
+    }
+  }
+
   return { keyframes, materials, refImages }
 }
 
@@ -202,9 +245,10 @@ export function attachmentsOf(
   beats: Beat[],
   assets: Asset[],
   settings?: ProjectSettings,
-  pad?: Record<ID, number> | null
+  pad?: Record<ID, number> | null,
+  opts: MergeAttachmentsOptions = {}
 ): PackAttachments {
-  const merged = mergeAttachments(beats, assets, settings, pad)
+  const merged = mergeAttachments(beats, assets, settings, pad, opts)
   return {
     keyframes: merged.keyframes.map((k) => ({
       originalName: k.asset.originalName || k.asset.fileName,
@@ -239,7 +283,18 @@ export function packSegmentOf(
 ): PackSegmentInput {
   // 位置按素材化后的完整序列算（含自动拼接片段），副帧也要算进去
   const timeline = v.beats?.length ? v.beats : v.narrativeBeats
-  const { keyframes, materials, refImages } = attachmentsOf(timeline, assets, settings, v.pad)
+  /**
+   * ③ 合并过的参考视频：签名对得上才替换该段的碎片。
+   * 没合并 / 重新组合后过期 → 仍是原来按拍的碎片，行为一字不变。
+   */
+  const segmentRef = segmentRefForPack(assets, v.group.id, timeline.map((b) => b.id))
+  const { keyframes, materials, refImages } = attachmentsOf(
+    timeline,
+    assets,
+    settings,
+    v.pad,
+    segmentRef ? { skipRefClips: true, segmentRef } : undefined
+  )
   return {
     id: v.group.id,
     frames: v.frames,
@@ -254,10 +309,17 @@ export function packSegmentOf(
     prompt: composeSegmentText(schema, promptFields(v.fields, v.fieldsEn)),
     refPrev: v.refPrev,
     continuityFromPrev: v.continuityFromPrev ?? v.seam?.continuityFromPrev ?? false,
-    continuityToNext: v.continuityToNext ?? v.nextSeam?.continuityToNext ?? false,
+    /*
+     * 「对齐下段」人工优先：勾/不勾都是明确表态，压过接缝自动判定。
+     * 没设过（undefined）才退回原来那条「冻结判定 → 实时接缝」的链路，
+     * 老数据打包结果逐字不变。
+     */
+    continuityToNext:
+      v.alignToNext ?? v.continuityToNext ?? v.nextSeam?.continuityToNext ?? false,
+    // 只有声音的主体（旁白）不占参考图槽位：给它带图只会浪费 <Picture N>
     entities: collectEntities(v.narrativeBeats)
       .map((id) => entityById.get(id))
-      .filter((e): e is Entity => !!e),
+      .filter((e): e is Entity => !!e && !isVoiceOnly(e)),
     keyframes,
     materials,
     refImages

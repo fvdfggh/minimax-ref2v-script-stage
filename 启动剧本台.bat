@@ -24,6 +24,27 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem 已经在跑就先停掉再起：双击一次 = 换上新版本
+set "PORT=8787"
+:sp_parse
+if "%~1"=="" goto sp_ready
+if /i "%~1"=="--port" goto sp_take
+shift
+goto sp_parse
+:sp_take
+set "PORT=%~2"
+shift
+shift
+goto sp_parse
+:sp_ready
+call "%~dp0scripts\kill-port.bat" %PORT%
+if errorlevel 1 (
+    echo 端口 %PORT% 停不下来，先手动处理再试。
+    echo.
+    pause
+    exit /b 1
+)
+
 call npm start -- %*
 
 echo.
