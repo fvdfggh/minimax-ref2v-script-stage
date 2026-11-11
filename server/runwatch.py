@@ -43,9 +43,20 @@ JOB_KEEP = 30
 LOG_KEEP = 300
 RECONCILE_SEC = 7.0
 FINISH_RETRY_SEC = 1.5
-#: 收尾重查次数上限。1.5s × 40 ≈ 1 分钟，足够覆盖"对面 history 落盘慢"；
-#: 再查不到就说明根本没跑成，写 error 比无限轮询更有用。
+#: 收尾重查次数上限。1.5s × 40 ≈ 1 分钟，足够覆盖"对面 history 落盘慢"。
+#: **只在「这一跑已经不在对面队列里」之后才开始计数** —— 还在跑的时候
+#: history 本来就是空的，拿次数去数它等于给长批次判死刑（真机踩过：一条
+#: 9 段批量跑了 13 分 39 秒，第 60 秒被判「查不到结果」，片其实出在盘上）。
 FINISH_RETRY_MAX = 40
+#: 对面还在队列里（running / pending）时的重查间隔。这一跑没结束，
+#: history 必然为空，问得再勤也没用，只白占对面的 HTTP 线程。
+FINISH_QUEUED_SEC = 15.0
+#: 补收窗口：已经写成 error 的任务，history 后来才落盘的（对面卡在收尾、
+#: 或多卡流水线最后才写）仍然要收回来 —— 判过死刑不等于片不存在。
+RESCUE_EVERY_SEC = 30.0
+RESCUE_MAX = 40  # 30s × 40 ≈ 20 分钟
+#: 进程重启时，只有这个时间窗内失败过的任务才重新挂补收（老账不碰）
+RESCUE_ON_LOAD_SEC = 6 * 3600
 LOST_AFTER_MS = 120_000
 IDLE_CLOSE_SEC = 60.0
 TICK_SEC = 0.4
@@ -526,6 +537,11 @@ class RunWatcher:
         self._finish_due: dict[str, float] = {}
         #: 这一跑已经重查了几次 history（没有它就只能无限重试）
         self._finish_tries: dict[str, int] = {}
+        #: /queue 连续问不到结论的次数（网关抖了不判死，但也不能永远挂着）
+        self._queue_unknown: dict[str, int] = {}
+        #: 已判死、等 history 后到的任务：id -> 下次查的时间
+        self._rescue: dict[str, float] = {}
+        self._rescue_tries: dict[str, int] = {}
         self._phase_keys: dict[str, str] = {}
         self._idle_since: dict[str, float] = {}
         # 每台 ComfyUI 当前正在执行哪一跑。导演事件不带 prompt_id，要靠它归属。
@@ -567,6 +583,7 @@ class RunWatcher:
             try:
                 self._pump()
                 self._tick_finish_retries()
+                self._tick_rescue()
                 # 只对账「还有活着的任务」的时候：没任务还每 7 秒打一次 /queue，
                 # 等于剧本台一开机就一直给 ComfyUI 塞请求。
                 if self._has_active() and time.time() - self._last_reconcile_at >= RECONCILE_SEC:
@@ -592,6 +609,14 @@ class RunWatcher:
         if isinstance(rows, list):
             with self.lock:
                 self.jobs = [j for j in rows if isinstance(j, dict)]
+            # 重启不该把「判死但片其实在」的任务一起埋了：最近失败过的重新挂上
+            # 补收。老账（几小时前的）不碰 —— 那只会白问对面 40 次。
+            for job in self.jobs:
+                if str(job.get("status") or "") != "error" or not job.get("promptId"):
+                    continue
+                ts = int(job.get("endedAt") or job.get("submittedAt") or 0)
+                if now_ms() - ts <= RESCUE_ON_LOAD_SEC * 1000:
+                    self._arm_rescue(job)
 
     def _save(self) -> None:
         path = self.path()
@@ -770,6 +795,9 @@ class RunWatcher:
             self.jobs = [j for j in self.jobs if j.get("id") != job_id]
         self._finish_due.pop(job_id, None)
         self._finish_tries.pop(job_id, None)
+        self._queue_unknown.pop(job_id, None)
+        self._rescue.pop(job_id, None)
+        self._rescue_tries.pop(job_id, None)
         self.mark_dirty()
 
     def clear_finished(self) -> int:
@@ -1034,28 +1062,132 @@ class RunWatcher:
                 # history，直到进程退出。几十条失败任务就是一条永不停止的
                 # 轮询，白占 ComfyUI 的 HTTP 线程。
                 self._finish_tries.pop(jid, None)
+                self._queue_unknown.pop(jid, None)
                 continue
+            base = str(job.get("baseUrl") or "")
+            pid = str(job.get("promptId") or "")
+            history = self._history(base, pid)
+            if history is not None:
+                self._finish_tries.pop(jid, None)
+                self._queue_unknown.pop(jid, None)
+                self._finish(job, history)
+                self.mark_dirty()
+                continue
+
+            # history 是空的 —— 但这不代表没跑成。ComfyUI 只在**整条 prompt
+            # 收尾之后**才写 history，跑到一半它当然是空的。所以先问一句
+            # 「这一跑还在不在对面队列里」：
+            #
+            #   还在 running / pending → 好好地跑着，接着等，别计时；
+            #   不在队列里 → 才可能是真的没了，这时才允许数次数判死。
+            #
+            # 老实现不认队列、只数次数（1.5s × 40 ≈ 1 分钟），于是任何跑过
+            # 一分钟的批次都会被判「history 一直为空」。真机就是这么丢的：
+            # 9 段批量跑了 13 分 39 秒，第 60 秒被判 error，成片却明明在盘上。
+            state = self._queue_state(base, pid)
+            if state in ("running", "pending"):
+                self._finish_tries.pop(jid, None)
+                self._queue_unknown.pop(jid, None)
+                self._finish_due[jid] = time.time() + FINISH_QUEUED_SEC
+                continue
+            if state == "unknown":
+                # 队列接口自己抖了（超时 / 502 / 对面正在重启）：拿不到结论
+                # 就不判死。但连续拿不到也不能永远挂着，超过次数仍按 gone 处理。
+                n = int(self._queue_unknown.get(jid, 0)) + 1
+                self._queue_unknown[jid] = n
+                if n <= FINISH_RETRY_MAX:
+                    self._finish_due[jid] = time.time() + FINISH_RETRY_SEC
+                    continue
+            else:
+                self._queue_unknown.pop(jid, None)
+
             tries = int(self._finish_tries.get(jid, 0)) + 1
             if tries > FINISH_RETRY_MAX:
-                # 再问也没有意义（对面 history 被清过 / 根本没收到这一单）。
+                # 队列里没有、history 也没有：这才是真的收不到了。
                 # 继续留成 running 会让界面永远转圈，界面也永远不敢重提；
                 # 明确写成 error，用户能看见原因，也能重新跑一次。
                 self._finish_tries.pop(jid, None)
+                self._queue_unknown.pop(jid, None)
                 job["status"] = "error"
-                job["error"] = "没能在对面查到这次运行的结果（history 一直为空）"
-                job["finishedAt"] = now_ms()
-                self._log(job, "error", "查不到运行结果，已停止重试")
+                job["error"] = (
+                    "ComfyUI 的队列里已经没有这一跑了，history 里也查不到结果"
+                    "（对面重启 / 被清队 / 根本没收到）。它不会再自己跑完；"
+                    "若片其实已经在盘上，点「重取产物」就能收回。"
+                )
+                job["endedAt"] = now_ms()
+                self._log(job, "error", "队列与 history 都查不到，已停止重试")
+                # 判死之后仍然留一条慢速自愈：history 晚到也能把产物收回。
+                self._arm_rescue(job)
                 self.mark_dirty()
                 continue
             self._finish_tries[jid] = tries
-            history = self._history(str(job.get("baseUrl") or ""), str(job.get("promptId") or ""))
-            if history is None:
-                # history 还没落盘（常见），稍后再试
-                self._finish_due[jid] = time.time() + FINISH_RETRY_SEC
+            self._finish_due[jid] = time.time() + FINISH_RETRY_SEC
+
+    def _queue_state(self, base: str, prompt_id: str) -> str:
+        """这一跑在对面队列里的状态：running / pending / gone / unknown。
+
+        只回答「在哪」，不做「该不该判死」的决定 —— 那是调用方的事。
+        """
+        if self.http is None or not base or not prompt_id:
+            return "unknown"
+        try:
+            status, _ct, payload = self.http(base, "GET", "/queue", timeout=10.0)
+        except Exception:  # noqa: BLE001 —— 转发抖动，问不到就当不知道
+            return "unknown"
+        if not (200 <= status < 400):
+            return "unknown"
+        try:
+            data = json.loads(payload.decode("utf-8", "replace")) if payload else {}
+        except ValueError:
+            return "unknown"
+        if not isinstance(data, dict):
+            return "unknown"
+        for name, label in (("queue_running", "running"), ("queue_pending", "pending")):
+            items = data.get(name)
+            if not isinstance(items, list):
                 continue
-            self._finish_tries.pop(jid, None)
-            self._finish(job, history)
-            self.mark_dirty()
+            for item in items:
+                # ComfyUI 队列项：[序号, prompt_id, prompt, extra, outputs]
+                if isinstance(item, list) and len(item) > 1 and item[1] == prompt_id:
+                    return label
+        return "gone"
+
+    def _arm_rescue(self, job: dict[str, Any]) -> None:
+        """给已经判死的任务挂一条慢速补收。
+
+        判死是按「当时查不到」下的结论，不是「这片不存在」。多卡流水线、
+        对面收尾卡一下，history 都可能晚到几十秒 —— 真机就是这么丢的：
+        界面显示 error / 0 产物，视频其实躺在 output/video 里。
+        """
+        jid = str(job.get("id") or "")
+        if not jid or jid in self._rescue or not job.get("promptId"):
+            return
+        self._rescue[jid] = time.time() + RESCUE_EVERY_SEC
+        self._rescue_tries[jid] = 0
+
+    def _tick_rescue(self) -> None:
+        due = [jid for jid, at in self._rescue.items() if at <= time.time()]
+        for jid in due:
+            self._rescue.pop(jid, None)
+            job = self._find(jid)
+            if not job or str(job.get("status") or "") != "error":
+                self._rescue_tries.pop(jid, None)
+                continue
+            history = self._history(
+                str(job.get("baseUrl") or ""), str(job.get("promptId") or "")
+            )
+            if history is not None:
+                self._rescue_tries.pop(jid, None)
+                self._log(job, "warn", "history 后到了，补收这一跑的产物")
+                self._finish(job, history)
+                self.mark_dirty()
+                continue
+            n = int(self._rescue_tries.get(jid, 0)) + 1
+            if n > RESCUE_MAX:
+                self._rescue_tries.pop(jid, None)
+                continue
+            self._rescue_tries[jid] = n
+            self._rescue[jid] = time.time() + RESCUE_EVERY_SEC
 
     def _history(self, base: str, prompt_id: str) -> dict[str, Any] | None:
         """这次提交的 history 条目；还没落盘返回 None，查不到也返回 None。"""
@@ -1089,6 +1221,14 @@ class RunWatcher:
             job["outputs"] = found
             self._log(job, "info", f"完成，回收 {len(found)} 个产物")
         job["status"] = "done"
+        # 收尾了就把条子拉满：批量节点只在段边界报进度，最后一截采样没有事件，
+        # 不补这一下，跑完的卡片会永远停在 89%（真机就是这样，看着像没跑完）。
+        prog = job.get("progress")
+        if isinstance(prog, dict) and prog.get("max"):
+            prog["value"] = prog["max"]
+        # 补收上来的任务可能还挂着当初那句「查不到结果」，不清掉的话界面
+        # 一边显示已完成、一边显示红字错误。
+        job["error"] = ""
         job["endedAt"] = job.get("endedAt") or now_ms()
 
     def reconcile(self) -> None:
@@ -1139,6 +1279,7 @@ class RunWatcher:
                 "它不会再自己跑完，需重新提交。"
             )
             self._log(job, "error", job["error"])
+            self._arm_rescue(job)
             self.mark_dirty()
 
 

@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_SETTINGS, ENTITY_TYPES, normalizeEntityType } from './types'
 import type { Beat, Entity } from './types'
 import { beatFrames, countHanzi, dialogueFrames, timecode } from './timing'
-import { buildSubjectDefinition, computeNumbering, normalizeVoiceDesc } from './registry'
+import {
+  buildSubjectDefinition,
+  computeNumbering,
+  normalizeVoiceDesc,
+  stripIdleVoiceSlots
+} from './registry'
 import {
   allEntityIdsOf,
   autoSplitParts,
@@ -96,6 +101,58 @@ describe('时长与帧', () => {
     const b = beat({ title: 't', kind: 'action', estFrames: 99, manualFrames: true })
     expect(beatFrames(b, S)).toBe(99)
   })
+
+  /*
+   * 「每个镜头起码 4 秒」：24fps 下 4s = 96 帧。
+   *
+   * 下限只夹**镜头**：action 默认 36 帧、反应镜头 18 帧、插入镜头 12 帧，
+   * 在 4 秒要求下都要被顶上来；preshoot / tail_cut / black 是接缝用的技术段，
+   * 它们要是也被拉到 4 秒，接缝节奏就毁了。
+   */
+  describe('单个镜头最短帧数（minShotFrames）', () => {
+    const M = { ...S, minShotFrames: 96 }
+
+    it('动作镜头从 36 顶到 96', () => {
+      expect(beatFrames(beat({ title: 't', kind: 'action' }), M)).toBe(96)
+    })
+
+    it('反应 / 插入 / 建置镜头都被顶到 96', () => {
+      for (const kind of ['reaction', 'insert', 'establishing'] as const) {
+        expect(beatFrames(beat({ title: 't', kind }), M)).toBe(96)
+      }
+    })
+
+    it('台词镜头短于 4 秒也顶到 96', () => {
+      const b = beat({ title: 't', kind: 'dialogue', dialogue: '走。' })
+      expect(beatFrames(b, M)).toBe(96)
+    })
+
+    it('本来就更长的镜头不动', () => {
+      const b = beat({ title: 't', kind: 'dialogue', dialogue: '我不信这世上没有解药。' })
+      expect(beatFrames(b, M)).toBe(96) // 48 < 96，被顶上来
+      const long = beat({
+        title: 't',
+        kind: 'dialogue',
+        dialogue: '我不信这世上没有解药的，你把它给我，我拿去换人。'
+      })
+      expect(beatFrames(long, M)).toBeGreaterThan(96)
+    })
+
+    it('手动改过帧数的照手动来，不被下限顶回去', () => {
+      const b = beat({ title: 't', kind: 'action', estFrames: 30, manualFrames: true })
+      expect(beatFrames(b, M)).toBe(30)
+    })
+
+    it('自动片段（预备镜头 / 尾帧切镜 / 黑屏）不受下限影响', () => {
+      expect(beatFrames(beat({ title: 't', kind: 'preshoot' }), M)).toBe(M.preshootFrames)
+      expect(beatFrames(beat({ title: 't', kind: 'tail_cut' }), M)).toBe(M.seamFrames)
+      expect(beatFrames(beat({ title: 't', kind: 'black' }), M)).toBe(M.blackTailFrames)
+    })
+
+    it('不设下限（默认 0）时老行为不变', () => {
+      expect(beatFrames(beat({ title: 't', kind: 'action' }), S)).toBe(S.actionFrames)
+    })
+  })
 })
 
 /* ------------------------------ 编号 ------------------------------ */
@@ -136,6 +193,41 @@ describe('全局编号分配', () => {
     const e = { ...cave, pictureN: null, subjectN: 6, textDesc: '毒雾弥漫的洞窟' }
     const line = buildSubjectDefinition(e)
     expect(line).toBe('<Subject 6> is 九幽毒渊, 毒雾弥漫的洞窟.')
+  })
+
+  it('本段没台词的人不写 speaking with（他只是在画面里）', () => {
+    const line = buildSubjectDefinition({ ...chuci, subjectN: 1 }, 'zh', false)
+    expect(line).not.toContain('speaking with')
+    expect(line).not.toContain('(S1)')
+    expect(line).toContain('dark robe')
+  })
+
+  it('存稿清洗：摘掉没台词的人的音色槽，外观与英文稿原样保留', () => {
+    const defs = [
+      '<Subject 1> is Su He in <Picture 2>, a woman in her twenties, speaking with a young female voice, clear. (S1)',
+      '<Subject 2> is Lu Xing in <Picture 1>, a man around thirty, broad shoulders, speaking with a young male voice, hoarse. (S2)',
+      '<Subject 3> is Grandma Zhou in <Picture 3>, a woman around seventy, round face.'
+    ].join('\n')
+    // 本段只有 <Subject 1> 有台词
+    const out = stripIdleVoiceSlots(defs, new Set([1]))
+    expect(out).toContain('speaking with a young female voice')
+    expect(out).toContain('(S1)')
+    expect(out).not.toContain('young male voice')
+    expect(out).not.toContain('(S2)')
+    expect(out).toContain('<Subject 2> is Lu Xing in <Picture 1>, a man around thirty, broad shoulders.')
+    // 本来就不带的整行不动
+    expect(out).toContain('<Subject 3> is Grandma Zhou in <Picture 3>, a woman around seventy, round face.')
+  })
+
+  it('整段没人说话时全部摘掉（纯画面段就是这么被写坏的）', () => {
+    const defs = [
+      '<Subject 1> is A, x, speaking with a calm voice. (S1)',
+      '<Subject 2> is B, y, speaking with a low voice. (S2)'
+    ].join('\n')
+    const out = stripIdleVoiceSlots(defs, new Set())
+    expect(out).not.toContain('speaking with')
+    expect(out).not.toContain('(S')
+    expect(out).toBe('<Subject 1> is A, x.\n<Subject 2> is B, y.')
   })
 })
 
@@ -561,7 +653,16 @@ describe('字段派生', () => {
       voiceDescEn: 'a young male voice, slightly hoarse'
     }))
     const map = new Map(entities.map((e) => [e.id, e]))
-    const beats = [beat({ title: 'a', kind: 'action', entities: ['e_cave', 'e_chuci'] })]
+    // 楚辞本段有一句台词，才该带音色槽
+    const beats = [
+      beat({
+        title: 'a',
+        kind: 'dialogue',
+        speakerId: 'e_chuci',
+        entities: ['e_cave', 'e_chuci'],
+        dialogue: '我不信这世上没有解药。'
+      })
+    ]
 
     const en = deriveSubjectDefinitions(beats, {
       settings: { ...S, workLanguage: 'en' },
@@ -578,6 +679,30 @@ describe('字段派生', () => {
     })
     expect(zh).toMatch(/[\u4e00-\u9fff]/)
     expect(zh).toContain('speaking with')
+  })
+
+  it('subject_definitions：本段没台词的人不写 speaking with', () => {
+    const entities = ALL.map((e) => ({
+      ...e,
+      subjectN: e.id === 'e_chuci' ? 1 : 2,
+      nameEn: e.id === 'e_chuci' ? 'Chuci' : `${e.id}-EN`,
+      textDescEn: 'dark robe, pale skin',
+      voiceDescEn: 'a young male voice, slightly hoarse'
+    }))
+    const map = new Map(entities.map((e) => [e.id, e]))
+    /*
+     * 纯画面段：楚辞是 speaking 角色、也有音色，但这一段他一句台词都没有。
+     * `speaking with` 是现在分词，写上去 H3 就让他在画面里动嘴 ——
+     * 一段里几个会说话的角色同框，就是"所有人都在说话"。
+     */
+    const silent = [beat({ title: 's', kind: 'action', entities: ['e_cave', 'e_chuci'] })]
+    const quiet = deriveSubjectDefinitions(silent, {
+      settings: { ...S, workLanguage: 'zh' },
+      entityById: map
+    })
+    expect(quiet).toContain('<Subject 1> is 楚辞')
+    expect(quiet).not.toContain('speaking with')
+    expect(quiet).not.toContain('(S1)')
   })
 })
 

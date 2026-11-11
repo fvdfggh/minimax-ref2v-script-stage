@@ -18,7 +18,7 @@
  *   跑多了项目列表直接爆掉 —— 真发生过：147 个项目里 145 个是这么来的。
  *   起不来就 skip：宁可少测，也不往真实项目库里写东西。
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { deleteSeriesDeep } from '@/db'
 import { backendAssetUrl, backendListAssetFiles, getBackendBase, setBackendBase } from '@/core/backend'
@@ -50,6 +50,13 @@ let fx: Fixture
 
 suite('前后端联合：临时数据目录上的两级结构', () => {
   beforeAll(async () => {
+    /*
+     * 这个文件必须打**真** HTTP。前面的 spec 可能把全局 fetch 换成了假的
+     * （vitest 这边是 singleFork，同一个进程串行跑；文件顺序还按体量排），
+     * 不先还原的话，这里读到的会是别人编的 JSON —— 表现为
+     * `db.projects.toArray() 不是数组`，且单跑必过、全量必红。
+     */
+    vi.unstubAllGlobals()
     setActivePinia(createPinia())
     const series = useSeriesStore()
     await series.loadAll()

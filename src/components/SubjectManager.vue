@@ -72,6 +72,7 @@ import ImageGenModal from './ImageGenModal.vue'
 import type { HubBind } from '@/domain/hubJob'
 import SubjectSheetPanel from './SubjectSheetPanel.vue'
 import AssetPreview from './AssetPreview.vue'
+import { useSubjectSheetBatch, type SheetBatchKind } from '@/composables/useSubjectSheetBatch'
 
 /**
  * 白模预览带 three.js（和预演页共用一个 chunk）。主体管理本身是工作台首屏
@@ -170,6 +171,94 @@ const groups = computed(() => {
 })
 
 const cur = computed(() => registry.entities.find((e) => e.id === selectedId.value) ?? null)
+
+/* ------------------------- 多选 · 两种批量出图 ------------------------- */
+
+/**
+ * 多选只服务于设定图组的两件事：一次性出基模头、一次性出三视图。
+ *
+ * 场景 / 道具只有单张参考图、旁白只有声音，它们没有「组」也没有「三视图」，
+ * 所以卡片上不给勾选框 —— 勾了也只会是两个点了没反应的按钮。
+ *
+ * 批量计划与落库都放在 useSubjectSheetBatch：这里只管勾了谁、点了哪个动作。
+ */
+const sheetBatch = useSubjectSheetBatch()
+const selectedIds = ref<ID[]>([])
+const redoMaster = ref(false)
+const redoViews = ref(false)
+const batchBusy = ref<'' | SheetBatchKind>('')
+
+/** 当前能被勾选的角色（跟着搜索 / 类型筛选走，所见即所选） */
+const selectableCharacters = computed(() =>
+  filtered.value.filter((e) => e.type === 'character' && !e.voiceOnly)
+)
+const selectedCharacters = computed(() =>
+  selectedIds.value
+    .map((id) => registry.entityById.get(id))
+    .filter((e): e is Entity => !!e && e.type === 'character' && !e.voiceOnly)
+)
+
+function toggleSelect(id: ID) {
+  selectedIds.value = selectedIds.value.includes(id)
+    ? selectedIds.value.filter((x) => x !== id)
+    : [...selectedIds.value, id]
+}
+
+function selectAllVisible() {
+  const visible = selectableCharacters.value.map((e) => e.id)
+  selectedIds.value = [...new Set([...selectedIds.value, ...visible])]
+}
+
+function clearSelection() {
+  selectedIds.value = []
+}
+
+/** 主体被删掉时，勾选里别留下一个不存在的 id */
+watch(
+  () => registry.entities.map((e) => e.id).join(','),
+  () => {
+    const alive = new Set(registry.entities.map((e) => e.id))
+    selectedIds.value = selectedIds.value.filter((id) => alive.has(id))
+  }
+)
+
+async function runSheetBatch(kind: SheetBatchKind) {
+  if (batchBusy.value) return
+  const picked = selectedCharacters.value
+  if (!picked.length) {
+    message.warning('先勾选角色：只有角色有基模头 / 三视图')
+    return
+  }
+  batchBusy.value = kind
+  try {
+    const out = await sheetBatch.run(kind, picked.map((e) => e.id), {
+      projectId: props.projectId,
+      redo: kind === 'master' ? redoMaster.value : redoViews.value
+    })
+    const what = kind === 'master' ? '基模头' : '三视图'
+    if (out.queued) message.success(`已提交 ${out.queued} 张${what}到后台队列，出完自动入库`)
+    if (out.landed) message.success(`已生成并入库 ${out.landed} 张${what}`)
+    if (kind === 'view' && out.createdGroups) {
+      message.info(`${out.createdGroups} 个角色还没有组：已用基模头新建组，再往那一组出三视图`)
+    }
+    if (out.skipped.length) {
+      message.info(
+        `跳过 ${out.skipped.length} 项：${out.skipped.slice(0, 3).join('；')}${out.skipped.length > 3 ? ' …' : ''}`,
+        { duration: 8000 }
+      )
+    }
+    if (out.failed.length) {
+      message.error(`没成 ${out.failed.length} 项：${out.failed.slice(0, 2).join('；')}`, { duration: 8000 })
+    }
+    if (!out.queued && !out.landed && !out.failed.length) {
+      message.info('这批都已经有图了：勾上「已有也重出 / 再加一张」可以再出一批')
+    }
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
+  } finally {
+    batchBusy.value = ''
+  }
+}
 
 /** 记住每个项目上次选中的主体：改完刷新回来还停在同一个身上 */
 const selKey = () => `subjectManager:sel:${props.projectId}`
@@ -1538,6 +1627,43 @@ const usageOfCur = computed(() => {
         <div style="flex: 1" />
       </div>
 
+      <!-- 多选条：勾了才出现；两种操作，互不替代 -->
+      <div v-if="selectedIds.length && viewMode !== 'pending'" class="sm-batch">
+        <b>批量出图</b>
+        <span class="sm-batch-n">已选 {{ selectedCharacters.length }} 个角色</span>
+        <n-button size="tiny" quaternary @click="selectAllVisible">全选可见角色</n-button>
+        <n-button size="tiny" quaternary @click="clearSelection">取消多选</n-button>
+        <span class="sm-batch-sp" />
+        <div class="sm-batch-op">
+          <n-checkbox v-model:checked="redoMaster" size="small" title="不勾 = 只给还没有基模头的角色出">已有也重出</n-checkbox>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="batchBusy === 'master'"
+            :disabled="!selectedCharacters.length || !!batchBusy"
+            @click="runSheetBatch('master')"
+          >
+            一次性出基模头
+          </n-button>
+        </div>
+        <div class="sm-batch-op">
+          <n-checkbox v-model:checked="redoViews" size="small" title="不勾 = 只给还没有三视图的组出">已有也再加一张</n-checkbox>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="batchBusy === 'view'"
+            :disabled="!selectedCharacters.length || !!batchBusy"
+            @click="runSheetBatch('view')"
+          >
+            一次性出三视图
+          </n-button>
+        </div>
+        <div class="sm-batch-hint">
+          没有组的角色会先用基模头新建一组再出三视图（连基模头都没有的，先点「一次性出基模头」）；
+          已有组就认这组的组头。场景 / 道具 / 旁白不参与。
+        </div>
+      </div>
+
       <!-- 主体卡片：已登记按类型分区一排排铺开，待登记的放在最上面 -->
       <div ref="cardsEl" class="sm-cards scroll-pane">
       <!--
@@ -1626,7 +1752,10 @@ const usageOfCur = computed(() => {
               :refs="refsOf(e.id)"
               :scope="scope"
               :used="usedBy[e.id]?.length ?? 0"
+              :selectable="e.type === 'character' && !e.voiceOnly"
+              :selected="selectedIds.includes(e.id)"
               @open="openDetail(e)"
+              @select="toggleSelect(e.id)"
               @remove="removeSubject(e)"
             />
           </div>
@@ -2402,6 +2531,43 @@ const usageOfCur = computed(() => {
   width: 220px;
   flex: none;
 }
+
+/* 多选条：两组「开关 + 动作」并排，别把两种操作混成一颗按钮 */
+.sm-batch {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-soft);
+}
+.sm-batch b {
+  font-size: 12px;
+  color: var(--text);
+}
+.sm-batch-n {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.sm-batch-sp {
+  flex: 1;
+  min-width: 12px;
+}
+.sm-batch-op {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.sm-batch-hint {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted-3);
+}
+
 .sm-seg {
   display: inline-flex;
   padding: 2px;

@@ -911,12 +911,17 @@ class ComfyDriver(Driver):
                         #   而 payload 被 `_run` 的栈帧攥着 —— 一张 24 MiB 的参考图
                         #   base64 之后是 32 MiB 字符串，一直挂着纯属白占。
                         one_images[j] = None
+                sw, sh = _size_pair(item.get("size"))
                 batch_items.append(
                     {
                         "key": str(item.get("key") if item.get("key") is not None else idx),
                         "prompt": str(item.get("prompt") or ""),
                         "seed": _opt_int(item.get("seed")),
                         "refs": one_refs,
+                        # 逐条尺寸：一批里可以混着不同版式，编码屏障仍让
+                        # 所有 TE 先跑完、再跑所有采样器（见 imagegen.build_batch）。
+                        "width": _opt_int(item.get("width")) or sw,
+                        "height": _opt_int(item.get("height")) or sh,
                     }
                 )
             try:
@@ -1371,12 +1376,20 @@ class Qwen21InprocDriver(Driver):
             seed = _opt_int(one.get("seed"))
             if seed is None:
                 seed = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
+            # 逐条尺寸：整批仍然是一次引擎调用（TE 全部编完 → DiT 全部采完），
+            # 只是 EmptyLatentImage 每张各按自己的版式来。合并多个批量任务时
+            # 每个任务原本的顶层 size 会被写进它的每一条，别让它被别人的盖掉。
+            sw, sh = _size_pair(one.get("size"))
+            item_w = _opt_int(one.get("width")) or sw or width
+            item_h = _opt_int(one.get("height")) or sh or height
             jobs.append({
                 "key": str(one.get("key") if one.get("key") is not None else idx),
                 "prompt": prompt,
                 "seed": seed,
                 "refs": _refs_of(one, idx),
                 "out": str(outdir / f"qwen21-{stamp}-{idx}-{seed}.png"),
+                "width": item_w,
+                "height": item_h,
             })
 
         req = {
@@ -1425,6 +1438,10 @@ class Qwen21InprocDriver(Driver):
                 "secondsDecode": result.get("secondsDecode"),
                 "gpu": cfg.gpu.index,
                 "count": len(jobs),
+                "sizes": result.get("sizes") or [],
+                # 一批里全部 TE 编完才装 DiT、全部采完才装 VAE —— 合并请求
+                # 或逐条尺寸都不改变这个顺序，装卸次数永远是 1 而不是 N。
+                "stages": ["te", "dit", "vae"],
             }
             if len(jobs) > 1:
                 return InvokeResult(
@@ -1524,6 +1541,19 @@ def _opt_float(raw: Any) -> float | None:
         return float(raw)
     except (TypeError, ValueError) as exc:
         raise DriverError(f"不是数字：{raw!r}") from exc
+
+
+def _size_pair(raw: Any) -> tuple[int | None, int | None]:
+    """``"1024x576"`` → (1024, 576)。逐条尺寸允许一批里混着不同版式。"""
+    text = str(raw or "").strip().lower()
+    if "x" not in text:
+        return None, None
+    a, b = text.split("x", 1)
+    try:
+        w, h = int(a), int(b)
+    except ValueError:
+        return None, None
+    return (w, h) if w > 0 and h > 0 else (None, None)
 
 
 def _decode_image(item: Any) -> bytes:

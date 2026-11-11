@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_SETTINGS } from './types'
 import type { Beat, Entity, FieldSchema, Lang } from './types'
 import { issueScope, validateGlobal, validateSegment } from './rules'
+import { buildSubjectDefinition } from './registry'
 
 /**
  * 锁住 #8 的修复：英文终稿下「出场的实体缺 nameEn」必须报 error，
@@ -213,5 +214,120 @@ describe('段长上限可调时的超限提示', () => {
     expect(issue).toBeUndefined() // 正好卡在上限，合法
     const over = frameLimitIssue(158, false, 141)
     expect(over?.message).toContain('超过上限 141 帧')
+  })
+})
+
+/**
+ * 交付口径（逐字段英文优先，domain/lang.promptFields）带来的两个假警报：
+ *
+ *   ① 本地化之后的 subject_definitions 整行取英文词条，校验却拿中文词条逐字比
+ *      → 每一段都报 voice:verbatim-mismatch（模板剧集实测 568 条，全是假的）
+ *   ② 英文译好的字段在交付口径里本来就是英文，「该是中文」的检查再拿它判
+ *      → 每一段都报 lang:not-zh
+ *
+ * 两者都不是内容错，是校验看错了那一份。
+ */
+describe('交付口径下的音色校验（中英词条都合法）', () => {
+  const suhe = ent('suhe', {
+    name: '苏禾',
+    nameEn: 'Su He',
+    kind: 'speaking',
+    subjectN: 1,
+    sx: 1,
+    voiceDesc: '青年女声，语速偏慢，音色清亮克制',
+    voiceDescEn: 'a young female voice, slow-paced, clear and restrained'
+  })
+  const b = beat('b1', 0, { entities: ['suhe'], sceneId: 'cave', kind: 'dialogue' })
+
+  function defsIssues(line: string, lang: Lang) {
+    return validateSegment(
+      { beats: [b], narrativeBeats: [b], fields: { subject_definitions: line }, seam: null },
+      { settings: DEFAULT_SETTINGS, entityById: new Map([[suhe.id, suhe]]), schema: [], lang }
+    ).filter((i) => i.ruleId === 'voice:verbatim-mismatch')
+  }
+
+  it('中文词条 → 不报', () => {
+    expect(defsIssues(buildSubjectDefinition(suhe, 'zh'), 'zh')).toEqual([])
+  })
+
+  it('已本地化：英文词条 + 中文项目设置 → 也不报', () => {
+    expect(defsIssues(buildSubjectDefinition(suhe, 'en'), 'zh')).toEqual([])
+  })
+
+  it('英文词条 + 英文项目设置 → 不报', () => {
+    expect(defsIssues(buildSubjectDefinition(suhe, 'en'), 'en')).toEqual([])
+  })
+
+  it('真改了音色（两种词条都对不上）→ 仍然报', () => {
+    const line = buildSubjectDefinition(suhe, 'zh').replace(suhe.voiceDesc!, '低沉男声')
+    expect(defsIssues(line, 'zh')).toHaveLength(1)
+  })
+
+  it('跨段漂移不因中英混排而误报', () => {
+    const seg = (line: string) => ({
+      beats: [b],
+      fields: { subject_definitions: line }
+    })
+    const ctx = {
+      settings: DEFAULT_SETTINGS,
+      entityById: new Map([[suhe.id, suhe]]),
+      schema: [] as FieldSchema[],
+      lang: 'zh' as Lang
+    }
+    const mixed = validateGlobal(
+      {
+        entities: [suhe],
+        beats: [b],
+        segments: [seg(buildSubjectDefinition(suhe, 'zh')), seg(buildSubjectDefinition(suhe, 'en'))]
+      },
+      ctx
+    ).filter((i) => i.ruleId === 'voice:drift')
+    expect(mixed).toEqual([])
+
+    const drifted = validateGlobal(
+      {
+        entities: [suhe],
+        beats: [b],
+        segments: [
+          seg(buildSubjectDefinition(suhe, 'zh')),
+          seg(buildSubjectDefinition(suhe, 'zh').replace(suhe.voiceDesc!, '低沉男声'))
+        ]
+      },
+      ctx
+    ).filter((i) => i.ruleId === 'voice:drift')
+    expect(drifted).toHaveLength(1)
+  })
+})
+
+describe('交付口径下的「该是中文」检查看中文工作稿', () => {
+  const EN = {
+    summary: '[reference generation] Su He stops at the entrance.',
+    overall_soundscape: 'Rain on stone.',
+    non_diegetic_music: 'N/A'
+  }
+  const ZH = {
+    summary: '[reference generation] 雨夜，苏禾在入口停下。',
+    overall_soundscape: '雨点敲在石面上。',
+    non_diegetic_music: 'N/A'
+  }
+  const b = beat('b1', 0, { entities: ['hero'], sceneId: 'cave' })
+
+  function notZh(fields: Record<string, string>, draft?: Record<string, string>) {
+    return validateSegment(
+      { beats: [b], narrativeBeats: [b], fields, draft, seam: null },
+      { settings: DEFAULT_SETTINGS, entityById: new Map([[hero.id, hero]]), schema: [], lang: 'zh' }
+    ).filter((i) => i.ruleId === 'lang:not-zh')
+  }
+
+  it('已本地化：交付字段是英文，但中文草稿在 → 不报', () => {
+    expect(notZh(EN, ZH)).toEqual([])
+  })
+
+  it('中文草稿本身被写成英文 → 照报（N/A 不算漏写中文）', () => {
+    expect(notZh(EN, EN).map((i) => i.field)).toEqual(['summary', 'overall_soundscape'])
+  })
+
+  it('不传草稿时退回交付字段（老行为不变）', () => {
+    expect(notZh(EN).map((i) => i.field)).toEqual(['summary', 'overall_soundscape'])
   })
 })

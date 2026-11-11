@@ -392,7 +392,17 @@ const PASS_WIRE: Record<SegmentPass, string> = { first: '1st', second: '2nd' }
  */
 export function comfySegmentClipUrl(
   base: string,
-  opts: { nodeId: string; workflowName: string; index: number; pass: SegmentPass }
+  opts: {
+    nodeId: string
+    workflowName: string
+    index: number
+    pass: SegmentPass
+    /**
+     * 这一集。节点按它选本集的槽位表 —— 所有剧集共用同一个缓存目录，
+     * 不带就等于让节点去读"全剧共用"那张表，播放器可能放成别集的段。
+     */
+    episodeId?: string
+  }
 ): string {
   const qs = new URLSearchParams({
     base: (base || '').trim(),
@@ -401,6 +411,8 @@ export function comfySegmentClipUrl(
     index: String(opts.index),
     variant: PASS_WIRE[opts.pass]
   })
+  const episodeId = String(opts.episodeId ?? '').trim()
+  if (episodeId) qs.set('episode_id', episodeId)
   return `${getBackendBase()}/api/comfy/clip?${qs.toString()}`
 }
 
@@ -430,7 +442,19 @@ interface StatusProbeBody {
   node_id: string
   workflow_name: string
   timeline_data: string
+  /**
+   * 这一集。时间线里已经带了 `episodeId` 时可不传（节点以时间线为准）；
+   * 老时间线没有它，就必须在这里补 —— 否则节点只能读全剧共用的那张槽位表。
+   */
+  episode_id?: string
   source?: string
+  /**
+   * 只问这几段（节点侧按段过滤）。
+   *
+   * 不传 = 整条时间线逐段回答；传了 = 只算这几段。交付页「选哪段探哪段」
+   * 就是靠它：单段 4ms，40 段 150ms，不必为了看一眼某段把整集重扫一遍。
+   */
+  indices?: number[]
 }
 
 /**
@@ -438,34 +462,41 @@ interface StatusProbeBody {
  *
  * 时间线必须和**提交时**那份一致：节点是按 index 找缓存槽的，时间线一改，
  * index 就落到别的段上。所以调用方要传提交用的那份 timeline。
+ *
+ * `timeoutSec` 仍按段数放大（见 `probeTimeoutSec`），但**正常早就不该用到它**：
+ * 以前 284 段一探要 60 秒，是因为节点建 plan 时把每一段的参考图都解码了一遍
+ * （4 张图 × 284 段）；现在参考图改成按需解码，整集实测 1.1 秒、单段 4ms。
+ * 超时留大只是给慢盘/老节点兜底。
  */
 export async function comfySegmentExportStatus(
   base: string,
   body: StatusProbeBody,
-  pass: SegmentPass
+  pass: SegmentPass,
+  timeoutSec = 30
 ): Promise<SegmentExportRow[]> {
   const res = await comfyProxy<{ segments?: SegmentExportRow[]; error?: string }>(
     base,
     'POST',
     '/minimax/director_opt/segment_export_status',
     { ...body, source: PASS_WIRE[pass] },
-    30
+    timeoutSec
   )
   if (!res.ok) throw new Error(res.json?.error || res.text || `HTTP ${res.status}`)
   return res.json?.segments ?? []
 }
 
-/** 二采可用性：知道哪段有 `seg2_*` latent（做过二采） */
+/** 二采可用性：知道哪段有 `seg2_*` latent（做过二采）。同样按段数给超时 */
 export async function comfySecondSampleStatus(
   base: string,
-  body: StatusProbeBody
+  body: StatusProbeBody,
+  timeoutSec = 30
 ): Promise<SecondSampleRow[]> {
   const res = await comfyProxy<{ segments?: SecondSampleRow[]; error?: string }>(
     base,
     'POST',
     '/minimax/director_opt/second_sample_status',
     body,
-    30
+    timeoutSec
   )
   if (!res.ok) throw new Error(res.json?.error || res.text || `HTTP ${res.status}`)
   return res.json?.segments ?? []

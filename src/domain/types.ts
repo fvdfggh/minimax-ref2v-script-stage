@@ -1173,6 +1173,17 @@ export interface ProjectSettings {
   establishingFrames: number
   sceneSwitchFrames: number
   /**
+   * 单个镜头（Beat）的最短帧数，0 = 不设下限。
+   *
+   * 台词按字算、动作按 kind 默认值算，短镜头很容易落到 1～1.5 秒 ——
+   * 一个「点头」半秒就过去了，剪出来像抽帧。设了下限之后，任何非自动片段
+   * 的时长都不低于它（帧 × fps 换算成秒）。
+   *
+   * 只夹「镜头」：preshoot / tail_cut / black 这些自动片段是接缝用的技术段，
+   * 拉长就破坏了接缝节奏，不参与下限。
+   */
+  minShotFrames?: number
+  /**
    * 设定图拼接的版式配置（「组头 + 三视图」拼成一张参考图时的像素密度 /
    * 比例 / 头部占比）。这是**项目级单一来源**：出头图、三视图、场景图的出图
    * 尺寸都从它推导，而不是各自写死常量。
@@ -1213,6 +1224,7 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
   insertFrames: 12,
   establishingFrames: 24,
   sceneSwitchFrames: 7,
+  minShotFrames: 0,
   keyframeLayout: 'head_tail',
   // 拼接默认 = 老数据的 1376×768 / 头占约 1/3（448/1376）
   compose: { megapixels: 1.0, ratio: 16 / 9, headProportion: 448 / 1376 }

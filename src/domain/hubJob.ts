@@ -243,6 +243,25 @@ export interface HubWatchStatus {
   active: number
   total: number
   lastError: string
+  /*
+   * 队列健康字段。老后端不返回这些，所以全部按可选处理 —— 少一个字段只该
+   * 少一行提示，不该让整个面板读不出来（旧版 `/api/hub/watch` 只有上面那些）。
+   */
+  /** 当前这一跑已经跑了多少秒 */
+  runningAgeSec?: number
+  /** 这一跑按类型该在多少秒内回来 */
+  runningTimeoutSec?: number
+  /** 超过了时限还没回来：队列正在等它，暂时不放行下一条 */
+  stalled?: boolean
+  /** 自愈次数（幽灵标记 / 线程重启 / 僵死放弃都会 +1） */
+  recoveries?: number
+  /** 判定僵死并放弃的条数 */
+  abandoned?: number
+  runnerAlive?: boolean
+  loopAlive?: boolean
+  guardAlive?: boolean
+  /** 最近一次自愈「几点 · 为什么」 */
+  lastRecovery?: string
 }
 
 /** 下单：body 就是原来浏览器要直发给聚合服务的那份，后端不重新拼参数 */

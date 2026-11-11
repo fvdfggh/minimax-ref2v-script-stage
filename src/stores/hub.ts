@@ -559,7 +559,15 @@ export const useHubStore = defineStore('hub', () => {
      * 后台那条记录一直等着，不会丢，也不会写错。
      */
     const project = useProjectStore()
-    if (project.currentId && project.currentId !== job.projectId) return
+    const registry = useRegistryStore()
+    /*
+     * 「拿的是哪个项目的上下文」以 registry 真正载入的那份为准。
+     * 项目层（母版）打开的是 series，project.currentId 却可能还停在某一集 ——
+     * 只比 currentId 会把 projectId=series 的任务永远挂起，图明明出了却没人入库。
+     * 老数据 / 测试桩没有 loadedProjectId 时退回原来的口径。
+     */
+    const loadedPid = registry.loadedProjectId ?? project.currentId
+    if (loadedPid && loadedPid !== job.projectId) return
     if (!claimApply(job.id)) return
     applying.add(job.id)
     const failed: string[] = []
@@ -571,7 +579,6 @@ export const useHubStore = defineStore('hub', () => {
       )
     }
     try {
-      const registry = useRegistryStore()
       /*
        * 固化音色的产物是任务行里那份 result（音色文件在 C:/s2/voices 下），
        * 没有 output 可循环。音色候选按设计不写回主体，但也得打卡，

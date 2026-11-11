@@ -1251,6 +1251,7 @@ def build_batch(
     notes: list[str] = []
     want_neg = (negative or "").strip()
     branches: list[dict] = []
+    branch_sizes: list[list[int]] = []
 
     # 新节点 id 统一从一个计数器发：以前按"支路号 * 1000"错开，条数一多
     # （第 6 条就是 5000 段）就会和负向编码器的号撞上 —— 撞了不会报错，
@@ -1342,15 +1343,21 @@ def build_batch(
             neg_ref = batch[mapping[plan["sampler"]]]["inputs"].get("negative")
 
         latent_id = mapping.get(plan["latent"]) if plan["latent"] else None
+        # 每一条可以有自己的版式（合并后的批量任务、主体基模头 / 三视图）。
+        # 尺寸只改这一支路的 EmptyLatentImage，不拆批、不动「全部 TE → 全部
+        # 采样器」的编码屏障 —— 装卸成本只付一次。
+        item_w = item.get("width") or width
+        item_h = item.get("height") or height
         if latent_id:
             lin = batch[latent_id]["inputs"]
             # 宽高必须齐到 16：EmptyLatentImage 先 //8、再由 downscale_ratio_spacial
             # 缩一半，非 16 倍数会被 round 掉（1032 -> 1024），出图尺寸悄悄变小。
             # 没给的那一边也要拿原值对齐，否则工作流里留着 1000 一样会被改。
-            lin["width"] = _align_latent_side(width if width else (lin.get("width") or DEFAULT_W))
-            lin["height"] = _align_latent_side(height if height else (lin.get("height") or DEFAULT_H))
+            lin["width"] = _align_latent_side(item_w if item_w else (lin.get("width") or DEFAULT_W))
+            lin["height"] = _align_latent_side(item_h if item_h else (lin.get("height") or DEFAULT_H))
             lin["batch_size"] = 1
-        elif width or height:
+            branch_sizes.append([lin["width"], lin["height"]])
+        elif item_w or item_h:
             notes.append("工作流里没有空 latent 节点，尺寸没改")
 
         s_id = mapping[plan["sampler"]]
@@ -1403,6 +1410,7 @@ def build_batch(
         "barrier": barrier,
         "refs": plan.get("refs", False),
         "sizePx": size_px,
+        "sizesPx": branch_sizes,
         "notes": notes,
     }
     return batch, branches, report

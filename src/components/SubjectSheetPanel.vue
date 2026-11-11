@@ -24,6 +24,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { NButton, NInput, NPopconfirm, NTag, useMessage } from 'naive-ui'
 import ImageGenModal from './ImageGenModal.vue'
 import AssetPreview from './AssetPreview.vue'
+import ImageLibraryPicker from './imagegen/ImageLibraryPicker.vue'
 import AiWrite from './common/AiWrite.vue'
 import { useImageStore, type RefCandidate } from '@/stores/images'
 import { useProjectStore } from '@/stores/project'
@@ -253,20 +254,23 @@ function startHead(groupId: ID | null) {
     ? (findGroup(sheet.value, groupId)?.variant ?? '')
     : variantDraft.value.trim()
 
-  // 新建组：用用户选中的底图（默认基模头），不强制基模头必须存在
+  // 新建组：用用户选中的底图（默认基模头，也可以是图库 / 上传的一张）
   if (groupId === null) {
     const base = selectedNewBase()
     if (!base) {
-      message.warning('还没有任何一张图可以当底图：先生成基模头，或从已有组里挑一张')
+      message.warning('还没有底图：从图库挑一张、上传一张，或先生成基模头')
       return
     }
     const isMaster = base.id === master.value?.id
+    // 参考图的「这是谁」必须是这张脸的主人：用户从图库借了别人的图，写成本角色的名字
+    // 等于告诉模型「这就是他」—— 脸会被当成同一个人硬揉。
+    const owner = isMaster ? '基模头' : `参考 · ${newBaseOwner.value || liveEntity.value.name}`
     gen.value = {
       slot: 'head',
       title: '新建一组：组头',
       prompt: images.sheetPrompt(props.entity.id, 'head', variant),
       base: urlOf(base),
-      refs: [refOf(base, isMaster ? '基模头' : `参考 · ${liveEntity.value.name}`)],
+      refs: [refOf(base, owner)],
       size: headGenSize.value,
       groupId: null,
       replacing: null,
@@ -275,21 +279,30 @@ function startHead(groupId: ID | null) {
     return
   }
 
-  // 重出组头：固定拿基模头当底图（保持同一张脸，只改造型）
-  if (!master.value) {
-    message.warning('先生成基模头：重出组头要由它编辑出来')
+  /*
+   * 重出组头：优先拿基模头当底图（保持同一张脸，只改造型）。
+   *
+   * 没有基模头时退回**这一组现在的组头** —— 现在「新建一组」可以直接用图库 /
+   * 上传的一张图起头（角色可能从头到尾没生成过基模头），那条路上如果还硬要
+   * 基模头，"重出组头"就永远是死的。拿它自己的组头改，脸同样不跑。
+   */
+  const cur = findGroup(sheet.value, groupId)
+  const curHead = cur?.headId ? registry.sheetAssetById(cur.headId) : null
+  const base = master.value ?? curHead
+  if (!base) {
+    message.warning('这一组还没有组头：先生成基模头，或从图库挑一张当组头')
     return
   }
   gen.value = {
     slot: 'head',
     title: '重出组头（保持同一张脸，只改造型）',
     prompt: images.sheetPrompt(props.entity.id, 'head', variant),
-    base: masterUrl.value,
-    refs: [refOf(master.value, '基模头')],
+    base: urlOf(base),
+    refs: [refOf(base, base.id === master.value?.id ? '基模头' : `参考 · ${liveEntity.value.name}`)],
     size: headGenSize.value,
     groupId,
-    replacing: findGroup(sheet.value, groupId)?.headId ?? null,
-    bind: slotBind('head', { groupId, replaceAssetId: findGroup(sheet.value, groupId)?.headId })
+    replacing: cur?.headId ?? null,
+    bind: slotBind('head', { groupId, replaceAssetId: cur?.headId })
   }
 }
 
@@ -298,10 +311,18 @@ function startHead(groupId: ID | null) {
  * 这样编辑一张三视图可以对照多张脸（换人 / 统一风格），而不是只能照着当前这一组头。
  */
 const headRefCandidates = computed<RefCandidate[]>(() => {
-  const heads: Asset[] = []
-  if (master.value) heads.push(master.value)
-  for (const g of groups.value) if (g.head) heads.push(g.head)
-  return heads.map((a, i) => refOf(a, `头 · ${i === 0 ? '基模头' : groups.value.find((x) => x.head?.id === a.id)?.label ?? '组头'}`))
+  const out: RefCandidate[] = []
+  // 同一张素材可能被多个组当组头（新建组默认就指着基模头），
+  // 参考图列表里重复出现只会把提示词的 <imageN> 编号撑乱 —— 按素材去重。
+  const seen = new Set<ID>()
+  const push = (a: Asset, label: string) => {
+    if (seen.has(a.id)) return
+    seen.add(a.id)
+    out.push(refOf(a, label))
+  }
+  if (master.value) push(master.value, '头 · 基模头')
+  for (const g of groups.value) if (g.head) push(g.head, `头 · ${g.label} · 组头`)
+  return out
 })
 
 /**
@@ -611,6 +632,24 @@ const variantDraft = ref('')
 
 /** 新建一组时拿哪张图当底图 / 参考（默认基模头）。不强制基模头必须存在。 */
 const newBaseId = ref<ID | ''>('')
+/**
+ * 从「图库 / 本机上传」挑的那张底图。
+ *
+ * 以前新建一组只能从「基模头 / 已有的组头」里选，角色还没生成基模头时这一步是死的：
+ * 想先用一张现成的脸（项目里别的图、手上刚画的头像）起一组，只能先去别处生成一遍。
+ * 现在底图可以是**任意一张现成图**，不必先是基模头。
+ */
+const newBaseAssetId = ref<ID | ''>('')
+/** 这张底图是谁（拼进参考图里的「这是谁」，用错名字等于告诉模型换个人） */
+const newBaseOwner = ref('')
+const libOpen = ref(false)
+const newBaseInput = ref<HTMLInputElement | null>(null)
+
+const newBaseAsset = computed<Asset | null>(() => {
+  const id = newBaseAssetId.value
+  if (!id) return null
+  return registry.assets.find((a) => a.id === id) ?? null
+})
 
 /**
  * 可选底图：只允许**基模头**或**由基模头编辑出来的组头**。
@@ -625,13 +664,110 @@ const newBaseOptions = computed(() => {
   return opts
 })
 
-/** 实际选中的底图素材：优先 newBaseId，缺省回退基模头 */
+/** 还能不能开一组：有下拉里的头，或者挑了图库 / 上传的一张 */
+const canStartNewGroup = computed(
+  () => !!newBaseAsset.value || newBaseOptions.value.length > 0
+)
+
+/** 从图库里挑一张当底图 */
+function pickLibBase(img: { assetId: ID; title: string }) {
+  newBaseAssetId.value = img.assetId
+  newBaseOwner.value = img.title
+  libOpen.value = false
+}
+
+/** 本机上传一张当底图：进 assets（不占 Picture N），只是这一组的起画图 */
+async function onNewBasePick(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  const pid = project.currentId
+  if (!pid || busy.value) return
+  busy.value = true
+  try {
+    const asset = await registry.addSheetImage(pid, props.entity.id, file, '底图')
+    bust.value++
+    newBaseAssetId.value = asset.id
+    newBaseOwner.value = liveEntity.value.name
+    message.success('已作为这一组的底图')
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 实际选中的底图素材：图库 / 上传的优先，其次下拉里的，缺省回退基模头 */
 function selectedNewBase(): Asset | null {
+  if (newBaseAsset.value) return newBaseAsset.value
   const id = newBaseId.value || master.value?.id
   if (!id) return null
   if (master.value?.id === id) return master.value
   for (const g of groups.value) if (g.head?.id === id) return g.head
   return null
+}
+
+/**
+ * 新建一组的两条路，由用户**先选**，不再由代码替他猜：
+ *
+ *   direct —— 直接用：拿选中的那张（默认基模头）当本组组头，零出图、零等待。
+ *             基础造型本来就是基模头这一套，很多组只是「衣橱里再挂一件」。
+ *   synth  —— 合成：拿选中的那张当底图走图生图，出一张新组头再建组。
+ *             要换季 / 换年龄 / 加伤妆时走这条。
+ *
+ * 之前是「主按钮直接建、次按钮才生成」，主次由按钮决定 —— 用户想合成的时候
+ * 得自己找到那个次要按钮，看着就像"又背着我决定了"。现在做成显式二选一。
+ */
+const newMode = ref<'direct' | 'synth'>('direct')
+
+/** 模式文案跟着底图走：底图就是基模头时叫「直接用基模头」，否则叫「直接用这张图」 */
+const newDirectLabel = computed(() =>
+  selectedNewBase()?.id === master.value?.id ? '直接用基模头' : '直接用这张图'
+)
+
+/** 用现成图**直接**开一组：这张图就是本组组头，不跑图生图 */
+async function createDirectGroup() {
+  const base = selectedNewBase()
+  if (!base) {
+    message.warning('还没有底图：先从图库挑一张、上传一张，或生成基模头')
+    return
+  }
+  if (busy.value) return
+  busy.value = true
+  try {
+    await registry.setRefSheet(
+      props.entity.id,
+      addGroup(sheet.value, {
+        id: uid('grp'),
+        label: nextGroupLabel(sheet.value),
+        headId: base.id,
+        viewIds: [],
+        variant: variantDraft.value.trim() || undefined,
+        createdAt: now()
+      })
+    )
+    variantDraft.value = ''
+    const isMaster = base.id === master.value?.id
+    message.success(
+      isMaster
+        ? '已新建一组：组头就是基模头（要换造型就把上面切成「合成新造型」）'
+        : '已新建一组：组头就是这张图（要换造型就把上面切成「合成新造型」）'
+    )
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 「＋ 新建一组」按当前模式分派：直接用 = 只建组；合成 = 图生图出图后建组 */
+function onNewGroup() {
+  if (newMode.value === 'synth') {
+    startHead(null)
+    return
+  }
+  void createDirectGroup()
 }
 
 function refOf(a: Asset, label: string): RefCandidate {
@@ -786,17 +922,24 @@ watch(
 
 /* ------------------------------ 删 / 改 ------------------------------ */
 
-async function dropImage(asset: Asset) {
+async function dropImage(asset: Asset, groupId?: ID) {
   // 共享素材（基模头 / 被别的组引用）只能摘引用、不能真删本体。
   if (sheet.value.masterId === asset.id) {
     message.warning('这是全局基模头，不能删：改用它的那一组即可')
     return
   }
-  let shared = false
+  /*
+   * 还被**别的**组当组头 / 三视图用的，也不能在这里删。
+   *
+   * 原来算出了 `shared` 却没用 —— 删一张被两组共享的头，另一组当场变黑洞。
+   * 新建组默认就指着底图那一张，共享只会更常见，所以这里真的拦住。
+   * 当前这一组要跳过：它自己当然引用着这张，否则谁都删不掉。
+   */
   for (const other of sheet.value.groups) {
+    if (groupId && other.id === groupId) continue
     if (other.headId === asset.id || other.viewIds.includes(asset.id)) {
-      shared = true
-      break
+      message.warning('这张图还被别的组引用：先在那一组换掉，再删这里')
+      return
     }
   }
   await registry.removeSheetImage(props.entity.id, asset.id)
@@ -1335,24 +1478,53 @@ async function playCandidate(c: VoiceCandidate) {
 
     <!-- 新建组 -->
     <div v-if="!voiceOnly" class="newgrp">
-      <span class="newgrp-lb">底图</span>
-      <n-select
-        :value="newBaseId || master?.id || null"
-        :options="newBaseOptions"
-        size="small"
-        style="width: 200px"
-        placeholder="基模头 / 某组头"
-        @update:value="(v: ID | null) => { newBaseId = v ?? '' }"
-      />
-      <n-input
-        v-model:value="variantDraft"
-        size="small"
-        class="newgrp-variant"
-        placeholder="变体要求（可空）：换季军大衣 / 老了十岁 / 头发湿透"
-      />
-      <n-button size="small" type="primary" :disabled="!newBaseOptions.length || busy" @click="startHead(null)">
-        + 新建一组
-      </n-button>
+      <!-- 先选路：直接用 / 合成。不替用户决定 -->
+      <div class="newgrp-row">
+        <n-radio-group v-model:value="newMode" size="small" class="newgrp-mode">
+          <n-radio-button value="direct">{{ newDirectLabel }}</n-radio-button>
+          <n-radio-button value="synth">合成新造型</n-radio-button>
+        </n-radio-group>
+        <span class="newgrp-tip">
+          {{ newMode === 'synth' ? '拿底图图生图，出一张新组头再建组' : '不生成，这张图就是本组组头' }}
+        </span>
+      </div>
+      <div class="newgrp-row">
+        <span class="newgrp-lb">{{ newMode === 'synth' ? '底图' : '组头' }}</span>
+        <!-- 从图库 / 本机挑的：直接把那张摆出来，可换可退 -->
+        <div v-if="newBaseAsset" class="newgrp-pick" :title="`这一组由「${newBaseOwner || liveEntity.name}」的这张图起画`">
+          <img :src="urlOf(newBaseAsset) ?? ''" alt="" />
+          <span class="newgrp-pick-t">{{ newBaseOwner || liveEntity.name }} · 已选</span>
+          <n-button size="tiny" quaternary @click="newBaseAssetId = ''">换掉</n-button>
+        </div>
+        <template v-else>
+          <n-select
+            :value="newBaseId || master?.id || null"
+            :options="newBaseOptions"
+            size="small"
+            style="width: 176px"
+            placeholder="还没基模头 · 从图库挑"
+            @update:value="(v: ID | null) => { newBaseId = v ?? '' }"
+          />
+          <n-button size="small" secondary :disabled="busy" @click="libOpen = true">图库</n-button>
+          <n-button size="small" secondary :disabled="busy" @click="newBaseInput?.click()">上传</n-button>
+        </template>
+        <n-input
+          v-model:value="variantDraft"
+          size="small"
+          class="newgrp-variant"
+          :placeholder="newMode === 'synth' ? '变体要求：换季军大衣 / 老了十岁' : '变体要求（可空，切到合成时才用）'"
+        />
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="!canStartNewGroup || busy"
+          :title="newMode === 'synth' ? '拿底图图生图合成一张新组头（要等出图）' : '不生成：这张图直接当本组组头'"
+          @click="onNewGroup()"
+        >
+          {{ newMode === 'synth' ? '合成并新建一组' : '+ 新建一组' }}
+        </n-button>
+      </div>
+      <input ref="newBaseInput" type="file" accept="image/*" hidden @change="onNewBasePick" />
     </div>
 
     <!-- 组列表 -->
@@ -1411,7 +1583,7 @@ async function playCandidate(c: VoiceCandidate) {
             <div v-else class="ph">还没有组头<br />（由基模头编辑）</div>
             <div v-if="g.head" class="ops">
               <button class="op op-edit" title="改提示词重出（替换这张组头）" @click.stop="startHeadEdit(g.id)">改</button>
-              <button class="op op-del" title="删除组头" @click="dropImage(g.head)">删</button>
+              <button class="op op-del" title="删除组头" @click="dropImage(g.head, g.id)">删</button>
             </div>
           </div>
           <div v-if="g.variant" class="variant" :title="g.variant">变体：{{ g.variant }}</div>
@@ -1431,7 +1603,7 @@ async function playCandidate(c: VoiceCandidate) {
             <div class="ops">
               <button class="op op-see" title="看大图" @click.stop="openPreview(v)">看</button>
               <button class="op op-edit" title="改提示词重出（替换这张）" @click.stop="startViewEdit(g.id, v)">改</button>
-              <button class="op op-del" title="删除这张" @click.stop="dropImage(v)">删</button>
+              <button class="op op-del" title="删除这张" @click.stop="dropImage(v, g.id)">删</button>
             </div>
           </div>
           <!-- 空位：显示提示词 + 生成按钮 -->
@@ -1473,7 +1645,11 @@ async function playCandidate(c: VoiceCandidate) {
 
     <div v-if="!voiceOnly && !groups.length" class="empty-all">
       还没有任何一组造型
-      <InfoTip size="sm" :width="300" text="先生成基模头，再「新建一组」—— 每一组都是一套造型的完整设定。" />
+      <InfoTip
+        size="sm"
+        :width="340"
+        text="上面那行「底图」挑一张起画的图：基模头、某个组头，或从图库 / 本机上传一张现成的脸 —— 不必先有基模头就能「+ 新建一组」。每一组都是一套造型的完整设定。"
+      />
     </div>
 
     <!-- 拼接参考图 + 自动备注 -->
@@ -1547,6 +1723,14 @@ async function playCandidate(c: VoiceCandidate) {
       :show="!!preview"
       :asset="preview"
       @update:show="(v: boolean) => { if (!v) preview = null }"
+    />
+
+    <!-- 图库：从项目里已入库的图挑一张当这一组的底图（不必先是基模头） -->
+    <ImageLibraryPicker
+      v-model:show="libOpen"
+      mode="base"
+      :base-url="urlOf(newBaseAsset)"
+      @select-base="pickLibBase"
     />
   </div>
 </template>
@@ -1769,6 +1953,11 @@ async function playCandidate(c: VoiceCandidate) {
 /* 新建组 */
 .newgrp {
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.newgrp-row {
+  display: flex;
   gap: 8px;
   align-items: center;
   flex-wrap: wrap;
@@ -1777,9 +1966,42 @@ async function playCandidate(c: VoiceCandidate) {
   font-size: 12px;
   color: var(--muted);
 }
+/* 「直接用 / 合成」二选一：行首，说明文字跟在后面 */
+.newgrp-mode {
+  flex: none;
+}
+.newgrp-tip {
+  font-size: 12px;
+  color: var(--muted);
+}
 .newgrp-variant {
   flex: 1;
   min-width: 160px;
+}
+/* 从图库 / 上传挑好的底图：缩略图 + 是谁 + 换掉 */
+.newgrp-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  max-width: 260px;
+}
+.newgrp-pick img {
+  width: 30px;
+  height: 30px;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+}
+.newgrp-pick-t {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 组 */

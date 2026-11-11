@@ -429,7 +429,7 @@ export const useImageStore = defineStore('images', () => {
   const batchTotal = ref(0)
 
   async function generateBatch(
-    items: { key: string; prompt: string; seed?: number; refs?: ImageRef[] }[],
+    items: { key: string; prompt: string; seed?: number; refs?: ImageRef[]; size?: string }[],
     opts: {
       size?: string
       /**
@@ -444,6 +444,13 @@ export const useImageStore = defineStore('images', () => {
         byKey?: Record<string, HubBindItem>
         episodeId?: string
         episodeName?: string
+        /**
+         * 素材落库的目标项目。默认取 `project.currentId`（当前打开的集），
+         * 但「项目层主体管理」打开的是母版（series），当前集可能完全是另一个 ——
+         * 不给这一项，批量出的图会落错目录，队列几分钟后按 job.projectId 也就
+         * 找不到主体。
+         */
+        projectId?: string
         noWait?: boolean
       }
       signal?: AbortSignal
@@ -465,11 +472,12 @@ export const useImageStore = defineStore('images', () => {
           key: it.key,
           prompt: it.prompt,
           seed: it.seed ?? Math.floor(Math.random() * 2 ** 31),
-          images: await imagesFor(undefined, it.refs)
+          images: await imagesFor(undefined, it.refs),
+          size: it.size
         })
       }
       const target = hubTargetFor(p.baseUrl, 'images')
-      const pid = String(project.currentId ?? '')
+      const pid = String(opts.task?.projectId ?? project.currentId ?? '')
       if (target && pid) {
         // 一次提交 = 后端队列里的一条任务：装卸一次权重，采样 N 张
         batchLabel.value = `一次提交 ${items.length} 张 · 后端排队中`
@@ -489,7 +497,10 @@ export const useImageStore = defineStore('images', () => {
               key: b.key,
               prompt: b.prompt,
               seed: b.seed,
-              images: b.images
+              images: b.images,
+              // 逐条尺寸：一批里混着不同版式也只提交一次，聚合服务内部
+              // 仍然是「全部 TE → 全部 DiT」，不会为尺寸多装一次权重。
+              size: b.size
             })),
             response_format: 'b64_json'
           }
@@ -532,11 +543,28 @@ export const useImageStore = defineStore('images', () => {
           return blob ? { key: it.key, blob } : { key: it.key, error: '服务没有返回这一张' }
         })
       }
+      /*
+       * 直连供应商（不是本机聚合服务）：它可能只认请求顶层那一个 size，
+       * 所以按尺寸分桶，每桶仍是一次请求。聚合服务那条腿在下面永远只发
+       * 一次 —— 它能逐条吃尺寸，TE 与 DiT 各只装一次。
+       */
+      const groups = new Map<string, ImageBatchItem[]>()
+      for (const b of batch) {
+        const size = b.size ?? opts.size ?? DEFAULT_SIZE
+        const list = groups.get(size) ?? []
+        list.push(b)
+        groups.set(size, list)
+      }
       try {
-        batchLabel.value = `一次提交 ${items.length} 张 · 先统一编码，再逐张采样`
-        const got = await generateImageBatch(p, { items: batch, size: opts.size })
-        batchDone.value = items.length
-        const byKey = new Map(got.map((x) => [x.key, x.blob]))
+        const byKey = new Map<string, Blob>()
+        let done = 0
+        for (const [size, group] of groups) {
+          batchLabel.value = `一次提交 ${group.length} 张 · 先统一编码，再逐张采样`
+          const got = await generateImageBatch(p, { items: group, size })
+          for (const x of got) byKey.set(x.key, x.blob)
+          done += group.length
+          batchDone.value = done
+        }
         return items.map((it) => {
           const blob = byKey.get(it.key)
           return blob ? { key: it.key, blob } : { key: it.key, error: '服务没有返回这一张' }
@@ -547,7 +575,11 @@ export const useImageStore = defineStore('images', () => {
         for (const [i, it] of batch.entries()) {
           batchLabel.value = `逐张生成 ${i + 1}/${batch.length}`
           try {
-            const res = await generateImage(p, { prompt: it.prompt, size: opts.size, images: it.images })
+            const res = await generateImage(p, {
+              prompt: it.prompt,
+              size: it.size ?? opts.size,
+              images: it.images
+            })
             out.push({ key: it.key, blob: res.blob })
           } catch (one) {
             out.push({ key: it.key, error: one instanceof Error ? one.message : String(one) })

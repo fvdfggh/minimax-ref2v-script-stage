@@ -17,6 +17,8 @@ export type JobStatus =
   | 'done'
   | 'error'
   | 'interrupted'
+  /** 模板测试的待提交草稿：只放提示词，不参与提交 / 轮询 */
+  | 'draft'
 
 export interface RunProgress {
   value: number
@@ -80,6 +82,15 @@ export interface RunJob {
   segmentTotal?: number
   /** 后端最后一次收到这条任务相关消息的时间 */
   lastEventAt: number
+  /**
+   * 「待提交」草稿专用：模板测试产出的最终提交提示词原文。
+   * 这类任务 status='draft'，从不进入提交/轮询链路，只在运行页展示与复制。
+   */
+  prompt?: string
+  templateSet?: string
+  templateCategory?: string
+  templateTitle?: string
+  templateSource?: string
 }
 
 export function emptyProgress(): RunProgress {

@@ -31,6 +31,7 @@ import {
   type SourceDiff
 } from '@/domain/cascade'
 import { promptFields } from '@/domain/lang'
+import { stripIdleVoiceSlots as stripVoiceSlots } from '@/domain/registry'
 import { baselineOf, migrateLegacyPairs, syncOf, withSide } from '@/domain/pairs'
 import {
   reconcileWithGaps,
@@ -938,20 +939,27 @@ export const useAssemblyStore = defineStore('assembly', () => {
        * 压缩下限：有配音的片段以配音真实长度为准。
        * 只按台词字数算是不够的 —— 慢语速会把片段压到比音频还短，
        * 组合器再切一下，台词尾巴就没了，而界面上看不出任何异常。
+       *
+       * 项目设了「单个镜头最短帧数」时，这个下限也进总长：
+       * 帧长要吸附到 17k / 5+17k 家族，96 帧会被吸到 90（3.75s）——
+       * 表面上设了 4 秒，实际又掉回 4 秒以下。把下限交给 snapNearest，
+       * 它才会上取到 107（4.46s）这个合法值。
        */
-      const floorFrames = x.narrative
-        .filter((b) => b.kind === 'dialogue')
-        .reduce(
-          (s, b) => s + (voicedFramesOf(b) || dialogueFrames(b.dialogue, settings.fps)),
-          0
-        )
+      const minShot = settings.minShotFrames ?? 0
+      const floorFrames = x.narrative.reduce((s, b) => {
+        if (AUTO_KINDS.includes(b.kind)) return s
+        const spoken =
+          b.kind === 'dialogue' ? voicedFramesOf(b) || dialogueFrames(b.dialogue, settings.fps) : 0
+        return s + Math.max(minShot, spoken)
+      }, 0)
       const fit = fitSegmentFrames(material.frames, refPrev, settings.maxSegmentFrames, floorFrames)
       const storedPad = x.group.pad
       const padAuto = !storedPad
-      // 片段级压缩容量也要认配音：否则段级守住了、片段级照样被压扁
+      // 片段级压缩容量也要认配音与最短镜头：否则段级守住了、片段级照样被压扁
       const floors: Record<ID, number> = {}
       for (const b of material.beats) {
-        const f = voicedFramesOf(b)
+        if (AUTO_KINDS.includes(b.kind)) continue
+        const f = Math.max(voicedFramesOf(b), minShot)
         if (f > 0) floors[b.id] = f
       }
       // 预备镜头 / 尾帧切镜 / 黑屏 也参与分摊
@@ -990,6 +998,9 @@ export const useAssemblyStore = defineStore('assembly', () => {
           beats: material.beats,
           narrativeBeats: x.narrative,
           fields: delivery,
+          // 交付口径已经把英文译好的字段换成英文了；「这里该不该是中文」只能问中文工作稿，
+          // 否则每一段已本地化的内容都会被标成"现在是英文"。
+          draft: derivedZh,
           seam,
           nextSeam,
           refPrev,
@@ -1270,6 +1281,54 @@ export const useAssemblyStore = defineStore('assembly', () => {
     return true
   }
 
+  /**
+   * 批量摘掉「本段没台词」的主体的音色槽（只改 subject_definitions）。
+   *
+   * 规则修正之后清存量用：存稿优先于派生，不清就永远是旧规则算出来的那串字
+   * ——每段都给所有会说话的角色挂 `speaking with … (Sx)`，生成出来就是
+   * 画面里所有人一起动嘴。这里只做一次字符串删除，不调模型、不动外观描述，
+   * 中文稿和英文稿各自保留原样。
+   *
+   * `speakerNsOf` 由调用方按段算出「这一拍真开口的是哪几个 <Subject N>」：
+   * 段与台词的对应关系在 beats 里，这个 store 不持有它。
+   * 返回改动过的段数，0 表示全都已经干净。
+   */
+  async function stripIdleVoiceSlots(
+    projectId: ID,
+    speakerNsOf: (groupId: ID) => Set<number>
+  ): Promise<number> {
+    const next: FieldPairMap = {}
+    let changed = 0
+    for (const [gid, bag] of Object.entries(fieldPairs.value)) {
+      const ns = speakerNsOf(gid)
+      const out: Record<string, FieldPair> = {}
+      for (const [k, pair] of Object.entries(bag)) {
+        if (k !== 'subject_definitions') {
+          out[k] = pair
+          continue
+        }
+        let nextPair: FieldPair = { ...pair }
+        let local = false
+        for (const lang of ['zh', 'en'] as Lang[]) {
+          const side = nextPair[lang]
+          if (!side?.v) continue
+          const v = stripVoiceSlots(side.v, ns)
+          if (v === side.v) continue
+          // 走 withSide：内容指纹必须跟着正文一起重算，否则「两侧是否对齐」会判错
+          nextPair = withSide(nextPair, lang, v, now(), side.by)
+          local = true
+        }
+        out[k] = nextPair
+        if (local) changed++
+      }
+      next[gid] = out
+    }
+    if (!changed) return 0
+    fieldPairs.value = next
+    await persistOverrides(projectId)
+    return changed
+  }
+
   /** 单独清除 summary（指定语言那一侧） */
   async function clearSummary(projectId: ID, groupId: ID, lang: Lang = 'zh') {
     await clearFields(projectId, groupId, ['summary'], lang)
@@ -1388,6 +1447,7 @@ export const useAssemblyStore = defineStore('assembly', () => {
     setFields,
     setSummary,
     clearFields,
+    stripIdleVoiceSlots,
     clearSummary,
     getSummary,
     fieldSide,

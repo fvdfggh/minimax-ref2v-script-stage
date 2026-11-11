@@ -15,6 +15,44 @@
 
 import { deepClone } from '@/core/plain'
 
+/* ---------------------------- 剧集身份（缓存归属） ---------------------------- */
+
+/**
+ * 时间线里的剧集 id —— 节点用它给段缓存槽位表分文件。
+ *
+ * 为什么必须写进 timeline_data：节点执行时**只能**看到这一份 JSON，
+ * 而所有剧集共用同一个缓存目录（`<workflow_name>/node_<id>/`）。槽位表
+ * （位置 → 哪一组文件）原来只有一份，两集交替探测就互相把对方的文件组顶进
+ * `prev`，于是 A 集读到了 B 集的一采/二采结果。按集分表之后，`prev` 只可能
+ * 是本集自己的上一代。
+ */
+export function withEpisodeId(
+  timeline: Record<string, unknown>,
+  episodeId: string
+): Record<string, unknown> {
+  const id = String(episodeId || '').trim()
+  if (!id) return timeline
+  if (String(timeline.episodeId ?? '') === id) return timeline
+  return { ...timeline, episodeId: id }
+}
+
+/** 从 timeline（对象或 JSON 串）里读回剧集 id，读不到就是空串 */
+export function timelineEpisodeId(timeline: unknown): string {
+  let value: unknown = timeline
+  if (typeof value === 'string') {
+    if (!value.trim()) return ''
+    try {
+      value = JSON.parse(value) as unknown
+    } catch {
+      return ''
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return ''
+  const raw = (value as Record<string, unknown>).episodeId
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+
 /** 一遍缓存：一采 / 二采（节点侧叫 1st / 2nd） */
 export type ExportSource = 'first' | 'second'
 
@@ -154,6 +192,23 @@ export function expandPicksFor(
   const base = normalizeIndices(indices, count)
   if (source !== 'second') return base
   return expandChainSelection(base, linked).filter((i) => count <= 0 || i < count)
+}
+
+/**
+ * 段号区间 → 段索引。
+ *
+ * 输入是**人话里的段号**：从第 12 段到第 40 段，就是界面上 `seg12`…`seg40`。
+ * 写反了自动交换（从 40 到 12 照样认），越界夹到 1..count。
+ * 段数为 0 或区间整个落在界外时返回空数组。
+ */
+export function segmentRangeIndices(from: number, to: number, count: number): number[] {
+  if (count <= 0) return []
+  const lo = Math.max(1, Math.min(from, to))
+  const hi = Math.min(count, Math.max(from, to))
+  if (hi < lo) return []
+  const out: number[] = []
+  for (let n = lo; n <= hi; n++) out.push(n - 1)
+  return out
 }
 
 /** 勾选覆盖了几条链（提交前告诉用户"这 3 段其实是 1 条链"） */

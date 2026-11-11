@@ -171,8 +171,19 @@ export function hasPicture(entity: Entity): boolean {
  *
  * is / in / speaking with 是结构锚点，两种语言都保留英文；
  * 只有实体名、外观描述、音色描述跟随 workLanguage。
+ *
+ * `speaks` 是**本段有没有开口**，不是"这个人会不会说话"。
+ * `speaking with` 是现在分词，H3 读成"这个人正在说话"——一段里两个
+ * 会说话的角色同框、两个都写 speaking with，画面里就会两个人一起动嘴，
+ * 哪怕这段一句台词都没有（284 段镜头模板踩过：每段 2 处 speaking with、
+ * 0 句 says，生成出来全员说话）。所以音色只在真有台词时才挂上去；
+ * 不传 `speaks` 时退回按 kind 判断（历史行为，给不关心段落的调用方）。
  */
-export function buildSubjectDefinition(entity: Entity, lang: Lang = DEFAULT_LANG): string {
+export function buildSubjectDefinition(
+  entity: Entity,
+  lang: Lang = DEFAULT_LANG,
+  speaks?: boolean
+): string {
   // 中文描述可能以。结尾，一并去掉，避免出现 "。" 后再接锚点
   const look = entityTextDesc(entity, lang).trim().replace(/[.。]?$/, '')
   const wear = entityCostumeDesc(entity, lang).trim().replace(/[.。]?$/, '')
@@ -181,32 +192,40 @@ export function buildSubjectDefinition(entity: Entity, lang: Lang = DEFAULT_LANG
   const visual = hasPicture(entity) || !wear ? look : [look, wear].filter(Boolean).join(', ')
   const name = entityName(entity, lang)
   const subj = `<Subject ${entity.subjectN ?? '?'}>`
+  const speaking = speaks ?? entity.kind === 'speaking'
 
   if (hasPicture(entity)) {
     const pic = `<Picture ${entity.pictureN}>`
-    if (entity.kind === 'speaking' && entity.voiceDesc) {
+    if (speaking && entity.voiceDesc) {
       const voice = normalizeVoiceDesc(entityVoiceDesc(entity, lang))
       return `${subj} is ${name} in ${pic}, ${visual}, speaking with ${voice} ${sxTag(entity)}`
     }
     return `${subj} is ${name} in ${pic}, ${visual}.`
   }
 
-  if (entity.kind === 'speaking' && entity.voiceDesc) {
+  if (speaking && entity.voiceDesc) {
     const voice = normalizeVoiceDesc(entityVoiceDesc(entity, lang))
     return `${subj} is ${name}, ${visual}, speaking with ${voice} ${sxTag(entity)}`
   }
   return `${subj} is ${name}, ${visual}.`
 }
 
-/** 按编号顺序生成本段 subject_definitions（只包含本段出场实体） */
+/**
+ * 按编号顺序生成本段 subject_definitions（只包含本段出场实体）。
+ *
+ * `speakerIds` 是本段真正有台词的人：只有他们写 speaking with / (Sx)。
+ * 不传就是"每个人都按自己的 kind 算"（历史行为）。
+ */
 export function buildSubjectDefinitions(
   entitiesInSegment: Entity[],
-  lang: Lang = DEFAULT_LANG
+  lang: Lang = DEFAULT_LANG,
+  speakerIds?: Iterable<ID> | null
 ): string {
+  const speakers = speakerIds ? new Set(speakerIds) : null
   return [...entitiesInSegment]
     .filter((e) => !isVoiceOnly(e))
     .sort((a, b) => (a.subjectN ?? 999) - (b.subjectN ?? 999))
-    .map((e) => buildSubjectDefinition(e, lang))
+    .map((e) => buildSubjectDefinition(e, lang, speakers ? speakers.has(e.id) : undefined))
     .join('\n')
 }
 
@@ -215,6 +234,37 @@ export function buildSubjectDefinitions(
 /** 台词行：说话人 ID 在 <d> 标签外 */
 export function buildDialogueLine(speaker: Entity, text: string): string {
   return `${subjectTag(speaker)} ${sxTag(speaker)} says: <d>[Chinese] ${text.trim()}</d>`
+}
+
+/**
+ * 把「本段没台词的主体」定义行里的音色槽摘掉。
+ *
+ * 用在**存稿清洗**上：改规则之前存下来的 subject_definitions，每段都给所有
+ * 会说话的角色挂了 `speaking with … (Sx)`，那些段落重跑还是「所有人都在说话」。
+ * 重新生成要调 LLM，而这件事本质只是一次字符串删除 —— 按段号认出谁这一拍
+ * 真开口，把其余人的 `, speaking with … (S2)` 和尾巴的 `(S2)` 去掉即可，
+ * 英文稿、手改过的外观描述都原样保留。
+ *
+ * `speakerNs` 是本段真正开口的人的 `<Subject N>` 编号。**空集是合法的**：
+ * 纯画面段本来就没人说话，该把所有人的音色槽都摘掉 —— 那正是这份东西要处理的
+ * 主要场景（284 段镜头模板，0 句台词，人人挂着 speaking with）。
+ */
+export function stripIdleVoiceSlots(defs: string, speakerNs: Set<number>): string {
+  if (!defs.trim()) return defs
+  return defs
+    .split('\n')
+    .map((line) => {
+      const m = line.match(/^<Subject\s+(\d+)>/)
+      if (!m) return line
+      if (speakerNs.has(Number(m[1]))) return line
+      // `, speaking with 青年女声，清亮克制 (S1)` → 整段摘掉（含它前面那个逗号）
+      const cut = line.replace(/,\s*speaking with\b[\s\S]*?\(S\d+\)\s*$/, '')
+      // 摘掉音色后行尾要留一个句号（原来的句号跟着 (Sx) 一起被删了）
+      if (cut !== line) return `${cut.replace(/[\s.。]+$/, '')}.`
+      // 只剩尾部的 (S1)：音色已经被人删掉了，编号也别留着
+      return line.replace(/\s*\(S\d+\)\s*$/, '')
+    })
+    .join('\n')
 }
 
 export function newEntity(

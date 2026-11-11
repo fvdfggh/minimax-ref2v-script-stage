@@ -16,6 +16,14 @@ import type { ResultStatus } from '@/domain/insertion'
 const props = defineProps<{
   row: SegmentProduct | null
   loading?: boolean
+  /**
+   * 这一轮探测到底问到了没有。
+   *
+   * false ⇒ 下面那两个「未渲染」是**假的**：不是"没有片"，是"没问到"
+   * （典型场景：284 段一次探测要 60 秒，HTTP 先超时了）。
+   * 把"没问到"画成"没有"，用户就会以为整集白跑 —— 这正是他截图里的样子。
+   */
+  probed?: boolean
   hint?: string
   /** 这一段在组合页那边的结果状态：已失效 / 待重跑时这里也要说一声 */
   result?: ResultStatus | null
@@ -26,11 +34,12 @@ defineEmits<{
   (e: 'export'): void
 }>()
 
+const known = computed(() => props.probed !== false)
 const firstLabel = computed(() =>
-  props.row ? passLabelText(props.row.first, 'first') : '未探测'
+  props.row && known.value ? passLabelText(props.row.first, 'first') : '未探测'
 )
 const secondLabel = computed(() =>
-  props.row ? passLabelText(props.row.second, 'second', props.row.canSecondSample) : '未探测'
+  props.row && known.value ? passLabelText(props.row.second, 'second', props.row.canSecondSample) : '未探测'
 )
 
 /** 两个采样都还没有成片：这时候画两个 16:9 的空白框，只是在占屏 */
@@ -62,6 +71,9 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
         </n-tag>
         <!-- 还在探测时不能说"缓存里还没有成片"：那是把"还没问"说成"问过了没有" -->
         <span v-if="loading" class="pb-none-inline">正在读缓存…</span>
+        <span v-else-if="row && !known" class="pb-none-inline">
+          还没探到缓存（探测超时/失败）· 点上方「重新探测」
+        </span>
         <span v-else-if="row && !hasAnyClip" class="pb-none-inline">
           缓存里还没有成片 · 先跑一采
         </span>

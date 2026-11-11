@@ -83,6 +83,9 @@ DEF_CFG = 1.0
 #: 而重新起进程要付 22.5s 的 import。
 DEF_IDLE_UNLOAD = 90.0
 
+#: _compact 用的 torch 句柄，第一次用到时才 import
+_TORCH = None
+
 
 def log(msg: str) -> None:
     """进度打到 stderr：stdout 只留给协议那几行 JSON。"""
@@ -94,6 +97,64 @@ def _resolve(folder_paths, kind: str, name: str) -> str:
     if not path or not Path(path).is_file():
         raise FileNotFoundError(f"找不到模型 {kind}/{name}（ComfyUI 的 models 目录里没有）")
     return path
+
+
+def _torch_mod():
+    """延迟拿 torch：本模块在 --serve 里才 import comfy，一次性模式也可能只跑探针。"""
+    global _TORCH
+    if _TORCH is None:
+        import torch  # noqa: PLC0415
+
+        _TORCH = torch
+    return _TORCH
+
+
+def _compact(obj, seen=None):
+    """把条件里的张量拷成**独立的小张量**，切断对 CLIP 大块显存 storage 的引用。
+
+    为什么必须这么做（实测，T10 16G，带参考图 1024）：
+        编码完 free 9486 MiB，`_drop("clip")` 之后仍是 9486（torch reserved 6514）——
+        一个字节都没还。cond 自己只有 1 MiB（1×21×4096 fp32 + 一张参考 latent），
+        但里面是对 CLIP 内部 6.4 GiB 大张量的**视图**：view 的 numel 小，
+        storage 却是整块，只要 cond 还活着，那 6.4G 就卸不掉。
+
+    后果：装 UNet 时可用只剩 9.4G（现场日志「可用 9802 MiB」），
+        UNet 吃掉 7.18G 后给采样的激活只剩 2.2G —— 1056×880 第一步就
+        `OOM 423MB (free 216MB)`，第一步 11s；而 512×512 因为激活小才看不出来。
+
+    实测对照：
+        clone 前 free 9486（reserved 15126）
+        clone 后 free 15697（reserved    62）
+        _drop 后 free 15697 —— 6.4G 干净归还
+
+    只在**原设备** clone（模型的 cond 本来就在 CPU），不改 device/dtype 语义，
+    采样时 comfy 自己按需搬，出图与改前一致。
+    """
+    if seen is None:
+        seen = {}
+    oid = id(obj)
+    if oid in seen:
+        return seen[oid]
+    if isinstance(obj, _torch_mod().Tensor):
+        out = obj.detach().clone()
+        seen[oid] = out
+        return out
+    if isinstance(obj, dict):
+        out = {}
+        seen[oid] = out
+        for k, v in obj.items():
+            out[_compact(k, seen)] = _compact(v, seen)
+        return out
+    if isinstance(obj, list):
+        out = []
+        seen[oid] = out
+        out.extend(_compact(v, seen) for v in obj)
+        return out
+    if isinstance(obj, tuple):
+        out = tuple(_compact(v, seen) for v in obj)
+        seen[oid] = out
+        return out
+    return obj
 
 
 def _load_refs(paths: list[str], torch_mod):
@@ -285,7 +346,11 @@ class Engine:
             images=images,
         )
         pos, neg, _hint = out.args
-        return pos, neg
+        # 这里必须拷一刀再返回：cond 里是 CLIP 内部大块显存的视图，1 MiB 的
+        # 条件攥着 6.4 GiB 的 storage（见 _compact 的实测账）。不切断的话，
+        # 下一段 _ensure_unet 里 _drop("clip") 卸不掉那 6.4G，UNet 上卡后
+        # 只剩 2.2G 给激活 —— 大图第一步就 OOM。
+        return _compact(pos), _compact(neg)
 
     def sample(self, pos, neg, width: int, height: int, seed: int, steps: int,
                cfg: float, sampler: str, scheduler: str):
@@ -390,6 +455,16 @@ class Engine:
 
         out_dir = Path(str(req.get("outDir") or ""))
         base_ts = int(time.time() * 1000)
+
+        def _side(value: object, default: int) -> int:
+            """单条尺寸也要齐到 16（EmptyLatentImage 按 16 取整，否则出图会悄悄变小）。"""
+            try:
+                v = int(value) if value is not None else int(default)
+            except (TypeError, ValueError):
+                v = int(default)
+            v -= v % 16
+            return v if v >= 16 else int(default)
+
         jobs = []
         for idx, item in enumerate(raw_items):
             if not isinstance(item, dict):
@@ -414,10 +489,16 @@ class Engine:
                 "seed": seed,
                 "refs": refs,
                 "out": out_path,
+                # 一次批量里每条可以有自己的尺寸（主体设定图的基模头/三视图
+                # 版式不同）。TE 与采样仍然分别是「全部一起」—— 尺寸只影响
+                # EmptyLatentImage，绝不能为它把一批拆成两次装权重。
+                "width": _side(item.get("width"), width),
+                "height": _side(item.get("height"), height),
             })
 
         n = len(jobs)
-        log(f"批量 {n} 张 {width}×{height} {steps} 步，开始")
+        sizes = sorted({f"{j['width']}×{j['height']}" for j in jobs})
+        log(f"批量 {n} 张 {' / '.join(sizes)} {steps} 步，开始")
 
         # ---- 1. 全部编码（CLIP 只装一次，第 2 条起每条 ~1s） ----
         t = time.time()
@@ -432,7 +513,7 @@ class Engine:
         t = time.time()
         latents = []
         for j, (pos, neg) in zip(jobs, conds):
-            latents.append(self.sample(pos, neg, width, height, j["seed"], steps,
+            latents.append(self.sample(pos, neg, j["width"], j["height"], j["seed"], steps,
                                        cfg, sampler, scheduler))
         sample_s = time.time() - t
         # cond 已经用完，别让它跟着 latent 一起占显存（latent 体积是它的百分之一）
@@ -472,6 +553,7 @@ class Engine:
             "count": n,
             "width": width,
             "height": height,
+            "sizes": sizes,
             "steps": steps,
         }
 

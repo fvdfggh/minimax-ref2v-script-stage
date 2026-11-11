@@ -898,6 +898,83 @@ export async function runWatchStatus(): Promise<RunWatchStatus | null> {
   }
 }
 
+/* ------------------------- 段产物台账（后台同步的真相源） ------------------------- *
+ * 结果不在浏览器里探：后台把多台 ComfyUI 的分段状态同步进自己的台账，前端只
+ * 登记「这一集问哪份时间线、哪几台机器」，然后按 revision 读变化。
+ * ------------------------------------------------------------------ */
+
+export interface ProductPassState {
+  hasClip: boolean
+  hasFrames: boolean
+  hasLatent: boolean
+  stale: boolean
+}
+
+export interface ProductSegmentState {
+  index: number
+  first: ProductPassState
+  second: ProductPassState
+  sample: { hasLatent: boolean; hasSecondLatent: boolean; canSecondSample: boolean }
+}
+
+export interface ProductScope {
+  key: string
+  episodeId: string
+  baseUrl: string
+  bases: string[]
+  workflowName: string
+  nodeId: string
+  timelineHash: string
+  segments: ProductSegmentState[]
+  revision: number
+  syncedAt: number
+  changedAt: number
+  servedBase: string
+  pending: boolean
+  retryAfter: number
+  errors: Record<string, string>
+  probeError: string
+}
+
+export interface ProductsSnapshot {
+  changed: boolean
+  revision: number
+  syncedAt: number
+  syncing: boolean
+  scopes?: ProductScope[]
+}
+
+export interface ProductsRegisterBody {
+  episodeId: string
+  baseUrl: string
+  /** 所有可连的 ComfyUI 后端（服务清单 + 绑定 + 上次任务），后台逐台检测 */
+  bases: string[]
+  workflowName: string
+  nodeId: string
+  timeline: string
+}
+
+/** 登记/更新这一集的缓存目录；返回后台此刻的快照（可能还没同步完） */
+export function productsRegister(body: ProductsRegisterBody): Promise<ProductScope> {
+  return api<ProductScope>('segment-products/register', jsonInit('POST', body), 10000)
+}
+
+/** 读台账；since 是上次看到的 revision，没变化只回 changed=false */
+export function productsSnapshot(
+  episodeId: string,
+  since = -1,
+  key = ''
+): Promise<ProductsSnapshot> {
+  const qs = new URLSearchParams({ episode: episodeId, since: String(since) })
+  if (key) qs.set('key', key)
+  return api<ProductsSnapshot>(`segment-products?${qs.toString()}`, undefined, 10000)
+}
+
+/** 手动「重新探测」：把同步排进后台队列，不在浏览器里干等 ComfyUI */
+export function productsSync(body: { key?: string; episodeId?: string }): Promise<{ queued: number }> {
+  return api<{ queued: number }>('segment-products/sync', jsonInit('POST', body), 10000)
+}
+
 /* --------------------------- 聚合模型队列（后端串行跑） --------------------------- */
 
 /**

@@ -38,6 +38,16 @@ from .drivers import InvokeResult, Issue, Loaded, get_driver
 from .gpu import Gpu, GpuError
 from .procs import port_open, port_owner
 
+#: 批量生图的合并窗口。同一小段时间内到达的多个批量请求合成一次调用：
+#: TE（文本编码）先全部跑完，再装 DiT 把全部图采完，最后 VAE 统一解码。
+#: 分开跑的代价不是「多等一会儿」—— CLIP 8.8G 和 UNet 6.8G 在 16G 卡上
+#: 不能共存，每一批都要把两者互相挤下去再装回来。
+BATCH_COLLECT_SEC = 0.25
+#: 一轮最多合并多少张：每条可能挂着几 MiB 的 base64 参考图
+BATCH_MAX_ITEMS = 96
+#: 跟随者等待上限要在调用方自己的 HTTP 超时之外再留一截
+BATCH_WAIT_SLACK_SEC = 600.0
+
 
 class HubError(RuntimeError):
     """给 HTTP 层用的错：自带状态码，message 直接给人看。"""
@@ -122,6 +132,11 @@ class Hub:
         self._swaps: deque[dict[str, Any]] = deque(maxlen=40)
         self._swap_count = 0
         self._last_swap: dict[str, Any] | None = None
+        #: 批量生图合并窗口：短时内到达的请求排队，由「领队」合成一次调用
+        self._batch_cond = threading.Condition(threading.Lock())
+        self._batch_pending: list[dict[str, Any]] = []
+        self._batch_leader = False
+        self._batch_merges = 0
         self._load_calibration()
 
     def driver(self, spec: ModelSpec):
@@ -415,6 +430,12 @@ class Hub:
             "resident": resident,
             "rotation": rotation,
             "slots": slots,
+            # 批量合并的账：合并过几轮、这一刻有几批在等（便于确认 TE/DiT 没被拆开）
+            "batches": {
+                "merges": self._batch_merges,
+                "pending": len(self._batch_pending),
+                "collectSec": BATCH_COLLECT_SEC,
+            },
             "recent": self.events(limit=30),
         }
 
@@ -1257,7 +1278,205 @@ class Hub:
         model_id: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """加载（必要时）→ 调用 → 释放引用。不卸载：留给下一个请求复用。"""
+        """加载（必要时）→ 调用 → 释放引用。不卸载：留给下一个请求复用。
+
+        批量生图走合并窗口：见 ``_run_image_batch``。一次批量请求本身已经是
+        「全部 TE → 全部 DiT → 全部 VAE」，这里再把**同时到达的几批**并成一批，
+        免得用户连点两次按钮就把这套装卸付两遍。
+        """
+        if not isinstance(payload, dict):
+            raise HubError("payload 必须是对象", status=400)
+        if self._is_image_batch(capability, payload):
+            return self._run_image_batch(capability, payload, model_id, timeout)
+        return self._run_once(capability, payload, model_id=model_id, timeout=timeout)
+
+    # ------------------------------------------------------------ 批量生图合并
+
+    @staticmethod
+    def _is_image_batch(capability: str, payload: dict[str, Any]) -> bool:
+        if capability not in ("image.generate", "image.edit"):
+            return False
+        items = payload.get("items")
+        return isinstance(items, list) and bool(items)
+
+    def _run_image_batch(
+        self,
+        capability: str,
+        payload: dict[str, Any],
+        model_id: str | None,
+        timeout: float | None,
+    ) -> dict[str, Any]:
+        """把同一窗口内的批量请求合成一次 driver.invoke，结果按 key 拆回去。
+
+        领队：收一小段时间的同伴 → 合成一个 items → 跑一次 → 按前缀分发。
+        跟随者：等自己的那一份。窗口内没人来就只有自己，行为与原来完全一致
+        （只是多等 0.25s）—— 不合并时不会改动 key，也不会多一次序列化。
+        """
+        ticket: dict[str, Any] = {
+            "capability": capability,
+            "payload": payload,
+            "model_id": model_id,
+            "timeout": timeout,
+            "event": threading.Event(),
+            "done": False,
+            "result": None,
+            "error": None,
+            "tag": "",
+        }
+        with self._batch_cond:
+            self._batch_pending.append(ticket)
+            leader = not self._batch_leader
+            if leader:
+                self._batch_leader = True
+        if leader:
+            try:
+                self._drive_image_batches()
+            finally:
+                with self._batch_cond:
+                    self._batch_leader = False
+                    for t in self._batch_pending:
+                        if not t["done"]:
+                            t["done"] = True
+                            t["error"] = HubError("批量合并被中断，请重提交一次", status=503)
+                            t["event"].set()
+                    self._batch_pending = []
+                    self._batch_cond.notify_all()
+        else:
+            # 领队那一跑可能要十几分钟；跟随者绝不能比自己的 HTTP 调用方先判死
+            wait_for = max(float(timeout or 0.0), 1800.0) + BATCH_WAIT_SLACK_SEC
+            if not ticket["event"].wait(wait_for):
+                with self._batch_cond:
+                    if not ticket["done"]:
+                        ticket["done"] = True
+                        ticket["error"] = HubError("等批量合并超时，请重提交一次", status=503)
+                        if ticket in self._batch_pending:
+                            self._batch_pending.remove(ticket)
+        if ticket["error"] is not None:
+            raise ticket["error"]
+        result = ticket["result"]
+        if not isinstance(result, dict):
+            raise HubError("批量合并没有返回结果", status=503)
+        return result
+
+    def _drive_image_batches(self) -> None:
+        """领队循环：每轮收一次窗口，跑完再看有没有后来者。"""
+        while True:
+            with self._batch_cond:
+                self._batch_cond.wait(BATCH_COLLECT_SEC)
+                tickets = [t for t in self._batch_pending if not t["done"]]
+                self._batch_pending = [t for t in self._batch_pending if t["done"]]
+            if not tickets:
+                return
+            # 一轮别吞下无限多张：按张数切段，每段仍是一次 TE / 一次 DiT
+            group: list[dict[str, Any]] = []
+            count = 0
+            for t in tickets:
+                n = len(t["payload"].get("items") or [])
+                if group and count + n > BATCH_MAX_ITEMS:
+                    self._run_merged_image_batch(group)
+                    group, count = [], 0
+                group.append(t)
+                count += n
+            if group:
+                self._run_merged_image_batch(group)
+            with self._batch_cond:
+                if not any(not t["done"] for t in self._batch_pending):
+                    return
+
+    @staticmethod
+    def _size_fallback(payload: dict[str, Any]) -> dict[str, Any]:
+        """把请求顶层的尺寸补到每一条上：合并后不能让领队的 size 盖掉别人。"""
+        out: dict[str, Any] = {}
+        if payload.get("size") is not None:
+            out["size"] = payload.get("size")
+        for k in ("width", "height"):
+            if payload.get(k) is not None:
+                out[k] = payload.get(k)
+        return out
+
+    def _run_merged_image_batch(self, tickets: list[dict[str, Any]]) -> None:
+        first = tickets[0]
+        # 只有自己：原样跑，不加前缀、不改尺寸 —— 与合并前的语义逐字相同
+        if len(tickets) == 1:
+            try:
+                first["result"] = self._run_once(
+                    first["capability"], first["payload"],
+                    model_id=first["model_id"], timeout=first["timeout"],
+                )
+            except Exception as exc:  # noqa: BLE001 —— 交给各自的 HTTP 线程抛
+                first["error"] = exc
+            first["done"] = True
+            first["event"].set()
+            return
+
+        items: list[dict[str, Any]] = []
+        for i, t in enumerate(tickets):
+            # 前缀只用于拆回结果；`~` 在 Windows 文件名里合法（产物名会带 key）
+            tag = f"g{i}~"
+            t["tag"] = tag
+            fallback = self._size_fallback(t["payload"])
+            for raw in t["payload"].get("items") or []:
+                row = dict(raw) if isinstance(raw, dict) else {"key": str(raw)}
+                for k, v in fallback.items():
+                    if row.get(k) is None:
+                        row[k] = v
+                row["key"] = tag + str(row.get("key") or "")
+                items.append(row)
+        merged = dict(first["payload"])
+        merged["items"] = items
+        merged["waitSec"] = max(
+            float(first["payload"].get("waitSec") or 0.0),
+            120.0 * len(items) + 300.0,
+        )
+        declared = [float(t["timeout"]) for t in tickets if t["timeout"]]
+        timeout = max(declared) if declared else None
+        try:
+            res = self._run_once(
+                first["capability"], merged,
+                model_id=first["model_id"], timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 一次失败要如实发给每个请求
+            for t in tickets:
+                t["error"] = exc
+                t["done"] = True
+                t["event"].set()
+            return
+        rows = res.get("data") if isinstance(res.get("data"), list) else []
+        self._batch_merges += 1
+        for t in tickets:
+            tag = t["tag"]
+            mine: list[Any] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("key") or "")
+                if key.startswith(tag):
+                    part = dict(row)
+                    part["key"] = key[len(tag):]
+                    mine.append(part)
+            t["result"] = {
+                **res,
+                "data": mine,
+                "meta": {
+                    **(res.get("meta") or {}),
+                    "batchedWith": len(tickets) - 1,
+                    "batchItems": len(items),
+                },
+            }
+            if not mine:
+                t["error"] = HubError("合并出图后没拿回这一组的图", status=502)
+            t["done"] = True
+            t["event"].set()
+
+    def _run_once(
+        self,
+        capability: str,
+        payload: dict[str, Any],
+        *,
+        model_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """真正的一次「加载 → 调用 → 释放引用」。合并层最终都落到这里。"""
         if not isinstance(payload, dict):
             raise HubError("payload 必须是对象", status=400)
         t0 = time.monotonic()

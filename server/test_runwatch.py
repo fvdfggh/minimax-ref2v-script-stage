@@ -599,12 +599,91 @@ class FinishRetryTest(unittest.TestCase):
     def test_gives_up_after_max_tries(self) -> None:
         job = submit_one(self.w)
         job["status"] = "running"
+        # 队列里已经没有这一跑了 + history 也查不到 —— 这才是真没了
+        self.http.on("GET", "/queue", {"queue_pending": [], "queue_running": []})
         self.w._finish_due[job["id"]] = 0.0
         self.w._finish_tries[job["id"]] = runwatch.FINISH_RETRY_MAX
         self.w._tick_finish_retries()
         self.assertNotIn(job["id"], self.w._finish_due)
         self.assertEqual(job["status"], "error", "无限重试会让界面永远转圈，得给个结论")
         self.assertIn("history", job["error"])
+
+    def test_still_queued_never_gives_up(self) -> None:
+        """真机致命的那个 bug：history 只在整条 prompt 收尾后才写。
+
+        9 段批量跑了 13 分 39 秒，第 60 秒就被判「history 一直为空」置 error，
+        成片其实好端端在盘上。所以只要对面队列里还有这一跑，重查次数就一次都
+        不许加 —— 跑多久等多久。
+        """
+        job = submit_one(self.w)
+        job["status"] = "running"
+        self.http.on(
+            "GET", "/queue", {"queue_pending": [], "queue_running": [[0, "pid-1", {}, [], []]]}
+        )
+        for _ in range(runwatch.FINISH_RETRY_MAX * 3):
+            self.w._finish_due[job["id"]] = 0.0
+            self.w._tick_finish_retries()
+        self.assertEqual(job["status"], "running", "还在跑就绝不许判死")
+        self.assertEqual(job["error"], "")
+        self.assertNotIn(job["id"], self.w._finish_tries, "在跑的时候不该消耗重查配额")
+
+    def test_queued_then_finished_collects_outputs(self) -> None:
+        """跑完那一刻：队列空了、history 有了 —— 正常收尾，产物要收全。"""
+        job = submit_one(self.w)
+        job["status"] = "running"
+        job["progress"]["value"] = 32
+        job["progress"]["max"] = 36
+        self.http.on("GET", "/queue", {"queue_pending": [], "queue_running": []})
+        self.http.on(
+            "GET",
+            "/history/pid-1",
+            {"pid-1": {"outputs": {"14": {"images": [{"filename": "ep01.mp4"}]}}}},
+        )
+        self.w._finish_due[job["id"]] = 0.0
+        self.w._tick_finish_retries()
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["outputs"][0]["kind"], "video")
+        # 完成的任务不许停在 89%：批量节点最后一截采样没有事件
+        self.assertEqual(job["progress"]["value"], job["progress"]["max"])
+
+    def test_queue_endpoint_flaky_does_not_kill_the_job(self) -> None:
+        """队列接口自己抖了（超时 / 502）不该等于「片没了」。"""
+        job = submit_one(self.w)
+        job["status"] = "running"
+        self.http.on("GET", "/queue", (502, {"error": "bad gateway"}))
+        for _ in range(5):
+            self.w._finish_due[job["id"]] = 0.0
+            self.w._tick_finish_retries()
+        self.assertEqual(job["status"], "running")
+
+    def test_rescue_collects_history_that_lands_after_the_verdict(self) -> None:
+        """已经判死的任务，history 晚到也要把片收回来（这次真机丢的就是这一步）。"""
+        job = submit_one(self.w)
+        job["status"] = "error"
+        job["error"] = "ComfyUI 的队列里已经没有这一跑了，history 里也查不到结果"
+        self.w._arm_rescue(job)
+        self.assertIn(job["id"], self.w._rescue)
+
+        self.http.on(
+            "GET",
+            "/history/pid-1",
+            {"pid-1": {"outputs": {"14": {"images": [{"filename": "late.mp4"}]}}}},
+        )
+        self.w._rescue[job["id"]] = 0.0
+        self.w._tick_rescue()
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["outputs"][0]["filename"], "late.mp4")
+        self.assertEqual(job["error"], "", "补收成功后不该再挂着那条红字错误")
+        self.assertNotIn(job["id"], self.w._rescue)
+
+    def test_rescue_stops_after_window(self) -> None:
+        job = submit_one(self.w)
+        job["status"] = "error"
+        self.w._arm_rescue(job)
+        self.w._rescue_tries[job["id"]] = runwatch.RESCUE_MAX
+        self.w._rescue[job["id"]] = 0.0
+        self.w._tick_rescue()
+        self.assertNotIn(job["id"], self.w._rescue, "补收窗口用完就停，不能变成永动机")
 
     def test_done_job_is_dropped_silently(self) -> None:
         job = submit_one(self.w)
@@ -645,6 +724,29 @@ class PersistenceTest(unittest.TestCase):
         submit_one(w)
         w.forget(w.jobs[0]["id"])
         self.assertEqual(w.jobs, [])
+
+    def test_reload_keeps_rescuing_recent_failures(self) -> None:
+        """后端重启（比如换代码）不该把「判死但片其实在盘上」的任务一起埋了。"""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            stale = {
+                "id": "job-stale",
+                "promptId": "pid-old",
+                "baseUrl": "http://127.0.0.1:1",
+                "status": "error",
+                "submittedAt": runwatch.now_ms() - 10 * 3600 * 1000,
+                "endedAt": runwatch.now_ms() - 10 * 3600 * 1000,
+            }
+            fresh = dict(stale, id="job-fresh", promptId="pid-new", submittedAt=runwatch.now_ms(), endedAt=runwatch.now_ms())
+            (tmp / "run-jobs.json").write_text(
+                json.dumps({"jobs": [fresh, stale]}), encoding="utf-8"
+            )
+            w = make_watcher(FakeHttp(), tmp)
+            w.load()
+            self.assertIn("job-fresh", w._rescue, "几小时内失败的应该继续补收")
+            self.assertNotIn("job-stale", w._rescue, "十小时前的老账不该再折腾对面")
 
 
 class LiveSocketTest(unittest.TestCase):

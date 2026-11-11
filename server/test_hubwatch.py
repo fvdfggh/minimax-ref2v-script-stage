@@ -421,15 +421,40 @@ class PersistenceTest(unittest.TestCase):
         self.assertEqual([j["id"] for j in q2.jobs], [job["id"]])
         self.assertEqual(q2.jobs[0]["status"], "queued", "排队中的重启后接着排")
 
-    def test_running_becomes_error_on_load(self) -> None:
+    def test_running_requeues_on_load(self) -> None:
+        """后端重启不该把正在跑的那条变成一句「请重提交」——自动接着跑。
+
+        以前标 error，284 段翻译一旦重启就得从头点一遍，界面还一直挂在
+        「正在生成」。现在重启后自动重新排队，并记次数防止无限重跑。
+        """
         q, space = make_queue(self.http, self.tmp)
         job = q.submit(img_meta())
         q._take_next()
         q._save()
         q2, _s2 = make_queue(FakeHub(), self.tmp)
         reloaded = q2.get(job["id"]) or {}
-        self.assertEqual(reloaded["status"], "error")
-        self.assertIn("重启", reloaded["error"])
+        self.assertEqual(reloaded["status"], "queued")
+        self.assertEqual(reloaded["requeueCount"], 1)
+        self.assertIsNone(reloaded["startedAt"])
+        q2.stop()
+
+    def test_requeue_stops_after_limit(self) -> None:
+        """同一条任务反复把线程拖死时，不能无限自动重跑。"""
+        legacy = {"jobs": [{
+            "id": "loop-1", "status": "running", "kind": "image", "label": "老是死",
+            "projectId": "p1", "bind": {}, "outputs": [], "submittedAt": 1,
+            "startedAt": 1, "requeueCount": hubwatch.MAX_AUTO_REQUEUE,
+            "progress": {"phaseLabel": "正在生成"},
+        }]}
+        space = Space(self.tmp)
+        (space.root / "hub-jobs.json").write_text(
+            json.dumps(legacy, ensure_ascii=False), encoding="utf-8"
+        )
+        fresh, _ = make_queue(FakeHub(), self.tmp)
+        row = fresh.get("loop-1") or {}
+        self.assertEqual(row["status"], "error")
+        self.assertIn("停止自动重排", row["error"])
+        fresh.stop()
 
 
 class PhaseTest(unittest.TestCase):
@@ -749,6 +774,215 @@ class ApplyProgressTest(unittest.TestCase):
         self.assertEqual(row["appliedFiles"], ["hub-legacy-1-0.png"])
         self.assertFalse(hubwatch.needs_apply(row))
         fresh.stop()
+
+
+class WatchdogTest(unittest.TestCase):
+    """队列停摆的回归测试。
+
+    现场那次的状态是：任务表里 0 条 running、2 条 queued、lastError 为空、
+    接口一直回 200 —— 浏览器只会转「正在生成」。这里逐个堵住能造成
+    这种「静默空转」的口子。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.http = FakeHub()
+        self.queues: list[hubwatch.HubWatcher] = []
+
+    def tearDown(self) -> None:
+        for q in self.queues:
+            q.stop()
+        self._tmp.cleanup()
+
+    def queue(self, start: bool = False) -> tuple[hubwatch.HubWatcher, Space]:
+        q, space = make_queue(self.http, self.tmp, start=start)
+        self.queues.append(q)
+        return q, space
+
+    def test_stale_running_id_never_blocks_the_queue(self) -> None:
+        """单飞标记指向一条已经收尾的任务 → 取活时就地自愈。"""
+        q, _ = self.queue()
+        done = q.submit(img_meta(label="已完成", body={"prompt": "a"}))
+        (q._find(done["id"]) or {})["status"] = "done"  # 它真的收尾了，标记却没清
+        q._running_id = str(done["id"])
+        q._running_token = "zombie"
+        waiting = q.submit(img_meta(label="等的", body={"prompt": "b"}))
+        taken = q._take_next()
+        self.assertIsNotNone(taken, "残留标记不能再把整条队列挡死")
+        self.assertEqual(taken["id"], waiting["id"])
+        self.assertEqual(q.status()["recoveries"], 1)
+        self.assertIn("单飞标记", q.status()["lastRecovery"])
+
+    def test_watchdog_clears_ghost_marker(self) -> None:
+        """标记指向的任务已经被清掉 → 看门狗负责释放。"""
+        q, _ = self.queue()
+        q._running_id = "not-there"
+        q._running_token = "ghost"
+        q._running_since = time.monotonic()
+        q._watchdog()
+        self.assertEqual(q._running_id, "")
+        self.assertEqual(q.status()["recoveries"], 1)
+
+    def test_stalled_is_visible_and_never_releases_single_flight(self) -> None:
+        """执行体超时没回来：要报得出来，但绝不能放行下一条上卡。"""
+        q, _ = self.queue()
+        first = q.submit(img_meta(label="卡住的那条", body={"prompt": "a"}))
+        q.submit(img_meta(label="等着的那条", body={"prompt": "b"}))
+        job = q._take_next()
+        q._in_execute = True  # 模拟执行体真的占着卡（手工取活不会自动置位）
+        # 停在「刚过时限、还没到硬放弃」的区间里
+        q._running_since = time.monotonic() - 500.0
+        q._watchdog()
+        s = q.status()
+        self.assertTrue(s["stalled"])
+        self.assertIn("超过时限", s["lastError"])
+        self.assertIsNone(q._take_next(), "旧执行体可能还占着卡，放行就是两条同时上卡")
+        # 执行体终于返回并正常收尾 → 标记释放 → 队列继续
+        q._settle(job, "done")
+        token = q._running_token
+        q._finish_run(token, job)
+        self.assertFalse(q.status()["stalled"])
+        second = q._take_next()
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second["id"], job["id"], "下一条不能是刚收尾的那条")
+        self.assertEqual((q.get(job["id"]) or {}).get("status"), "done")
+
+    def test_wedged_executor_is_abandoned_so_queue_never_dies(self) -> None:
+        """执行体永远不回来（卡在超时管不到的地方）：这一跑必须被放弃。
+
+        这是现场停摆最难缠的一种形态 —— 线程还活着、卡上一直不空、日志
+        一个字不写。宁可丢这一条，也不能让整条队列陪葬。
+        """
+        q, _ = self.queue()
+        q.submit(img_meta(label="僵死的那条", body={"prompt": "a"}))
+        nxt = q.submit(img_meta(label="后面那条", body={"prompt": "b"}))
+        running = q._take_next()
+        stuck = q.get(running["id"]) or running
+        q._in_execute = True
+        limit = hubwatch.KIND_TIMEOUT["image"]
+        q._running_since = time.monotonic() - (
+            limit + hubwatch.WATCHDOG_GRACE_SEC + hubwatch.WATCHDOG_HARD_SEC + 5
+        )
+        q._watchdog()
+        row = q.get(stuck["id"]) or {}
+        self.assertEqual(row["status"], "error")
+        self.assertIn("僵死", row["error"])
+        self.assertTrue(row.get("abandoned"))
+        self.assertEqual(q._running_id, "", "放弃之后必须把单飞标记交出来")
+        self.assertEqual(q.status()["abandoned"], 1)
+        # 队列继续：后面那条能上卡
+        taken = q._take_next()
+        self.assertIsNotNone(taken)
+        self.assertEqual(taken["id"], nxt["id"])
+        # 迟到的执行体再回来也不能把「失败」翻成「完成」
+        q._settle(stuck, "done")
+        self.assertEqual((q.get(stuck["id"]) or {}).get("status"), "error")
+
+    def test_base_exception_settles_job_and_keeps_runner_alive(self) -> None:
+        """执行体抛 SystemExit：任务必须给终态，否则前端 await 永远挂着。"""
+        q, _ = self.queue()
+        job = q.submit(img_meta(body={"prompt": "a"}))
+
+        def boom(*_a: Any, **_kw: Any) -> Any:
+            raise SystemExit("worker died")
+
+        q.http = boom
+        self.assertTrue(q._run_one())
+        row = q.get(job["id"]) or {}
+        self.assertEqual(row["status"], "error")
+        self.assertIn("SystemExit", row["error"])
+        self.assertEqual(q._running_id, "")
+
+    def test_dead_runner_is_restarted_and_its_job_requeued(self) -> None:
+        """执行线程无声退出：释放标记 + 自动重排 + 拉起新线程并跑完。"""
+        q, _ = self.queue()
+        job = q.submit(img_meta(body={"prompt": "a"}))
+        q._take_next()  # 模拟「已经上卡」
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        with q.lock:
+            q._runner_thread = dead
+            q._ensure_threads_locked()
+        row = q.get(job["id"]) or {}
+        self.assertEqual(row["status"], "queued", "线程没了，执行体也没了，可以安全重跑")
+        self.assertEqual(row["requeueCount"], 1)
+        self.assertEqual(q.status()["recoveries"], 1)
+        self.assertTrue(q.status()["runnerAlive"])
+        deadline = time.time() + 8
+        while time.time() < deadline and (q.get(job["id"]) or {}).get("status") != "done":
+            time.sleep(0.05)
+        self.assertEqual((q.get(job["id"]) or {}).get("status"), "done")
+        self.assertEqual(len(self.http.calls), 1)
+
+    def test_threads_revive_each_other(self) -> None:
+        """守护线程被换成一条死线程后，记账线程要在几拍内把它拉回来。"""
+        q, _ = self.queue(start=True)
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        with q.lock:
+            q._guard_thread = dead
+        deadline = time.time() + 4
+        while time.time() < deadline and not q.status()["guardAlive"]:
+            time.sleep(0.05)
+        s = q.status()
+        self.assertTrue(s["guardAlive"])
+        self.assertTrue(s["loopAlive"])
+        self.assertTrue(s["runnerAlive"])
+
+    def test_status_exposes_queue_health(self) -> None:
+        """停摆时不能再「接口 200、一片空白」，健康字段必须直接可读。"""
+        q, _ = self.queue()
+        s = q.status()
+        for key in ("runnerAlive", "loopAlive", "guardAlive", "runningAgeSec",
+                    "runningTimeoutSec", "stalled", "recoveries",
+                    "runnerRestarts", "lastRecovery"):
+            self.assertIn(key, s)
+
+    def test_ghost_marker_heals_in_seconds_not_after_timeout(self) -> None:
+        """标记还在、执行体却已经没了：不用等 300s 超时，几秒内自愈并重排。"""
+        q, _ = self.queue()
+        job = q.submit(img_meta(label="被丢下的那条", body={"prompt": "a"}))
+        q.submit(img_meta(label="等着的那条", body={"prompt": "b"}))
+        running = q._take_next()
+        q._in_execute = False  # 模拟收尾没把标记清干净
+        q._watchdog()  # 第一拍只记下时间，避开取活→执行的窗口
+        self.assertEqual(q._running_id, running["id"])
+        q._ghost_since = time.monotonic() - (hubwatch.GHOST_GRACE_SEC + 1)
+        q._watchdog()
+        self.assertEqual(q._running_id, "")
+        self.assertEqual((q.get(job["id"]) or {}).get("status"), "queued")
+        self.assertGreaterEqual(q.status()["recoveries"], 1)
+        self.assertIsNotNone(q._take_next())
+
+    def test_real_stall_snapshot_drains_itself(self) -> None:
+        """复刻现场那份快照：残留标记 + 2 条 queued，启动后必须自己跑完。"""
+        q, _ = self.queue()
+        q.submit(img_meta(label="第 53 段", body={"prompt": "a"}))
+        q.submit(img_meta(label="第 54 段", body={"prompt": "b"}))
+        q._running_id = "ghost-job"
+        q._running_token = "ghost"
+        q._running_since = time.monotonic()
+        q.start()
+        deadline = time.time() + 10
+        while time.time() < deadline and q.status()["active"] > 0:
+            time.sleep(0.05)
+        self.assertEqual(q.status()["active"], 0)
+        self.assertEqual(len(self.http.calls), 2)
+        self.assertGreaterEqual(q.status()["recoveries"], 1)
+
+    def test_cancel_tolerates_legacy_job_and_heals_marker(self) -> None:
+        """老任务行没有 progress 时不该 500；顺手清掉残留标记。"""
+        q, _ = self.queue()
+        job = q.submit(img_meta(body={"prompt": "a"}))
+        (q._find(job["id"]) or {}).pop("progress", None)
+        q._running_id = "ghost-job"
+        q._running_token = "ghost"
+        q.cancel(job["id"])
+        self.assertEqual((q.get(job["id"]) or {}).get("status"), "cancelled")
+        self.assertEqual(q._running_id, "")
 
 
 if __name__ == "__main__":

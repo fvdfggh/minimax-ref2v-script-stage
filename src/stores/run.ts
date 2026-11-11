@@ -76,7 +76,8 @@ import {
   applyRunSelection,
   patchPromptInputs,
   patchPromptTimeline,
-  timelineSegmentCount
+  timelineSegmentCount,
+  withEpisodeId
 } from '@/domain/segmentOps'
 import type { ApiWorkflow } from '@/domain/workflow'
 import { type RunJob, type RunWatchStatus } from '@/domain/runJob'
@@ -730,6 +731,15 @@ export const useRunStore = defineStore('run', () => {
       secondSampleFor(stage, onlySegments, segmentTotal)
     )
 
+    /**
+     * 2.66) 剧集身份：节点按它给段缓存槽位表分文件。
+     *
+     * 只有 timeline_data 会到节点手里（运行时没有别的上下文），所以必须在这里
+     * 写进去；不写就等于让这一集去读"全剧共用"的那张槽位表 —— 那正是
+     * 「A 集读到 B 集一采二采」的成因。
+     */
+    timeline = withEpisodeId(timeline, input.episodeId)
+
     const frames = Number((timeline as Record<string, unknown>)?.totalFrames ?? 0) || 0
     const runRes = applyRunConfigToApi(withTemplate.api, cfgEff, {
       episodeName: input.episodeName,
@@ -892,7 +902,15 @@ export const useRunStore = defineStore('run', () => {
       }
     }
     const inputs = (patched[nodeId] as { inputs?: Record<string, unknown> }).inputs ?? {}
-    const tl = JSON.parse(String(inputs.timeline_data ?? '{}')) as Record<string, unknown>
+    // 老 prompt 的时间线里没有剧集 id —— 补上，否则沿用配方重跑会把产物写进
+    // 「全剧共用」那张槽位表，下一集探测时又会读到这一集的段。
+    const tl = withEpisodeId(
+      JSON.parse(String(inputs.timeline_data ?? '{}')) as Record<string, unknown>,
+      source.episodeId
+    )
+    if (source.episodeId) {
+      patched = patchPromptInputs(patched, nodeId, { timeline_data: JSON.stringify(tl) })
+    }
     const onlySegments = Array.isArray(tl.runSelection) ? (tl.runSelection as number[]) : []
     const segmentTotal = timelineSegmentCount(tl)
 

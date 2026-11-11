@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from store import COLLECTIONS, Workspace, WorkspaceError  # noqa: E402
 import auth as auth_service  # noqa: E402
 import hubwatch  # noqa: E402
+import products  # noqa: E402
 import runwatch  # noqa: E402
 import sheet as sheet_service  # noqa: E402
 import voice as voice_service  # noqa: E402
@@ -787,6 +788,14 @@ def _watcher() -> runwatch.RunWatcher:
     return watcher
 
 
+def _products() -> products.ProductsHub:
+    """段产物台账（后台同步多台 ComfyUI 的结果）。"""
+    hub = products.instance()
+    if hub is None:
+        raise ApiError(503, "后端段产物台账还没起来（重启剧本台后端即可）")
+    return hub
+
+
 def _hub_queue() -> hubwatch.HubWatcher:
     """聚合模型队列的进程内单例，口径同 _watcher()。"""
     queue = hubwatch.instance()
@@ -1086,6 +1095,25 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
     if parts == ["run", "watch"]:
         # 控制台要显示"后端到底连没连上 ComfyUI"，光看任务状态看不出来
         return 200, _watcher().status()
+
+    # ---- 段产物台账 ----
+    #
+    # 结果由后台同步（多台 ComfyUI 各自检测变化），浏览器只读这里。
+    # `since` 是前端上次看到的 revision：没变就回一个几十字节的 changed=false，
+    # 别把几百段的行来回搬，更别让浏览器自己去敲 ComfyUI 的状态端点。
+    if parts == ["segment-products"]:
+        try:
+            since = int(query.get("since", ["-1"])[0] or -1)
+        except (TypeError, ValueError):
+            since = -1
+        return 200, _products().snapshot(
+            query.get("episode", [""])[0],
+            since=since,
+            key=query.get("key", [""])[0],
+        )
+
+    if parts == ["segment-products", "status"]:
+        return 200, _products().status()
 
     # ---- 聚合模型队列（后端串行跑）----
     #
@@ -1421,6 +1449,16 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         )
         return 200, _comfy_json_result(status, ct, data)
 
+    # ---- 段产物台账：登记 / 手动重同步 ----
+    if parts == ["segment-products", "register"]:
+        try:
+            return 200, _products().register(_json_of(raw))
+        except (ValueError, TypeError) as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    if parts == ["segment-products", "sync"]:
+        return 200, _products().request_sync(_json_of(raw))
+
     # ---- 运行任务：下单也归后端 ----
     #
     # 浏览器把编译好的 API 工作流交给这里，由这里 POST /prompt。原因是 ComfyUI
@@ -1431,9 +1469,16 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         meta = dict(body)
         meta["baseUrl"] = comfy_base(str(body.get("baseUrl") or ""))
         try:
-            return 200, _watcher().submit(meta)
+            job = _watcher().submit(meta)
         except runwatch.RunWatchError as exc:
             raise ApiError(exc.status, exc.message) from exc
+        # 下单成功就把这一跑的 timeline 交给台账：后台从此能自己同步结果，
+        # 不必等某个浏览器打开交付页。登记失败不能让已经下单的任务回滚。
+        try:
+            _products().register_from_submit(meta, job)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[products] 提交登记失败（不影响本次运行）：{type(exc).__name__}: {exc}")
+        return 200, job
 
     if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "interrupt":
         try:
@@ -1794,7 +1839,7 @@ class Handler(BaseHTTPRequestHandler):
         qs = urlencode(
             {
                 k: query.get(k, [""])[0]
-                for k in ("node_id", "workflow_name", "index", "variant")
+                for k in ("node_id", "workflow_name", "index", "variant", "episode_id")
                 if query.get(k)
             }
         )
@@ -2168,6 +2213,14 @@ def main(argv: list[str] | None = None) -> int:
     # 运行任务看守在这里起来：它自己连 ComfyUI 的 /ws、自己记账、自己回收产物。
     # 路径用 lambda 现取，因为数据目录可以在运行中被 /api/config 改走。
     watcher = runwatch.init(comfy_call, lambda: HOLDER.ws.root / "run-jobs.json")
+
+    # 段产物台账：它自己盯住 runwatch 的任务表与每台 ComfyUI 的队列/历史，
+    # 有变化才把分段结果同步一次到 segment-products.json。浏览器只读台账。
+    products.init(
+        comfy_call,
+        lambda: HOLDER.ws.root / "segment-products.json",
+        jobs_provider=lambda: watcher.list_jobs(),
+    )
 
     # 聚合模型队列：一次只让一条占卡（单卡装卸权重比采样还贵），产物直接写进
     # 项目素材目录。参考图先落到 hub-refs/，任务表里只留 file: 指针。

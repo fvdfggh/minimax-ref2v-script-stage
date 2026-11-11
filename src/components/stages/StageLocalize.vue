@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { NAlert, NButton, NInput, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
@@ -8,6 +8,7 @@ import { useAssemblyStore, type SegmentView } from '@/stores/assembly'
 import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
 import { useGateStore } from '@/stores/gate'
+import { useHubStore } from '@/stores/hub'
 import SectionNav, { type SectionNavItem } from '@/components/SectionNav.vue'
 import StageAdvice from '@/components/StageAdvice.vue'
 import { hasCjkOutsideD } from '@/domain/lang'
@@ -23,7 +24,28 @@ const assembly = useAssemblyStore()
 const pipeline = usePipelineStore()
 const provider = useProviderStore()
 const gate = useGateStore()
+const hub = useHubStore()
 const message = useMessage()
+
+/**
+ * 队列有没有出事，一句话说清。
+ *
+ * 284 段是一条条串行过的，中途只要后端不推进，进度条就钉死在一个数字上 ——
+ * 而界面上原本没有任何提示，人只会以为是自己机器坏了、或者把页面关掉重来。
+ */
+const queueTrouble = computed(() => {
+  const w = hub.watch
+  if (!w) return ''
+  if (w.stalled) {
+    const age = Math.round(w.runningAgeSec ?? 0)
+    const limit = Math.round(w.runningTimeoutSec ?? 0)
+    return `队列已 ${age} 秒没有推进（这一跑应在 ${limit} 秒内回来），正在等它自己收尾`
+  }
+  return w.lastError || ''
+})
+
+// 队列状态一开始就要读：等点了「一键本地化」再读，停摆那几秒里界面还是哑的
+onMounted(() => hub.startWatch())
 
 const busy = ref(false)
 const showGlossary = ref(true)
@@ -95,6 +117,30 @@ const segRows = computed<SegRow[]>(() =>
 const segTodo = computed(() => segRows.value.filter((s) => s.todo))
 const segTodoFields = computed(() => segTodo.value.reduce((n, s) => n + s.todo, 0))
 const segWithZh = computed(() => segRows.value.filter((s) => s.rows.length).length)
+
+/**
+ * 段字段一次只铺这么多。
+ *
+ * 284 段 × 每段 5–6 个字段 ≈ 一千多个 textarea（每个还带 autosize 的测量与
+ * ResizeObserver）。一次性全建出来，主线程要按住好几秒，之后每次滚动、每次输入
+ * 都要在一千多个节点里 diff —— 这就是「这一段网页端哪儿都钝」的来源。
+ *
+ * 先铺 40 段，滚到底自动续 40；「全部展开」留给要 Ctrl+F 翻旧译文的场合。
+ */
+const SEG_PAGE = 40
+const segShown = ref(SEG_PAGE)
+const shownSegRows = computed(() => segRows.value.slice(0, segShown.value))
+const segMore = computed(() => Math.max(0, segRows.value.length - shownSegRows.value.length))
+
+/** 快到底了就续一页，别让人真去点 */
+function onListScroll(ev: Event) {
+  if (!segMore.value) return
+  const el = ev.target as HTMLElement
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 400) {
+    segShown.value = Math.min(segRows.value.length, segShown.value + SEG_PAGE)
+  }
+}
+
 
 /** 勾选整段：模型按段调用，选段就是选那次请求 */
 const pickedSegs = ref<Set<ID>>(new Set())
@@ -531,8 +577,23 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
       </div>
     </div>
 
+    <!--
+      队列停摆必须说出来。以前后端卡死时这里只会停在一个数字上不动，
+      界面上没有任何「出事了」的信号 —— 人只能一直等，等到以为是自己机器坏了。
+      现在后端会自愈；万一真的僵死到需要放弃，也得让人当场看见。
+    -->
+    <n-alert
+      v-if="queueTrouble"
+      type="warning"
+      :bordered="false"
+      style="margin: 0 14px 12px"
+      :title="queueTrouble"
+    >
+      已翻好的段落都在库里，不会丢；队列恢复后接着翻剩下的，不用从头再来。
+    </n-alert>
+
     <div style="flex: 1; min-height: 0; position: relative; display: flex">
-    <div class="scroll-pane lo-list" id="lo-list">
+    <div class="scroll-pane lo-list" id="lo-list" @scroll.passive="onListScroll">
       <n-alert v-if="pipeline.error" type="error" :bordered="false" style="margin-bottom: 12px">
         {{ pipeline.error }}
       </n-alert>
@@ -771,7 +832,7 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
           </div>
 
           <div
-            v-for="s in segRows"
+            v-for="s in shownSegRows"
             v-show="s.rows.length"
             :key="s.v.group.id"
             class="lo-item"
@@ -833,6 +894,17 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                 @blur="() => commitSegEn(s, r.f.key)"
               />
             </div>
+          </div>
+
+          <!-- 分批渲染的尾巴：滚到底自动续，也可以用按钮一次铺开 -->
+          <div v-if="segMore" class="lo-more">
+            <span class="muted">
+              已显示 {{ shownSegRows.length }} / {{ segRows.length }} 段（滚到底自动续）
+            </span>
+            <n-button size="tiny" @click="segShown += SEG_PAGE">
+              再显示 {{ Math.min(SEG_PAGE, segMore) }} 段
+            </n-button>
+            <n-button size="tiny" quaternary @click="segShown = segRows.length">全部展开</n-button>
           </div>
         </div>
       </div>
@@ -1045,6 +1117,16 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
   font-size: 11.5px;
   color: var(--muted);
 }
+
+/* 分批渲染的尾巴 */
+.lo-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 2px 4px;
+  font-size: 12px;
+}
+
 
 .lo-k {
   font-size: var(--fs-sm);

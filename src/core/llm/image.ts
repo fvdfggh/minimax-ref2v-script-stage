@@ -46,6 +46,12 @@ export interface ImageBatchItem {
   prompt: string
   seed?: number
   images?: string[]
+  /**
+   * 这一张自己的版式。聚合服务一次批量里可以混尺寸：TE 仍是全部一起编、
+   * DiT 仍是全部一起采，只有 EmptyLatentImage 按各自的宽高来。
+   * 不填就用请求顶层的 size。
+   */
+  size?: string
 }
 
 export interface ImageBatchOptions {
@@ -265,7 +271,8 @@ export async function generateImageBatch(
           key: it.key,
           prompt: it.prompt,
           seed: it.seed,
-          images: it.images?.length ? it.images : undefined
+          images: it.images?.length ? it.images : undefined,
+          size: it.size
         }))
       },
       opts.signal

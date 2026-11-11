@@ -12,6 +12,7 @@ import {
   pickSpanFor,
   pickedChainCount,
   segmentChains,
+  segmentRangeIndices,
   selectionSummary,
   splitExportedPath,
   timelineSegmentCount
@@ -313,5 +314,29 @@ describe('pickSpanFor / expandPicksFor：一采单段，二采整链', () => {
 
   it('空选择仍是空，不会因为二采变成整链', () => {
     expect(expandPicksFor('second', [], linked, 5)).toEqual([])
+  })
+})
+
+describe('segmentRangeIndices：按段号区间选段', () => {
+  it('从第 2 段到第 4 段 = 索引 1..3', () => {
+    expect(segmentRangeIndices(2, 4, 10)).toEqual([1, 2, 3])
+  })
+
+  it('写反了照样认（从 9 到 3）', () => {
+    expect(segmentRangeIndices(9, 3, 10)).toEqual([2, 3, 4, 5, 6, 7, 8])
+  })
+
+  it('首尾都含：从 1 到 1 只有一段', () => {
+    expect(segmentRangeIndices(1, 1, 10)).toEqual([0])
+  })
+
+  it('越界夹到 1..段数，不是整段也不是空', () => {
+    expect(segmentRangeIndices(0, 999, 5)).toEqual([0, 1, 2, 3, 4])
+    expect(segmentRangeIndices(3, 99, 5)).toEqual([2, 3, 4])
+  })
+
+  it('没有段就是空；区间完全在界外也是空', () => {
+    expect(segmentRangeIndices(1, 5, 0)).toEqual([])
+    expect(segmentRangeIndices(-8, -3, 5)).toEqual([])
   })
 })

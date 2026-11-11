@@ -695,12 +695,25 @@ export function buildSegmentFillMessages(input: SegmentFillInput): ChatMessage[]
     for (const id of b.entities ?? []) usedIds.add(id)
     if (b.speakerId) usedIds.add(b.speakerId)
   }
+  /*
+   * 本段真正开口的人：音色只在这几个人身上声明。
+   * `speaking with` 是现在分词，写上去 H3 就当这个人此刻在说话 ——
+   * 纯画面段也给全组人挂上，生成出来就是所有人一起动嘴。
+   */
+  const speakersHere = new Set(
+    groupBeats.filter((b) => b.kind === 'dialogue' && b.speakerId).map((b) => b.speakerId)
+  )
   const entityBrief = [...usedIds]
     .map((id) => entityById.get(id))
     .filter((e): e is Entity => !!e)
     .sort((a, b) => (a.subjectN ?? 999) - (b.subjectN ?? 999))
     .map((e) => {
-      const voice = e.voiceDesc ? `音色：${e.voiceDesc}` : '不说话'
+      const speaks = speakersHere.has(e.id)
+      const voice = e.voiceDesc
+        ? speaks
+          ? `本段有台词，音色：${e.voiceDesc}`
+          : '本段不说话 —— subject_definitions 里不要写 speaking with'
+        : '不说话'
       if (isVoiceOnly(e)) {
         // 旁白：只有声音。不要给它套 <Subject N>，也别让它去占 <Picture N>
         return `- ${e.name} — 旁白（只有声音，不进画面，不占 <Subject N> / <Picture N>）；${voice}`
@@ -938,7 +951,9 @@ export function buildFixMessages(input: FixInput): ChatMessage[] {
 4. 返回的是「该字段修正后的完整内容」，不是补丁片段，也不是 diff。
 5. 只把确实被修改过的字段放进 patches；没改的字段不要出现。
 6. 如果你的判断是某个问题靠改字段根本修不掉，把它写进 unfixable 数组并说明原因，不要硬改。
-7. 值为 1 的字段必须保留 <Subject N> 与 (Sx) 的严格对应；音色描述必须与给定的音色完全一致（含结尾的句号，之后跟 (Sx)）。
+7. 值为 1 的字段必须保留 <Subject N> 与 (Sx) 的严格对应：**只有本段真有台词**的主体才写
+   speaking with ... (Sx)，其余主体只写外观，不要补音色、也不要补 (Sx) —— speaking with 是
+   现在分词，写上 H3 就会让他在画面里开口。写了音色就必须与给定的音色完全一致（含结尾的句号，之后跟 (Sx)）。
 8. 旁白 / 画外音（only-voice 主体）只作为台词归属人：不要给它分配 <Subject N> / <Picture N>，也不要把它写进画面描述里。
 9. 画外音 / 内心话的台词行必须保留 says in an off-screen voiceover: 这个完整短语；
    人在画面里时还要保留 while …'s lips remain completely closed。不得改写成普通的 says:。

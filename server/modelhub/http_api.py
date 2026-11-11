@@ -323,7 +323,21 @@ class Handler(BaseHTTPRequestHandler):
             "waitSec": body.get("waitSec"),
         }
         if batch:
-            payload["items"] = items
+            # 逐条尺寸：一批可以混着不同版式。这里就把 "1024x576" 翻成数字，
+            # 后面的执行器（qwen21 / ComfyUI）都只认 width/height。
+            # 关键是不要为尺寸把一批拆成多次请求 —— 那样 TE 与 DiT 各要重装。
+            norm_items: list[Any] = []
+            for it in items:
+                if not isinstance(it, dict):
+                    norm_items.append(it)
+                    continue
+                row = dict(it)
+                if row.get("width") is None and row.get("height") is None:
+                    iw, ih = _parse_size(str(row.get("size") or ""))
+                    if iw and ih:
+                        row["width"], row["height"] = iw, ih
+                norm_items.append(row)
+            payload["items"] = norm_items
         # OpenAI 的形状里没有「编辑」这个开关，只有图：给了图就是编辑。
         # 生图与编辑是同一份权重的两条能力（config.GROUP_OF 里同组），
         # 所以按图路由不会多一次装载 —— 反过来，把它们当两个模型才是错的。

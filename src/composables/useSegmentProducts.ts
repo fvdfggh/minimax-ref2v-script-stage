@@ -3,10 +3,14 @@
  *
  * 产物不是独立的一摊东西 —— 它的主语是"这一段"。所以这里不提供页面，只提供
  * 交付页要用的那几件事：
- *   · 探：段（i）↔ 缓存槽（index i）对不对得上，一采/二采各有没有成片；
+ *   · 读：把这一集的时间线与**所有可连的 ComfyUI** 登记给剧本台后台，读后台
+ *     同步好的一采/二采结果，并按 revision 轮询「有没有变化」；
  *   · 跑：只跑某几段（时间线 `runSelectEnabled` / `runSelection`）；
  *   · 导：把这几段的成片写到磁盘（`segment_export`，逐段/连段、一采/二采）。
  * 后两件都是导演节点的原生能力，不是剧本台另发明一套。
+ *
+ * 「探」不在前端做：后台自己盯住多台 ComfyUI，任务跑完或对端队列/历史变了就
+ * 同步一次并落盘。浏览器关掉、换电脑、切段都不用重新问对面。
  *
  * 索引对齐有个前提：**探测/操作用的 timeline 必须和提交时那份一致**。节点按
  * index 找槽，时间线一改，第 3 段就可能落到别的位置上。所以优先用 `history`
@@ -76,6 +80,7 @@ import {
   pickedChainCount,
   pickSpanFor,
   segmentChains,
+  segmentRangeIndices,
   selectionSummary,
   timelineSegmentCount,
   type ExportMode,
@@ -420,6 +425,9 @@ export function useSegmentProducts(active: Ref<boolean>) {
       b?.promptId ?? '',
       b?.nodeId ?? '',
       b?.workflowName ?? '',
+      // 这一集最近一次跑完的时刻：跑完了就必须重探，否则去重窗口会把
+      // "刚出的片"挡在门外，用户还以为没识别到。
+      lastJob.value?.endedAt ?? '',
       views.value.map((v) => `${v.frames}:${v.beats.length}:${v.refPrev ? 1 : 0}`).join(',')
     ].join('|')
   }
@@ -429,11 +437,14 @@ export function useSegmentProducts(active: Ref<boolean>) {
    *
    * 为什么要有：进一次交付页，`binding.boundAt`（绑定加载完）、
    * `lastJob.status`（任务列表加载完、状态变 done）、`ensureLoaded` 尾部
-   * 三处都会调 `refresh()`。ComfyUI 那两个状态端点按段扫盘（实测
-   * ~270–450ms/段），一轮 6 段就 1.7s，三处各打一轮 = 用户在遮罩前等 10 秒，
+   * 三处都会调 `refresh()`。一两百段的一集，一轮探测就要几十秒
+   * （284 段实测 ≈ 60s），三处各打一轮 = 用户白等三分钟，
    * 而三轮问的是**同一份绑定、同一份段表**，答案必然一样。
+   *
+   * 窗口给 15 秒而不是 2 秒：切一趟页签再回来也会走这里，60 秒的请求
+   * 不该被重发一遍。跑完一集的 re-probe 不靠时间，靠签名里的 `endedAt`。
    */
-  const PROBE_FRESH_MS = 2000
+  const PROBE_FRESH_MS = 15000
 
   let refreshing = false
   /** 探的过程中又被要求探：这一轮回来再看要不要补一轮（去重会自己收敛） */
@@ -451,13 +462,20 @@ export function useSegmentProducts(active: Ref<boolean>) {
     if (!force && sig === lastProbeSig && Date.now() - lastProbeAt < PROBE_FRESH_MS) return
     refreshing = true
     try {
+      // 用户显式点「重新探测」＝让后台重同步一次这份台账，不在浏览器里问节点
+      if (force && outputs.scopeKey) {
+        await outputs.reload()
+        return
+      }
       const resolved = await resolveTimeline()
       timelineSource.value = resolved.source
       planTimeline.value = resolved.timeline
       const rows = displayPlan.value
       await outputs.load(
         {
+          episodeId: episodeId.value,
           baseUrl: baseUrl.value,
+          // 多台 ComfyUI 一起交给后台：逐台检测变化，一台关机不影响别的台
           fallbacks: fallbackBases.value,
           nodeId: nodeId.value,
           workflowName: workflowName.value,
@@ -475,12 +493,10 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
       /*
        * 探测结果是"这一段出片了"最权威的信号，顺手记进段的台账。
-       *
-       * 记台账是为了后面的增删：有出片记录的段才谈得上"动它就作废"，
-       * 也才谈得上"插空时躲开它"。节点说"没过期"就是内容确实有片 ——
-       * 所以即使段号因为插空往后挪了，这里也不会把它误判成失效。
+       * 只认后台真同步过的结果（`probed`）：台账还没同步完时行是空的，
+       * 不能拿"还没问到"去动段的台账。
        */
-      if (assembly.current && views.value.length === outputs.rows.length) {
+      if (outputs.probed && assembly.current && views.value.length === outputs.rows.length) {
         await assembly.sealProduced(assembly.current.id, views.value, outputs.rows)
       }
     } finally {
@@ -497,6 +513,34 @@ export function useSegmentProducts(active: Ref<boolean>) {
   }
 
   let loadedOnce = false
+
+  /**
+   * 检测变化（不是重新探测）。
+   *
+   * 后台同步完会 bump revision；这里每 4 秒只问一句「变了吗」，没变就是一个
+   * 几十字节的回包，变了才把新行套进来。切段、点开预览、换页签都不发状态请求。
+   * 只在交付页真的显示着的时候轮询 —— 它在工作台里是 v-show 常驻组件。
+   */
+  const PRODUCT_POLL_MS = 4000
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+
+  function startPolling() {
+    if (pollTimer) return
+    pollTimer = setInterval(() => {
+      void outputs.poll()
+    }, PRODUCT_POLL_MS)
+  }
+
+  function stopPolling() {
+    if (!pollTimer) return
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+
+  onScopeDispose(stopPolling)
+
+  /** 后台同步进行中（首次登记、手动重探后排进队列） */
+  const syncing = computed(() => outputs.syncing || outputs.loading)
 
   /**
    * 老数据补绑：本机跑过、但还没落绑定的集，打开页面就顺手补上。
@@ -566,11 +610,16 @@ export function useSegmentProducts(active: Ref<boolean>) {
     }
   }
 
-  // 交付页是 v-show 常驻的：别在别的阶段就发三个探测请求
+  // 交付页是 v-show 常驻的：只在它真的显示着的时候登记 + 轮询变化
   watch(
     active,
     (on) => {
-      if (on) void ensureLoaded()
+      if (on) {
+        void ensureLoaded()
+        startPolling()
+      } else {
+        stopPolling()
+      }
     },
     { immediate: true }
   )
@@ -841,6 +890,23 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
   function clearPickFor(source: ExportSource) {
     setPicked(source, [])
+  }
+
+  /**
+   * 按段号区间勾选：从第 `from` 段到第 `to` 段（都是 1 起，和界面上的 seg01 对得上）。
+   *
+   * 一段一段点太慢：一整集几百段，想挑连续 40 段试跑或导出就是点 40 下；
+   * 而「从第 12 段选到第 40 段」本来一句话就能说清。
+   *
+   * 两个数字写反了也认（自动交换），越界自动夹到 1..段数；只勾当前来源
+   * 可勾的段（二采没有一采 latent 的段仍旧勾不上）。结果是**替换**当前
+   * 勾选而不是追加 —— 和旁边的「全选 / 清空」一个语义，免得勾着勾着不知道
+   * 到底是哪几段。返回实际勾上的索引。
+   */
+  function pickRangeFor(source: ExportSource, from: number, to: number): number[] {
+    const next = segmentRangeIndices(from, to, segCount.value).filter((i) => pickableFor(source, i))
+    setPicked(source, next)
+    return next
   }
 
   function clearPick() {
@@ -1918,6 +1984,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
     rows: computed(() => outputs.rows),
     loading: computed(() => outputs.loading),
     error: computed(() => outputs.error),
+    /** 这一轮探测到底问到了没有：没问到就不能把状态画成"未渲染" */
+    probed: computed(() => outputs.probed),
     firstCount: computed(() => outputs.firstCount),
     secondCount: computed(() => outputs.secondCount),
     staleCount: computed(() => outputs.staleCount),
@@ -1941,8 +2009,9 @@ export function useSegmentProducts(active: Ref<boolean>) {
     rebuildable,
     runRoute,
     films,
-    // 探测
+    // 读后台台账 / 检测变化
     refresh,
+    syncing,
     // 选段（一采勾哪段跑哪段；二采提交时按「引用上段」的链补齐，见 submitPicks）
     linked,
     chains,
@@ -1966,6 +2035,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
     pickAllFor,
     clearPick,
     clearPickFor,
+    pickRangeFor,
     pickSummary,
     pickedLabels,
     pickedFrames,

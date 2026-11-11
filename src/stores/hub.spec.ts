@@ -82,6 +82,8 @@ const updateAsset = vi.hoisted(() => vi.fn(async () => {}))
 const registryAssets = vi.hoisted(() => ({ value: [] as Array<{ originalName?: string }> }))
 const scenePrev = vi.hoisted(() => ({ value: null as { id: string } | null }))
 const projectCurrentId = vi.hoisted(() => ({ value: 'p1' }))
+/** registry 真正载入的项目：项目层（母版）和 currentProjectId 不是一回事 */
+const registryLoadedProjectId = vi.hoisted(() => ({ value: null as string | null }))
 
 vi.mock('./registry', () => ({
   useRegistryStore: () => ({
@@ -95,6 +97,7 @@ vi.mock('./registry', () => ({
     plateFor,
     sceneImageFor: () => scenePrev.value,
     assets: registryAssets.value,
+    loadedProjectId: registryLoadedProjectId.value,
     entityById: { get: (id: string) => (id === sheetEntity.value.id ? sheetEntity.value : undefined) },
     setRefSheet,
     composeGroupAsReference: composeRef
@@ -156,6 +159,7 @@ beforeEach(() => {
   registryAssets.value = []
   scenePrev.value = null
   projectCurrentId.value = 'p1'
+  registryLoadedProjectId.value = null
   updateEntity.mockClear()
   attachVoice.mockClear()
   setRefSheet.mockClear()
@@ -641,6 +645,24 @@ describe('登记进度由后台单点维护', () => {
     expect(applied.value).toEqual([])
 
     projectCurrentId.value = 'p1'
+    await hub.poll()
+    await vi.waitFor(() => expect(applied.value).toEqual(['j1']))
+    expect(writeAsset).toHaveBeenCalledTimes(1)
+  })
+
+  it('项目层（series）出图：currentId 停在某一集，也按 registry 载入的项目落库', async () => {
+    // 母版页载入的是 series，project.currentId 仍指向上次打开的那一集
+    registryLoadedProjectId.value = 'p1'
+    projectCurrentId.value = 'e1'
+    list.value = [
+      {
+        ...baseJob,
+        projectId: 'p1',
+        status: 'done',
+        outputs: [out('')],
+        bind: { one: { to: 'generatedImage', kind: 'scene', refId: 'b1' } }
+      }
+    ]
     await hub.poll()
     await vi.waitFor(() => expect(applied.value).toEqual(['j1']))
     expect(writeAsset).toHaveBeenCalledTimes(1)

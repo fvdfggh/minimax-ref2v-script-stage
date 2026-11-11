@@ -104,6 +104,18 @@ describe('最近取整', () => {
     expect(snapNearest(110, false, 120)).toBe(124)
     expect(snapNearest(110, true, 120)).toBe(136)
   })
+
+  /*
+   * 「每个镜头起码 4 秒」在 24fps 下 = 96 帧，而 96 不是合法家族值：
+   * 不引用上段只有 90（3.75s）和 107（4.46s）。不把 96 当下限交给吸附，
+   * 它会被吸到 90 —— 表面上设了 4 秒，实际仍不足 4 秒。
+   */
+  it('4 秒下限：96 帧不许被吸到 90', () => {
+    expect(snapNearest(96, false)).toBe(90)
+    expect(snapNearest(96, false, 96)).toBe(107)
+    expect(fitSegmentFrames(96, false, 141, 96).target).toBe(107)
+    expect(fitSegmentFrames(96, false, 141, 96).overLimit).toBe(false)
+  })
 })
 
 describe('帧长度补正', () => {

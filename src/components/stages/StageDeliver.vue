@@ -7,6 +7,7 @@ import {
   NInput,
   NInputNumber,
   NModal,
+  NPopconfirm,
   NRadioButton,
   NRadioGroup,
   NSelect,
@@ -98,6 +99,7 @@ const {
   rows: prodRows,
   loading: prodLoading,
   error: prodError,
+  probed: prodProbed,
   configReady,
   firstCount: prodFirstCount,
   secondCount: prodSecondCount,
@@ -108,6 +110,7 @@ const {
   servedFallback,
   workflowName,
   refresh: refreshProducts,
+  syncing: prodSyncing,
   picked,
   pickedSecond,
   submitPicks,
@@ -195,6 +198,7 @@ const {
   toggleExportPickFor,
   pickAllFor,
   clearPickFor,
+  pickRangeFor,
   openExport: openSegExport,
   doExport: doSegExport,
   exportUrl,
@@ -739,6 +743,8 @@ function isBound(c: (typeof cacheCandidates.value)[number]): boolean {
 function productHint(i: number) {
   const r = prodRows.value.find((x) => x.index === i) ?? prodRows.value[i]
   if (!r) return { text: '—', tone: 'default' as const }
+  // 没探到 ≠ 没有：把"没问到"写成"未渲染"会让人以为整集白跑了
+  if (!prodProbed.value) return { text: '未探测', tone: 'default' as const }
   return segProductHint(r.first, r.second)
 }
 
@@ -752,6 +758,8 @@ function productHint(i: number) {
 function sourceStateOf(i: number) {
   const r = prodRows.value.find((x) => x.index === i)
   if (!r) return { tone: 'default' as const, text: '无缓存' }
+  // 一采还没探到：导出弹窗也得说"没问到"，不能说"未渲染"
+  if (!prodProbed.value) return { tone: 'default' as const, text: '未探测' }
   const second = exportSource.value === 'second'
   // 二采还没问过节点：这时候显示"未渲染"是错的，会让人以为这段没做二采
   if (second && (secondDetecting.value || !secondProbedAt.value)) {
@@ -795,6 +803,89 @@ function toggleExportSeg(i: number): void {
       `seg${String(i + 1).padStart(2, '0')} 勾不上：这一段没有一采 latent，二采要先有一采 latent 才能跑`,
       { duration: 6000 }
     )
+  }
+}
+
+/**
+ * 区间勾选：从第几段到第几段。
+ *
+ * 段号是 1 起的，和每段左边的 `seg01` 对得上 —— 用户对着段列表说话时说的是
+ * 「从 12 到 40」，不是索引 11..39。终点留空就是到最后一段（框里会垫着总段数），
+ * 只填一头也能用。批量条和导出弹窗共用这一份状态：在哪一处填完，另一处打开时
+ * 还是这几个数。
+ */
+const rangeFrom = ref<number | null>(1)
+const rangeTo = ref<number | null>(null)
+
+/** 段数变了之后，已经填的终点不能超过实际段数（换集/删段时会发生） */
+watch(
+  () => views.value.length,
+  (n) => {
+    if (!n) return
+    if (rangeFrom.value !== null) rangeFrom.value = Math.min(Math.max(1, rangeFrom.value), n)
+    if (rangeTo.value !== null) rangeTo.value = Math.min(Math.max(1, rangeTo.value), n)
+  }
+)
+
+/**
+ * 按区间勾选。
+ *
+ * 走 `pickRangeFor` 而不是在这里循环：二采哪几段能勾（要先有一采 latent）
+ * 只有 composable 那边知道，界面上再算一遍迟早和它不一致。
+ */
+function applySegmentRange(source: ExportSource): void {
+  const total = views.value.length
+  if (!total) return
+  const from = rangeFrom.value ?? 1
+  const to = rangeTo.value ?? total
+  const span = Math.min(total, Math.max(from, to)) - Math.max(1, Math.min(from, to)) + 1
+  const hit = pickRangeFor(source, from, to)
+  if (!hit.length) {
+    message.warning(`第 ${from}–${to} 段里没有能勾的段`)
+    return
+  }
+  // 顺带把详情钉到区间第一段：勾完立刻能看到这一段是什么，不用自己滚回去找
+  activeSegment.value = hit[0]
+  // 只勾上一部分（二采缺 latent）时要说清，不然"我明明选到 40"会以为是界面的锅
+  if (source === 'second' && hit.length < span) {
+    message.info(`第 ${from}–${to} 段里勾上了 ${hit.length} 段：其余没有一采 latent，二采跑不了`)
+  }
+}
+
+/**
+ * 一次性把存量的 subject_definitions 按新规则修干净。
+ *
+ * 这段文字是**存稿**：规则修正（只有本段真开口的人才写 speaking with）之前
+ * 生成的段落，每个会说话的角色都挂着 `speaking with … (Sx)`，不修就重跑，
+ * 画面里还是所有人一起动嘴。这里只删那一小段文字 —— 不调模型、不动外观、
+ * 中英两侧各改各的，整集几百段几秒钟刷完。
+ */
+const restripping = ref(false)
+
+async function restripVoiceSlots(): Promise<void> {
+  const pid = project.currentId
+  if (!pid || !views.value.length) return
+  restripping.value = true
+  try {
+    /*
+     * 段 → 本段真开口的人（<Subject N>）。
+     * 说话关系在 beats 上（kind / speakerId），这里只把它翻成段号。
+     */
+    const byGroup = new Map<string, Set<number>>()
+    for (const v of views.value) {
+      const ns = new Set<number>()
+      for (const b of v.narrativeBeats) {
+        if (b.kind !== 'dialogue' || !b.speakerId) continue
+        const n = registry.entityById.get(b.speakerId)?.subjectN
+        if (n != null) ns.add(n)
+      }
+      byGroup.set(v.group.id, ns)
+    }
+    const changed = await assembly.stripIdleVoiceSlots(pid, (gid) => byGroup.get(gid) ?? new Set())
+    if (changed) message.success(`已重写 ${changed} 段的主体定义：没台词的人不再带 speaking with`)
+    else message.info('主体定义已经是新写法，没有需要改的段')
+  } finally {
+    restripping.value = false
   }
 }
 
@@ -1276,6 +1367,11 @@ onDeactivated(() => {
 
 /* 切段、切窗口宽度都会让同一段文字折成不同行数 —— 都要重量 */
 watch([activeSegment, () => active?.value?.group.id], autosizeAll, { flush: 'post' })
+
+/*
+ * 切段不再触发任何探测：后台盯着多台 ComfyUI，结果有变化就同步一次到台账，
+ * 页面按 revision 读到新行。选段只是换视图，不该让对面重新扫一遍缓存。
+ */
 onMounted(() => {
   autosizeAll()
   window.addEventListener('resize', autosizeAll)
@@ -1711,8 +1807,25 @@ function moveSchema(idx: number, dir: -1 | 1) {
         -->
         <n-tag v-if="productsPending" size="small" :bordered="false">正在探测产物…</n-tag>
         <template v-else>
-          <n-tag v-if="prodRows.length" size="small" type="success" :bordered="false">
+          <!--
+            探测没回来时写「一采 0/284」等于把"没问到"说成"一段都没出片"。
+            所以只有真问到过才报数，否则明说「未探到」。
+          -->
+          <n-tag v-if="prodRows.length && prodProbed" size="small" type="success" :bordered="false">
             一采 {{ prodFirstCount }}/{{ prodRows.length }}
+          </n-tag>
+          <!-- 后台正在把结果同步进台账：不是"没片"，别用 0/N 吓人 -->
+          <n-tag v-if="prodSyncing" size="small" :bordered="false" :title="'后台正在同步各台 ComfyUI 的产物结果'">
+            后台同步中…
+          </n-tag>
+          <n-tag
+            v-else-if="prodRows.length"
+            size="small"
+            type="warning"
+            :bordered="false"
+            :title="prodError || '产物状态没取到：点「重新探测」再试一次'"
+          >
+            一采 未探到
           </n-tag>
           <!--
             二采是**进了导出弹窗才现问**的（首屏不问，省掉两轮按段扫盘）。
@@ -2354,7 +2467,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 
       <!-- 批量条：选段 + 三个运行按钮常驻顶部。参数是统一那套，不是"这一次的草稿" -->
       <div class="bulk-bar">
-        <div v-if="prodRows.length" class="row" style="gap: 6px; flex-wrap: wrap">
+        <div v-if="views.length" class="row" style="gap: 6px; flex-wrap: wrap">
           <n-checkbox
             :checked="allPicked"
             @update:checked="(val: boolean) => (val ? pickAll() : clearPick())"
@@ -2362,6 +2475,64 @@ function moveSchema(idx: number, dir: -1 | 1) {
             <span style="font-size: 12px">全选</span>
           </n-checkbox>
           <span class="muted" style="font-size: 11.5px">{{ pickSummary }}</span>
+        </div>
+
+        <!--
+          区间选段：段号按 seg01 数，不是数组下标。
+          段多起来以后「全选」和逐段点之间没有别的办法 —— 挑连续的一批
+          试跑或导出就得点几十下。
+        -->
+        <div v-if="views.length" class="seg-range">
+          <span class="seg-range-k">从</span>
+          <n-input-number
+            v-model:value="rangeFrom"
+            size="tiny"
+            :min="1"
+            :max="views.length"
+            :show-button="false"
+            placeholder="1"
+            style="width: 46px"
+          />
+          <span class="seg-range-k">到</span>
+          <n-input-number
+            v-model:value="rangeTo"
+            size="tiny"
+            :min="1"
+            :max="views.length"
+            :show-button="false"
+            :placeholder="String(views.length)"
+            style="width: 52px"
+          />
+          <n-button
+            size="tiny"
+            secondary
+            :title="`勾上第 ${rangeFrom ?? 1}–${rangeTo ?? views.length} 段（替换当前勾选）`"
+            @click="applySegmentRange('first')"
+          >
+            选这段
+          </n-button>
+        </div>
+
+        <!--
+          存量修正：规则改过之后，已生成的段落里每段都给所有会说话的角色挂着
+          speaking with，不清就重跑还是全员动嘴。只删文字，不调模型。
+        -->
+        <div v-if="views.length" class="seg-range">
+          <n-popconfirm
+            :show-icon="false"
+            positive-text="重写"
+            negative-text="算了"
+            @positive-click="restripVoiceSlots"
+          >
+            <template #trigger>
+              <n-button size="tiny" quaternary :loading="restripping" style="padding: 0 4px">
+                重写主体定义
+              </n-button>
+            </template>
+            把每段 subject_definitions 里「本段没台词」的主体的 speaking with … (Sx) 摘掉。
+            只删这一小段文字：不调模型、不动外观描述，中英稿各改各的。
+          </n-popconfirm>
+          <span class="muted" style="font-size: 11px">旧段落重跑前点一次</span>
         </div>
 
         <div v-if="picked.length" class="muted" style="font-size: 11px; line-height: 1.6">
@@ -2652,6 +2823,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             id="dl-output"
             :row="activeProduct"
             :loading="prodLoading || productsPending"
+            :probed="prodProbed"
             :hint="productsPending ? '正在探测这一段的产物…' : prodHint"
             :result="active?.result ?? null"
             @run="openRun([activeSegment])"
@@ -3270,6 +3442,33 @@ function moveSchema(idx: number, dir: -1 | 1) {
                 </n-button>
               </template>
             </div>
+          </div>
+
+          <!-- 区间勾选：一大片连续段不必从全选里减，也不必逐段点 -->
+          <div v-if="exportKind === 'clips'" class="seg-range">
+            <span class="seg-range-k">从第</span>
+            <n-input-number
+              v-model:value="rangeFrom"
+              size="tiny"
+              :min="1"
+              :max="views.length"
+              :show-button="false"
+              placeholder="1"
+              style="width: 52px"
+            />
+            <span class="seg-range-k">段到第</span>
+            <n-input-number
+              v-model:value="rangeTo"
+              size="tiny"
+              :min="1"
+              :max="views.length"
+              :show-button="false"
+              :placeholder="String(views.length)"
+              style="width: 58px"
+            />
+            <span class="seg-range-k">段</span>
+            <n-button size="tiny" @click="applySegmentRange(exportSource)">选这段</n-button>
+            <span class="muted" style="font-size: 11px; margin-left: 2px">按段号，替换当前勾选</span>
           </div>
 
           <div class="ex-grid" :class="{ locked: exportKind === 'pack' }">
@@ -4324,6 +4523,29 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-bottom: 1px solid var(--line);
   padding: 8px 10px;
   background: var(--panel);
+}
+
+/*
+ * 区间选段：轨道只有 224px，"从 [ ] 到 [ ] 选这段"必须挤在一行里。
+ * 两个输入框固定窄宽（段号最多四位数），按钮吃掉剩下的空间。
+ */
+.seg-range {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.seg-range-k {
+  font-size: 11px;
+  color: var(--label);
+  flex: 0 0 auto;
+}
+.seg-range :deep(.n-input-number) {
+  flex: 0 0 auto;
+}
+/* 只有轨道里的那颗按钮要吃掉剩下一行（宽度只有 224px）；弹窗里它该保持原宽 */
+.bulk-bar .seg-range :deep(.n-button) {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* 弹窗 */

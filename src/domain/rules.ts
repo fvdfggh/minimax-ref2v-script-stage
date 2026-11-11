@@ -55,6 +55,23 @@ export function contextLang(ctx: ValidateContext): Lang {
   return ctx.lang ?? langOf(ctx.settings)
 }
 
+/**
+ * 注册表里该角色的全部合法音色写法。
+ *
+ * 音色有中英两份词条，而交付口径是逐字段英文优先：本地化之后的
+ * `subject_definitions` 整行取英文，此时拿中文词条去逐字比对，
+ * 每一段都会报「音色描述与注册表不一致」—— 被判错的其实是引擎自己刚生成的
+ * 正确英文。两种写法都算合法，两种都对不上才是真的漂移。
+ */
+function voiceVariantsOf(e: Entity): string[] {
+  const out = new Set<string>()
+  for (const l of ['zh', 'en'] as Lang[]) {
+    const v = normalizeVoiceDesc(entityVoiceDesc(e, l))
+    if (v) out.add(v)
+  }
+  return [...out]
+}
+
 const D = '<d>[Chinese] '
 
 const REVERSE_PATTERNS = [
@@ -85,6 +102,16 @@ export interface SegmentValidateInput {
   /** 纯叙事片段 */
   narrativeBeats: Beat[]
   fields: Record<string, string>
+  /**
+   * 中文工作稿（没经过交付口径挑拣的那一份），只在中文模式下用于
+   * 「这里该不该是中文」的判断。
+   *
+   * `fields` 是**交付口径**：逐字段英文优先、没翻的补中文
+   * （domain/lang.promptFields）。拿它判「该是中文」必然误判 —— 已经译好的字段
+   * 在交付口径里本来就该是英文，于是每一段已本地化的内容都被标成"现在是英文"。
+   * 调用方不传就退回 `fields`，老行为不变。
+   */
+  draft?: Record<string, string>
   seam: SeamAnalysis | null
   nextSeam?: SeamAnalysis | null
   /** 本段是否引用上一段（决定帧长度家族） */
@@ -191,6 +218,18 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
   for (const m of defs.matchAll(/<Subject\s+(\d+)>/g)) defSubjectNs.add(Number(m[1]))
 
   /*
+   * 本段真正有台词的人。
+   *
+   * `speaking with` 不是"这个角色会说话"，而是"这个人此刻在说话"（现在分词）。
+   * 一段里两个会说话的角色同框，两个都写 speaking with，H3 就会让两个人
+   * 一起动嘴 —— 纯画面段（一句台词都没有）也一样。所以音色槽（speaking with
+   * 与 (Sx)）只在真有台词时才要求；画外音 / 内心话也算，台词行要引用 (Sx)。
+   */
+  const speakers = new Set(
+    narrativeBeats.filter((b) => b.kind === 'dialogue' && b.speakerId).map((b) => b.speakerId)
+  )
+
+  /*
    * 只有声音的主体（旁白）不进画面：它不占 <Subject N>，也不该被要求
    * 在 subject_definitions 里出现。把它留在出场名单里，这段就永远报
    * 「实体没有分配 <Subject N>」——那条错对旁白没有意义。
@@ -236,33 +275,43 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
     const line = findDefinitionLine(defs, e.subjectN)
     if (!line) continue
     const hasSpeaking = /\bspeaking with\b/.test(line)
+    const speaks = speakers.has(e.id)
     if (e.kind === 'speaking') {
       if (!hasSpeaking) {
-        issues.push({
-          ruleId: 'voice:missing',
-          level: 'error',
-          field: 'subject_definitions',
-          message: `${e.name} 是说话角色，出场必须带 speaking with ... (S${e.subjectN})`
-        })
-      } else if (e.voiceDesc) {
-        // 音色描述必须与注册表逐字一致；英文终稿比对的是英文词条
-        const expected = normalizeVoiceDesc(entityVoiceDesc(e, lang))
-        if (expected && !line.includes(expected)) {
+        /*
+         * 本段没他的台词就不要求音色槽：只写外观才是对的。
+         * 以前这里按 `kind === 'speaking'` 一刀切，逼着纯画面段也给每个人
+         * 挂 speaking with，结果 H3 让画面里所有人一起开口。
+         */
+        if (speaks) {
           issues.push({
-            ruleId: 'voice:verbatim-mismatch',
+            ruleId: 'voice:missing',
             level: 'error',
             field: 'subject_definitions',
-            message: `${e.name} 的音色描述与注册表不一致（必须逐字一致）`
+            message: `${e.name} 本段有台词，出场必须带 speaking with ... (S${e.subjectN})`
           })
         }
-      }
-      if (e.sx != null && !new RegExp(`\\(S${e.sx}\\)`).test(line)) {
-        issues.push({
-          ruleId: 'voice:sx-missing',
-          level: 'error',
-          field: 'subject_definitions',
-          message: `${e.name} 缺少 (S${e.sx}) 标记`
-        })
+      } else {
+        if (e.voiceDesc) {
+          // 音色描述必须与注册表逐字一致（中文词条 / 英文词条都算数，见 voiceVariantsOf）
+          const expected = voiceVariantsOf(e)
+          if (expected.length && !expected.some((v) => line.includes(v))) {
+            issues.push({
+              ruleId: 'voice:verbatim-mismatch',
+              level: 'error',
+              field: 'subject_definitions',
+              message: `${e.name} 的音色描述与注册表不一致（必须逐字一致）`
+            })
+          }
+        }
+        if (speaks && e.sx != null && !new RegExp(`\\(S${e.sx}\\)`).test(line)) {
+          issues.push({
+            ruleId: 'voice:sx-missing',
+            level: 'error',
+            field: 'subject_definitions',
+            message: `${e.name} 缺少 (S${e.sx}) 标记`
+          })
+        }
       }
     } else if (hasSpeaking) {
       issues.push({
@@ -446,9 +495,14 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
      * 少这一条，本地化前的页面可能整段是英文却毫无提示 —— 看着像"已经做好了"，
      * 实际是旧版规则 / 桩模型留下的内容；到了 ⑤ 再把英文译成英文，越走越偏。
      * N/A（无配乐）是结构字面量，不算漏写中文。
+     *
+     * ★ 看的是**中文工作稿**（ctx.draft），不是交付口径的 `fields`。
+     *   交付口径本来就会在英文译好之后取英文，拿它判「该是中文」等于把
+     *   已完成本地化的段全部标成"这里是英文"，一条真问题都不剩。
      */
+    const draft = input.draft ?? fields
     for (const key of ['summary', 'overall_soundscape', 'non_diegetic_music']) {
-      const v = (fields[key] ?? '').trim()
+      const v = (draft[key] ?? '').trim()
       if (!v || /^N\/A$/i.test(v)) continue
       if (countHanzi(v) === 0) {
         issues.push({
@@ -621,6 +675,11 @@ export function validateGlobal(input: GlobalValidateInput, ctx: ValidateContext)
   }
 
   // 跨段音色逐字一致
+  /*
+   * 判"漂移"时把注册表的两种合法写法归并成同一个值：
+   * 中文段取中文词条、已本地化的段取英文词条，这是交付口径的正常结果，
+   * 不是声音在变。真正要抓的是「同一角色在不同段写了不一样的字」。
+   */
   const voiceByEntity = new Map<ID, Set<string>>()
   for (const seg of input.segments) {
     const defs = seg.fields.subject_definitions ?? ''
@@ -630,8 +689,10 @@ export function validateGlobal(input: GlobalValidateInput, ctx: ValidateContext)
       if (!line) continue
       const m = line.match(/speaking with ([\s\S]*?)\(S\d+\)/)
       if (!m) continue
+      const text = m[1].trim()
+      const key = voiceVariantsOf(e).includes(text) ? '\u0000registry' : text
       const set = voiceByEntity.get(e.id) ?? new Set<string>()
-      set.add(m[1].trim())
+      set.add(key)
       voiceByEntity.set(e.id, set)
     }
   }

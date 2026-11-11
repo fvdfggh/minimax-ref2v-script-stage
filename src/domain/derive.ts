@@ -65,7 +65,23 @@ export function deriveSubjectDefinitions(beats: Beat[], ctx: DeriveContext): str
     .map((id) => ctx.entityById.get(id))
     // 只有声音的主体（旁白）不进 subject_definitions
     .filter((e): e is Entity => !!e && !isVoiceOnly(e))
-  return buildSubjectDefinitions(entities, langOf(ctx.settings))
+  /*
+   * 本段真正开口的人 —— 只有他们有音色槽。
+   *
+   * `speaking with` 是现在分词，H3 会读成"这个人正在说话"。以前按
+   * `kind === 'speaking'` 一刀切，一段里两个会说话的角色同框就写两遍
+   * speaking with，纯画面段（一句台词都没有）也照写，生成出来就是
+   * 所有人一起动嘴。现在改成看这一段谁真有台词：没台词的人只写外观。
+   *
+   * 画外音 / 内心话也算：台词是他们的声音，`says in an off-screen voiceover:`
+   * 那行要引用 (Sx)，音色与编号必须在定义里先声明。
+   */
+  const speakers = new Set<ID>()
+  for (const b of beats) {
+    if (b.kind !== 'dialogue') continue
+    if (b.speakerId) speakers.add(b.speakerId)
+  }
+  return buildSubjectDefinitions(entities, langOf(ctx.settings), speakers)
 }
 
 /* ---------------------- retention_analysis ---------------------- */

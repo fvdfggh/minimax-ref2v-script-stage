@@ -61,6 +61,17 @@ const episodeId = ref<string | null>(null)
 const loadingEp = ref(false)
 const submitting = ref(false)
 const openLogs = ref<Record<string, boolean>>({})
+/** 模板测试的「待提交」草稿：展开最终提交提示词 */
+const openPrompts = ref<Record<string, boolean>>({})
+
+async function copyPrompt(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('最终提交提示词已复制')
+  } catch {
+    message.warning('浏览器不允许复制，请手动选中文本')
+  }
+}
 
 /* ------------------------------ 集选择 ------------------------------ */
 
@@ -383,7 +394,8 @@ const STATUS_LABEL: Record<string, { text: string; type: 'default' | 'info' | 's
   running: { text: '运行中', type: 'info' },
   done: { text: '完成', type: 'success' },
   error: { text: '出错', type: 'error' },
-  interrupted: { text: '已中断', type: 'warning' }
+  interrupted: { text: '已中断', type: 'warning' },
+  draft: { text: '待提交', type: 'default' }
 }
 
 function pct(job: { progress: { value: number; max: number } }): number {
@@ -645,6 +657,18 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
           </div>
         </div>
 
+        <!-- 模板测试草稿：最终提交提示词（不提交、不生成关键帧与镜头） -->
+        <div v-if="job.prompt" class="row" style="gap: 6px; margin-top: 8px">
+          <n-button size="tiny" quaternary @click="openPrompts[job.id] = !openPrompts[job.id]">
+            {{ openPrompts[job.id] ? '收起最终提示词' : '最终提交提示词' }}
+          </n-button>
+          <n-button size="tiny" quaternary @click="copyPrompt(job.prompt || '')">复制</n-button>
+          <span v-if="job.templateTitle" class="muted" style="font-size: 11.5px">
+            {{ job.templateSet }} · {{ job.templateTitle }}
+          </span>
+        </div>
+        <pre v-if="openPrompts[job.id] && job.prompt" class="logs mono prompt-box">{{ job.prompt }}</pre>
+
         <!-- 日志 -->
         <div class="row" style="gap: 6px; margin-top: 8px">
           <n-button size="tiny" quaternary @click="openLogs[job.id] = !openLogs[job.id]">
@@ -780,5 +804,12 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
 }
 .logs .error {
   color: var(--err);
+}
+.prompt-box {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  font-size: 11.5px;
+  line-height: 1.65;
 }
 </style>

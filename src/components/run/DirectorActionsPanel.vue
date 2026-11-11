@@ -24,6 +24,7 @@ import { useDirectorStore } from '@/stores/director'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
 import { directorNodeId, resolveWorkflowName } from '@/domain/run'
+import { timelineEpisodeId } from '@/domain/segmentOps'
 import { resolveConfigBase } from '@/domain/comfyServer'
 import { comfySegmentClipUrl } from '@/core/comfy'
 import type { DirectorAction } from '@/domain/director'
@@ -93,6 +94,8 @@ async function execute(action: DirectorAction) {
   }
 }
 
+/** 这一集：节点据它选本集的段缓存槽位表（时间线里带的，读不到就是空） */
+const episodeId = computed(() => timelineEpisodeId(timelineData.value))
 /** 段片段/音轨文件这类"取文件"端点：拼地址交给播放器，别当 JSON 吃 */
 const clipIndex = ref(0)
 /** 走剧本台后端的流转发（直连 8188 的跨源媒体会被浏览器拒播） */
@@ -101,7 +104,8 @@ const clipUrl = computed(() =>
     nodeId: nodeId.value,
     workflowName: workflowName.value,
     index: clipIndex.value,
-    pass: 'first'
+    pass: 'first',
+    episodeId: episodeId.value
   })
 )
 

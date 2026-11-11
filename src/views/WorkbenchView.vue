@@ -85,6 +85,26 @@ const showProvider = ref(false)
 const booted = ref(false)
 const backendReady = ref(false)
 
+/**
+ * 阶段页改成「进过才挂载」。
+ *
+ * 原来八个 tab 全用 v-show：打开一集的那一刻，⑤ 本地化的 284 段 × 每段 5–6 个
+ * 字段（约 1700 个 textarea）、⑦ 交付的整段详情、③ 组合的走位，全都先建进 DOM，
+ * 哪怕人还停在 ② 分镜。结果是首屏慢、内存高，切到哪个 tab 都跟着钝 ——
+ * 「所有 tab 都卡」不是每个 tab 各自慢，是它们一起被预先建了出来。
+ *
+ * 现在第一次点进来之前不建；进过之后照旧 v-show 保活（滚动位置、走位不丢）。
+ * flush:'sync' 是为了 tab 被 boot 回填时同一帧就挂上，不闪一帧空白。
+ */
+const visited = ref<string[]>([tab.value])
+watch(
+  tab,
+  (v) => {
+    if (!visited.value.includes(v)) visited.value = [...visited.value, v]
+  },
+  { immediate: true, flush: 'sync' }
+)
+
 /** 冻结本实例的集 id：失活时别的路由变化不会把它带跑（见 keepAliveView.ts） */
 const projectId = useViewRouteId()
 
@@ -672,8 +692,12 @@ async function renumberIfNeeded() {
         <!--
           active 要带上整页激活态：阶段页是 v-show 常驻的，整页被缓存但失活时
           仍以为自己「站在这一页」，会继续登记全局忙碌遮罩、继续写草稿。
+
+          v-if 是「进过才建」：见 script 里 visited 的说明。进过之后仍走 v-show，
+          实例、滚动、走位都留在原地。
         -->
         <SubjectManager
+          v-if="visited.includes('subjects')"
           v-show="tab === 'subjects'"
           scope="episode"
           :project-id="projectId"
@@ -681,11 +705,13 @@ async function renumberIfNeeded() {
           :active="activated && tab === 'subjects'"
         />
         <StageSplit
+          v-if="visited.includes('split')"
           v-show="tab === 'split'"
           @changed="renumberIfNeeded"
           @register="tab = 'subjects'"
         />
         <StageEnrich
+          v-if="visited.includes('enrich')"
           v-show="tab === 'enrich'"
           :focus-beat-id="enrichFocusId"
           @changed="renumberIfNeeded"
@@ -698,10 +724,15 @@ async function renumberIfNeeded() {
           @register="tab = 'subjects'"
           @focus-beat="focusEnrichBeat"
         />
-        <StageAssemble v-show="tab === 'assemble'" />
-        <StageLocalize v-show="tab === 'localize'" />
-        <StageSync v-show="tab === 'sync'" />
-        <StageDeliver v-show="tab === 'deliver'" :active="activated && tab === 'deliver'" />
+        <StageAssemble v-if="visited.includes('assemble')" v-show="tab === 'assemble'" />
+        <StageLocalize v-if="visited.includes('localize')" v-show="tab === 'localize'" />
+        <StageSync v-if="visited.includes('sync')" v-show="tab === 'sync'" />
+        <StageDeliver
+          v-if="visited.includes('deliver')"
+          v-show="tab === 'deliver'"
+          :active="activated && tab === 'deliver'"
+        />
+
       </template>
     </main>
 

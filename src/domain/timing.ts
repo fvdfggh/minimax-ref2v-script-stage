@@ -48,6 +48,7 @@ export function dialogueFrames(text: string | undefined, fps = DEFAULT_SETTINGS.
  * - 手动改过帧数的用 estFrames
  * - 台词按汉字数推算
  * - 其余按 kind 的默认值
+ * - 最后统一过一遍 minShotFrames 下限（只夹镜头，不夹自动片段）
  */
 export function beatFrames(beat: Beat, settings: ProjectSettings = DEFAULT_SETTINGS): number {
   if (AUTO_KINDS.includes(beat.kind)) {
@@ -55,7 +56,14 @@ export function beatFrames(beat: Beat, settings: ProjectSettings = DEFAULT_SETTI
     if (beat.kind === 'preshoot') return beat.estFrames ?? settings.preshootFrames
     return beat.estFrames ?? settings.seamFrames
   }
+  // 手动改过帧数的照手动来：人明确要 1 秒，就不该被下限顶回去
   if (beat.manualFrames && typeof beat.estFrames === 'number') return beat.estFrames
+  const base = baseFramesOf(beat, settings)
+  const floor = settings.minShotFrames ?? 0
+  return floor > 0 && base < floor ? floor : base
+}
+
+function baseFramesOf(beat: Beat, settings: ProjectSettings): number {
   if (beat.kind === 'dialogue') return dialogueFrames(beat.dialogue, settings.fps)
   switch (beat.kind) {
     case 'action':

@@ -29,11 +29,14 @@ const props = withDefaults(
     scope?: 'project' | 'episode'
     /** 项目层：被多少集取用 */
     used?: number
+    /** 是否显示多选勾选框（只有角色有设定图组，才需要批量出图） */
+    selectable?: boolean
+    selected?: boolean
   }>(),
-  { img: null, mentions: 0, refs: 0, scope: 'episode', used: 0 }
+  { img: null, mentions: 0, refs: 0, scope: 'episode', used: 0, selectable: false, selected: false }
 )
 
-const emit = defineEmits<{ open: []; remove: [] }>()
+const emit = defineEmits<{ open: []; remove: []; select: [] }>()
 
 const desc = computed(() => {
   const t = (props.entity.textDesc ?? '').replace(/\s+/g, ' ').trim()
@@ -79,8 +82,24 @@ const removeTip = computed(() => {
 </script>
 
 <template>
-  <article class="sbc" :title="desc || entity.name" @click="emit('open')">
+  <article
+    class="sbc"
+    :class="{ 'is-selected': selected }"
+    :title="desc || entity.name"
+    @click="emit('open')"
+  >
     <div class="sbc-img">
+      <button
+        v-if="selectable"
+        type="button"
+        class="sbc-check"
+        :class="{ on: selected }"
+        :aria-pressed="selected"
+        :title="selected ? '取消选中' : '选中这个主体'"
+        @click.stop="emit('select')"
+      >
+        {{ selected ? '✓' : '' }}
+      </button>
       <img v-if="img" :src="img" alt="" loading="lazy" />
       <span v-else class="sbc-initial">{{ (entity.name || '?').slice(0, 1) }}</span>
       <span class="sbc-type">{{ ENTITY_TYPE_LABEL[entity.type] }}</span>
@@ -144,6 +163,35 @@ const removeTip = computed(() => {
 .sbc:hover {
   border-color: var(--accent-line);
   transform: translateY(-1px);
+}
+.sbc.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* 多选：勾选框放在图左下角，避开左上角的类型角标 */
+.sbc-check {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 2;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.sbc-check.on {
+  background: var(--accent);
+  border-color: var(--accent);
 }
 
 /* 图区固定比例：卡片高度整齐，一眼扫下来是一排排方块，不是参差的砖 */
