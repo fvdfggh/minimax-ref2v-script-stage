@@ -237,6 +237,22 @@ describe('只检测变化', () => {
     expect(stateProbeCalls()).toEqual([])
   })
 
+  it('revision 变了但每段状态没变：行对象原样复用，段列表不必整列重渲', async () => {
+    const outputs = useOutputsStore()
+    await outputs.load(CTX, PLAN)
+    const before = [...outputs.rows]
+
+    // 后台又同步了一次，两段结果一模一样，只有 revision / 时间戳往后走
+    scope = makeScope({ revision: 2, syncedAt: 1700000001000 })
+    expect(await outputs.poll()).toBe(true)
+
+    // 数组本身是新的（以新计划为准），但行对象没换 —— 段行的 props 不变，
+    // patch 时整行跳过。284 段每次轮询都造一遍新对象，正是"一刷新就整列卡"的来源。
+    expect(outputs.rows).not.toBe(before)
+    expect(outputs.rows[0]).toBe(before[0])
+    expect(outputs.rows[1]).toBe(before[1])
+  })
+
   it('手动「重新探测」＝通知后台排队，不是浏览器自己去扫', async () => {
     const outputs = useOutputsStore()
     await outputs.load(CTX, PLAN)

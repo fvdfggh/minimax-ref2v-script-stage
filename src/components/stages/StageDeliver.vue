@@ -28,6 +28,7 @@ import { useProviderStore } from '@/stores/provider'
 import { useGateStore } from '@/stores/gate'
 import { useBusyStore } from '@/stores/busy'
 import SegmentOutput from '@/components/deliver/SegmentOutput.vue'
+import SegmentRailList from '@/components/deliver/SegmentRailList.vue'
 import PromptRichText from '@/components/deliver/PromptRichText.vue'
 import AssetPreview from '@/components/AssetPreview.vue'
 import { useSegmentProducts } from '@/composables/useSegmentProducts'
@@ -59,7 +60,6 @@ import {
   CANVAS_MULTIPLE,
   DEFAULT_OUTPUT_HEIGHT,
   DEFAULT_OUTPUT_WIDTH,
-  alignMiniMaxFrameCount,
   preferredDurationSecFromFrames,
   snapCanvas,
   type PackBuildInput
@@ -114,7 +114,6 @@ const {
   picked,
   pickedSecond,
   submitPicks,
-  isPicked,
   togglePick,
   linked,
   chains,
@@ -481,40 +480,6 @@ const active = computed(() => views.value[activeSegment.value] ?? null)
 type SegView = (typeof views.value)[number]
 const lastIndex = computed(() => views.value.length - 1)
 
-/**
- * 导演包按「引用上段」选网格：引用 → 17k，不引用 → 5+17k。
- * 两边同一套规则，所以引用上段少掉的 5 帧会原样带进 timeline，不再被加回来。
- */
-function packFramesOf(v: SegView) {
-  return alignMiniMaxFrameCount(v.frames, v.refPrev)
-}
-function framesShifted(v: SegView) {
-  return packFramesOf(v) !== v.frames
-}
-function framesTitleOf(v: SegView) {
-  const base = `${v.frames} 帧 · ${v.refPrev ? '17k（引用上段）' : '5+17k（独立段）'} 家族`
-  return framesShifted(v)
-    ? `${base}；导演包按该网格重新对齐为 ${packFramesOf(v)} 帧`
-    : `${base}；导演包导出帧长一致`
-}
-
-/** 下一段是否已经出片：焊接要的是「下一段的首帧缓存」，首跑必然没有 */
-function nextProducedOf(i: number) {
-  const n = views.value[i + 1]
-  return !!n && (n.result?.state === 'ready' || n.result?.state === 'moved')
-}
-function alignRiskOf(v: SegView, i: number) {
-  return v.alignToNext === true && !nextProducedOf(i)
-}
-
-/**
- * 没手动设过、但接缝自动判成顺接 —— 勾选框走 indeterminate（横线），
- * 别让人误以为「没勾」就等于「不焊」。勾一次写 true、再取消写 false 才定死。
- */
-function alignAutoOnOf(v: SegView) {
-  return v.alignToNext === undefined && v.nextSeam?.continuityToNext === true
-}
-
 async function changeRefPrev(i: number, value: boolean) {
   const v = views.value[i]
   if (!v || !current.value || i === 0) return
@@ -739,11 +704,59 @@ function isBound(c: (typeof cacheCandidates.value)[number]): boolean {
 
 
 
-/** 段列表每行的产物小结 */
+/**
+ * 产物行按 index 索引一次，别每行都 `find` 一遍。
+ *
+ * 段列表 284 行，每行渲染时都要问一次「这段有没有片」。原来是
+ * `prodRows.find(x => x.index === i)` —— 线性查找，一次渲染就是
+ * 284 × 284 ≈ 8 万次比较，导出弹窗打开还得再来一份。索引一次、O(1) 取，
+ * 代价只有建 Map 的那 284 步。
+ */
+const prodByIndex = computed(() => {
+  const map = new Map<number, (typeof prodRows.value)[number]>()
+  prodRows.value.forEach((r, i) => map.set(Number.isFinite(r.index) ? r.index : i, r))
+  return map
+})
+
+/**
+ * 段列表整列的产物小结（一次算好，行组件不再各自查）。
+ *
+ * 没探到 ≠ 没有：把"没问到"写成"未渲染"会让人以为整集白跑了。
+ *
+ * 文案相同的项**复用上一次的对象**：行组件的 hint 是 prop，每轮都塞个新的
+ * `{text, tone}` 进去，等于告诉 Vue「这一行变了」，虚拟列表里那十几行就白渲了。
+ */
+const hintCache: Array<{ text: string; tone: string }> = []
+const prodHints = computed<Array<{ text: string; tone: string }>>(() => {
+  const next = views.value.map((_, i) => {
+    const r = prodByIndex.value.get(i) ?? prodRows.value[i]
+    if (!r) return { text: '—', tone: 'default' }
+    if (!prodProbed.value) return { text: '未探测', tone: 'default' }
+    return segProductHint(r.first, r.second)
+  })
+  return next.map((h, i) => {
+    const old = hintCache[i]
+    if (old && old.text === h.text && old.tone === h.tone) return old
+    hintCache[i] = h
+    return h
+  })
+})
+
+/** 每段的下一段是否已经出片（「对齐下段」的风险提示用） */
+const producedNext = computed(() =>
+  views.value.map((_, i) => {
+    const n = views.value[i + 1]
+    return !!n && (n.result?.state === 'ready' || n.result?.state === 'moved')
+  })
+)
+
+/** 勾选集合：行里的「是否勾上」从 O(n) 的 includes 换成 O(1) 的 has */
+const pickedSet = computed(() => new Set(picked.value))
+
+/** 单段的产物小结（导出弹窗用） */
 function productHint(i: number) {
-  const r = prodRows.value.find((x) => x.index === i) ?? prodRows.value[i]
+  const r = prodByIndex.value.get(i) ?? prodRows.value[i]
   if (!r) return { text: '—', tone: 'default' as const }
-  // 没探到 ≠ 没有：把"没问到"写成"未渲染"会让人以为整集白跑了
   if (!prodProbed.value) return { text: '未探测', tone: 'default' as const }
   return segProductHint(r.first, r.second)
 }
@@ -756,7 +769,7 @@ function productHint(i: number) {
  * 得在选择的时候看得见，而不是导出完发现少了段。
  */
 function sourceStateOf(i: number) {
-  const r = prodRows.value.find((x) => x.index === i)
+  const r = prodByIndex.value.get(i)
   if (!r) return { tone: 'default' as const, text: '无缓存' }
   // 一采还没探到：导出弹窗也得说"没问到"，不能说"未渲染"
   if (!prodProbed.value) return { tone: 'default' as const, text: '未探测' }
@@ -2575,116 +2588,25 @@ function moveSchema(idx: number, dir: -1 | 1) {
         </div>
       </div>
 
-      <div class="seg-rail-list">
-        <div
-          v-for="(v, i) in views"
-          :key="v.group.id"
-          class="panel seg-item"
-          :class="{ on: activeSegment === i, picked: isPicked(i) }"
-          @click="activeSegment = i"
-        >
-          <!--
-            每段两行：上行是「选段 + 段号 + 状态 + 帧数」（保持单行紧凑），
-            下行就是这一段的「引用上段 / 对齐下段」，紧跟选段框。
-            两个选项不再收进"当前激活段"面板 —— 七八段排下来要能一眼扫全，
-            逐段点开面板等于把连接关系藏起来。
-          -->
-          <div class="seg-main">
-            <n-checkbox
-              class="seg-cb"
-              :checked="isPicked(i)"
-              size="small"
-              @click.stop
-              @update:checked="togglePick(i)"
-            />
-            <span class="seg-no mono">seg{{ String(i + 1).padStart(2, '0') }}</span>
-            <span
-              v-if="i > 0 && linked[i]"
-              class="seg-ref"
-              :title="`引用上段：生成时用 seg${String(i).padStart(2, '0')} 的末帧当参考，两段同属一条链`"
-            >
-              ↳
-            </span>
-            <span
-              v-if="v.alignToNext === true"
-              class="seg-align"
-              title="对齐下段：本段尾帧焊接到下一段首帧（导演节点接缝锥形重绘）"
-            >
-              ⇥
-            </span>
-            <span class="seg-tags">
-              <span v-if="v.over" class="tag-chip err">超限</span>
-              <span
-                v-else-if="v.nextSeam?.kind === 'transition'"
-                class="tag-chip warn"
-              >
-                {{ v.nextSeam.blackFallback ? '黑屏' : '转场' }}
-              </span>
-              <span
-                v-if="v.issues.some((x) => x.level === 'error')"
-                class="tag-chip seg-errc"
-              >
-                {{ v.issues.filter((x) => x.level === 'error').length }} 错
-              </span>
-              <span class="tag-chip seg-prod" :class="productHint(i).tone">
-                {{ productHint(i).text }}
-              </span>
-            </span>
-            <!-- 帧长跟着家族即时重算；17k 家族导出会被 H3 向上对齐，这里也标出来 -->
-            <span class="seg-frames mono" :title="framesTitleOf(v)">
-              {{ v.frames }}f<span
-                v-if="framesShifted(v)"
-                class="seg-frames-shift"
-              >→{{ packFramesOf(v) }}</span>
-            </span>
-          </div>
-
-          <!--
-            挂在这一段的选段框下面：所有段常驻展示，改哪段就写哪段。
-            两个连接选项竖排、各占一行并靠右对齐；帧长家族标签留在左侧，
-            不跟选项抢位置。
-          -->
-          <div class="seg-opts" @click.stop>
-            <span
-              class="seg-opt-fam"
-              :class="{ 'is-ref': v.refPrev }"
-              :title="framesTitleOf(v)"
-            >
-              {{ v.refPrev ? '17k' : '5+17k' }}
-            </span>
-            <div class="seg-opt-stack">
-              <n-checkbox
-                size="small"
-                :checked="v.refPrev"
-                :disabled="i === 0"
-                :title="i === 0 ? '首段没有上一段可引用' : '用上一段末帧起画，帧长落在 17k 家族'"
-                @update:checked="(val: boolean) => changeRefPrev(i, val)"
-              >
-                <span class="seg-opt-lb">引用上段</span>
-              </n-checkbox>
-              <n-checkbox
-                size="small"
-                :checked="v.alignToNext === true"
-                :indeterminate="alignAutoOnOf(v)"
-                :disabled="i === lastIndex"
-                :title="
-                  i === lastIndex
-                    ? '末段没有下一段可对齐'
-                    : alignAutoOnOf(v)
-                      ? '没手动设过：接缝自动判成顺接，焊接开启时会跟着对齐。勾一次再取消可明确关闭'
-                      : '把本段尾帧焊接到下一段首帧'
-                "
-                @update:checked="(val: boolean) => changeAlignToNext(i, val)"
-              >
-                <span class="seg-opt-lb">对齐下段</span>
-              </n-checkbox>
-            </div>
-          </div>
-          <div v-if="alignRiskOf(v, i)" class="seg-opt-warn">
-            下一段还没出片：首跑请关掉「对齐下段」
-          </div>
-        </div>
-      </div>
+      <!--
+        段列表改虚拟滚动：284 段全量挂 DOM（每段 3 个 naive-ui 复选框，约 8500 个
+        节点）时，翻页、勾选、切段都要把整列 vnode 重造一遍，主线程直接掉帧。
+        现在只挂视口里十几行；交付页是 v-show 常驻的，失活时整条列表不建，
+        免得别的 tab 里任何一次状态变化都带着这 284 行一起 patch。
+      -->
+      <SegmentRailList
+        :views="views"
+        :active-index="activeSegment"
+        :picked-set="pickedSet"
+        :linked="linked"
+        :hints="prodHints"
+        :produced-next="producedNext"
+        :enabled="props.active !== false"
+        @activate="(i: number) => (activeSegment = i)"
+        @pick="(i: number) => togglePick(i)"
+        @ref-prev="(i: number, val: boolean) => changeRefPrev(i, val)"
+        @align-next="(i: number, val: boolean) => changeAlignToNext(i, val)"
+      />
 
       </div>
 
@@ -4288,185 +4210,6 @@ function moveSchema(idx: number, dir: -1 | 1) {
   color: var(--label);
   white-space: nowrap;
 }
-.seg-rail-list {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  padding: 6px;
-}
-/*
- * 每段两行：上行是紧凑清单，下行是这一段的两个连接选项。
- * 所有段都常驻展示，不随「当前激活段」切换 —— 连接关系要能一眼扫全。
- */
-.seg-item {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 3px;
-  min-width: 0;
-  padding: 5px 7px;
-  margin-bottom: 3px;
-  border-radius: 6px;
-  box-shadow: none;
-  cursor: pointer;
-  overflow: hidden;
-}
-/* 上行仍坚守一行：折行会让"紧凑"直接失效 */
-.seg-main {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-.seg-item:hover {
-  border-color: var(--line-strong);
-}
-/* 正在编辑的段：用本页的身份色（琥珀）标一条左边线 */
-.seg-item.on {
-  border-color: var(--stage, var(--accent));
-  background: var(--stage-soft, var(--accent-soft));
-  box-shadow: inset 2px 0 0 var(--stage, var(--accent));
-}
-/* 勾选是"这次要跑/要导出"的标记，和"正在编辑"要能一眼分开：给蓝条 */
-.seg-item.picked {
-  box-shadow: inset 3px 0 0 var(--accent);
-  border-color: var(--accent);
-}
-.seg-item.on.picked {
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.seg-cb {
-  flex: 0 0 auto;
-}
-.seg-no {
-  flex: 0 0 auto;
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: -0.2px;
-  color: var(--text);
-}
-.seg-frames {
-  flex: 0 0 auto;
-  margin-left: auto;
-  font-size: 10.5px;
-  color: var(--muted-2);
-  white-space: nowrap;
-}
-/* 万一帧长不在本段家族的网格上：紧跟帧数标出对齐目标值，完整说明挂 title */
-.seg-frames-shift {
-  margin-left: 2px;
-  color: var(--warn-ink);
-  font-size: 10px;
-}
-/* 状态胶囊一行排开，不折行；挤不下时先截断最右边的（段号/帧数永远看得见） */
-.seg-tags {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: 1 1 auto;
-  flex-wrap: nowrap;
-  min-width: 0;
-  overflow: hidden;
-}
-/* 清单里的胶囊比正文小一档：一行要同时装下「超限 / 错 / 未渲染」 */
-.seg-item .tag-chip {
-  flex: 0 0 auto;
-  padding: 0 4px;
-  font-size: 10px;
-  line-height: 15px;
-}
-.seg-errc {
-  background: var(--err-soft);
-  color: var(--err-ink);
-}
-.seg-prod.success {
-  background: var(--ok-soft);
-  color: var(--ok-ink);
-}
-.seg-prod.warning {
-  background: var(--warn-soft);
-  color: var(--warn-ink);
-}
-.seg-prod.default {
-  background: var(--panel-3);
-  color: var(--label);
-}
-/* 引用上段：段名旁边一个箭头，说清"这一段要吃上一段的末帧"（完整解释挂 title） */
-.seg-ref {
-  flex: 0 0 auto;
-  padding: 1px 3px;
-  border-radius: 999px;
-  background: var(--warn-soft);
-  color: var(--warn-ink);
-  font-size: 10.5px;
-  line-height: 1;
-  white-space: nowrap;
-}
-/* 对齐下段：与 ↳ 并列，冷色区分「焊接下一段」而不是「引用上一段」 */
-.seg-align {
-  flex: 0 0 auto;
-  padding: 1px 3px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-size: 10.5px;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-/* 下行：两个连接选项竖排、各占一行并靠右；家族 chip 留在左侧空位 */
-.seg-opts {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
-  flex-wrap: nowrap;
-  padding-left: 1px;
-}
-/* 竖排两行：align-items:flex-end 让 checkbox 右缘对齐，文字长短不一也不参差 */
-.seg-opt-stack {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 1px;
-  margin-left: auto;
-}
-.seg-opt-stack :deep(.n-checkbox) {
-  margin-right: 0;
-  height: 18px;
-}
-.seg-opt-lb {
-  font-size: 10.5px;
-  color: var(--text);
-  white-space: nowrap;
-}
-.seg-opt-fam {
-  flex: 0 0 auto;
-  font-size: 10px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  color: var(--label);
-  white-space: nowrap;
-}
-.seg-opt-fam.is-ref {
-  background: var(--warn-soft);
-  border-color: var(--warn-line);
-  color: var(--warn-ink);
-}
-.seg-opt-warn {
-  font-size: 10px;
-  line-height: 1.45;
-  color: var(--err-ink);
-  background: var(--err-soft);
-  border-radius: 4px;
-  padding: 2px 5px;
-}
 
 /* 链：同一条引用链的段，勾选是联动的 */
 .seg-chain {
@@ -4670,6 +4413,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
   font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
+  /* 284 个格子一次建出来，弹窗打开就卡一下；让浏览器跳过滚出视口的那些 */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 30px;
   transition: border-color 0.12s, background 0.12s;
 }
 .ex-seg:hover {

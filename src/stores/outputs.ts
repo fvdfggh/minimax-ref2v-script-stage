@@ -137,6 +137,16 @@ export function probeTimeoutSec(segmentCount: number): number {
   return Math.min(240, Math.max(30, Math.ceil(n * 0.45) + 20))
 }
 
+/** 两遍状态是否一模一样（用来判断能不能直接复用上一版的行对象） */
+function samePass(a: PassOutput, b: PassOutput): boolean {
+  return (
+    a.hasClip === b.hasClip &&
+    a.hasFrames === b.hasFrames &&
+    a.hasLatent === b.hasLatent &&
+    a.stale === b.stale
+  )
+}
+
 export const useOutputsStore = defineStore('outputs', () => {
   const rows = ref<SegmentProduct[]>([])
   const loading = ref(false)
@@ -222,27 +232,57 @@ export const useOutputsStore = defineStore('outputs', () => {
     // 兜底换了机器：取片 / 导出地址都得跟着换，否则播的是关机那台的地址。
     // 原首选不能因此丢掉 —— 它仍是这台集登记过的一台，导出时还要能换回来。
     const used = scope.servedBase || c.baseUrl
-    const effective: ProductContext = {
-      ...c,
-      baseUrl: used,
-      fallbacks: [...new Set([c.baseUrl, ...(c.fallbacks ?? [])].filter(Boolean))].filter(
-        (b) => b !== used
-      )
-    }
-    ctx.value = effective
+    const nextFallbacks = [
+      ...new Set([c.baseUrl, ...(c.fallbacks ?? [])].filter(Boolean))
+    ].filter((b) => b !== used)
+    // 地址没变就别换 ctx 的引用：换一次，所有从 ctx 派生的地址都要重算一遍
+    const sameCtx =
+      used === c.baseUrl && nextFallbacks.join('|') === (c.fallbacks ?? []).join('|')
+    const effective: ProductContext = sameCtx
+      ? c
+      : { ...c, baseUrl: used, fallbacks: nextFallbacks }
+    if (!sameCtx) ctx.value = effective
 
     const byIndex = new Map(scope.segments.map((s) => [Number(s.index), s]))
+    /*
+     * 逐行复用上一版的对象。
+     *
+     * 段列表是 284 行，每一次轮询带回来的 revision 变化都会走到这里。以前无条件
+     * 新建 284 个对象，引用全变 ⇒ 依赖 rows 的行全部重渲，一次刷新就是整列。
+     * 状态真没变的行原样返回旧对象，行组件的 props 不变，patch 时直接跳过。
+     */
+    const prev = new Map(rows.value.map((r) => [r.index, r]))
     rows.value = blank(plan, effective).map((row) => {
       const s = byIndex.get(row.index)
       const f: PassOutput = { ...emptyPass(), ...(s?.first ?? {}) }
       const second: PassOutput = { ...emptyPass(), ...(s?.second ?? {}) }
       const sample = s?.sample
+      const secondFixed: PassOutput = {
+        ...second,
+        hasLatent: second.hasLatent || !!sample?.hasSecondLatent
+      }
+      const canSecond = canSecondSampleOf(f, sample)
+      const old = prev.get(row.index)
+      if (
+        old &&
+        old.label === row.label &&
+        old.frames === row.frames &&
+        old.seconds === row.seconds &&
+        old.beatCount === row.beatCount &&
+        old.refPrev === row.refPrev &&
+        old.firstUrl === row.firstUrl &&
+        old.secondUrl === row.secondUrl &&
+        old.canSecondSample === canSecond &&
+        samePass(old.first, f) &&
+        samePass(old.second, secondFixed)
+      ) {
+        return old
+      }
       return {
         ...row,
         first: f,
-        // 二采："有 seg2 latent" 也算做过（还没编码成片段时也让它显示出来）
-        second: { ...second, hasLatent: second.hasLatent || !!sample?.hasSecondLatent },
-        canSecondSample: canSecondSampleOf(f, sample)
+        second: secondFixed,
+        canSecondSample: canSecond
       }
     })
     probed.value = scope.syncedAt > 0
