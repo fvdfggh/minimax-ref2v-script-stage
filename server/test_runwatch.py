@@ -861,5 +861,68 @@ class LoopTest(unittest.TestCase):
         w.stop()
 
 
+class HistoryTimingTest(unittest.TestCase):
+    """收尾时用 ComfyUI 自己的时间戳校正「用时」。
+
+    这一条专用的理由是 2026-11-12 那跑：推送整条断了，``startedAt`` 一个值都
+    没有，任务卡上「用时」只能显示「—」，而用户问的正是"这一跑到底花了多久"。
+    ``/history`` 里的 ``timestamp`` 与听没听见事件无关，所以它必须能兜住。
+    """
+
+    @staticmethod
+    def _history(start: int = 0, end: int = 0) -> dict[str, Any]:
+        msgs = []
+        if start:
+            msgs.append(["execution_start", {"prompt_id": "p1", "timestamp": start}])
+        if end:
+            msgs.append(["execution_success", {"prompt_id": "p1", "timestamp": end}])
+        return {"p1": {"status": {"messages": msgs}, "outputs": {}}}
+
+    def test_reads_both_ends(self):
+        self.assertEqual(
+            runwatch.history_times(self._history(1000, 54000), "p1"), (1000, 54000)
+        )
+
+    def test_unknown_is_zero(self):
+        self.assertEqual(runwatch.history_times({}, "p1"), (0, 0))
+        self.assertEqual(runwatch.history_times(None, "p1"), (0, 0))
+
+    def test_error_also_closes_the_run(self):
+        hist = {
+            "p1": {
+                "status": {
+                    "messages": [
+                        ["execution_start", {"timestamp": 1000}],
+                        ["execution_error", {"timestamp": 9000}],
+                    ]
+                },
+                "outputs": {},
+            }
+        }
+        self.assertEqual(runwatch.history_times(hist, "p1"), (1000, 9000))
+
+    def test_finish_repairs_missing_started_at(self):
+        http = FakeHttp()
+        http.on("POST", "/prompt", {"prompt_id": "pid-1"})
+        w = make_watcher(http)
+        job = submit_one(w)
+        job["promptId"] = "p1"
+        job["startedAt"] = None
+        job["endedAt"] = None
+        w._finish(job, self._history(1_700_000_000_000, 1_700_003_256_000))
+        self.assertEqual(job["startedAt"], 1_700_000_000_000)
+        self.assertEqual(job["endedAt"], 1_700_003_256_000)
+        self.assertIn(
+            "用时 54:16",
+            " ".join(str(x.get("text") or "") for x in job["logs"]),
+        )
+
+    def test_duration_format(self):
+        self.assertEqual(runwatch.fmt_duration(0), "—")
+        self.assertEqual(runwatch.fmt_duration(54_000), "0:54")
+        self.assertEqual(runwatch.fmt_duration(3_256_000), "54:16")
+        self.assertEqual(runwatch.fmt_duration(3_723_000), "1:02:03")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

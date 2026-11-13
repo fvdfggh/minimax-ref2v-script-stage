@@ -15,7 +15,7 @@
  * 不该陪着等。判据是 mtime —— dist/index.html 比 src/ 里所有文件都新就跳过。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { createWriteStream, existsSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -160,11 +160,30 @@ if (args.dataDir) argv.push('--data-dir', args.dataDir)
 if (args.noAuth) argv.push('--no-auth')
 
 console.log(`▸ 启动后端（${python}）`)
+/**
+ * 后端的 stdout/stderr **同时**写进 `backend_service.log`。
+ *
+ * 为什么不能只 `stdio: 'inherit'`：`inherit` 只把输出交给当前控制台，窗口一关
+ * 什么都没了。而"进度通道断了 / 连不上 ComfyUI"这类故障全部由后端自己发现，
+ * 只写一行到控制台 —— 事后想看当时到底报了什么错，一个字都找不到（2026-11-12
+ * 那一跑 54 分钟零事件就是这么摸黑的）。落一份文件，代价是磁盘上一行日志。
+ */
+const logPath = join(root, 'backend_service.log')
+const logStream = createWriteStream(logPath, { flags: 'a' })
+logStream.write(`\n===== ${new Date().toISOString()} 启动后端（端口 ${args.port}）=====\n`)
 const child = spawn(python, argv, {
   cwd: root,
-  stdio: 'inherit',
+  stdio: ['ignore', 'pipe', 'pipe'],
   // 首次启动会在控制台打印初始密码；不关缓冲的话它可能一直卡在管道里
   env: { ...process.env, PYTHONUNBUFFERED: '1' }
+})
+child.stdout?.on('data', (buf) => {
+  process.stdout.write(buf)
+  logStream.write(buf)
+})
+child.stderr?.on('data', (buf) => {
+  process.stderr.write(buf)
+  logStream.write(buf)
 })
 
 let stopping = false

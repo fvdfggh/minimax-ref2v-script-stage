@@ -61,6 +61,14 @@ LOST_AFTER_MS = 120_000
 IDLE_CLOSE_SEC = 60.0
 TICK_SEC = 0.4
 _CONNECT_RETRY_SEC = 10.0
+#: 有活任务却这么久一条事件都没收到 ⇒ 判定这条 ws 是半开死连接，主动重连。
+#:
+#: 为什么不是「越小越好」：导演节点在 TE 加载 / 收尾这类**纯 CPU 段**里可以
+#: 三五分钟不发进度，而那些时段本来就没东西可看。180 s 是「正常最长静默」的
+#: 两倍余量 —— 真静默到这个份上，重连一次也只是一次握手，不会打断 ComfyUI。
+SILENT_RECONNECT_SEC = 180.0
+#: 同一条连接的重连告警最少间隔（日志里别刷屏）
+SILENT_WARN_EVERY_SEC = 900.0
 
 ACTIVE_STATUS = ("submitting", "queued", "running")
 
@@ -258,6 +266,48 @@ def extract_queue_ids(payload: Any) -> list[str]:
     return out
 
 
+def history_times(history: dict[str, Any] | None, prompt_id: str) -> tuple[int, int]:
+    """从 ``/history`` 里抠出这一跑**真实的**开始/结束时刻（毫秒）。
+
+    为什么不能只靠推送：推送会断（网络、ComfyUI 重启、看守线程掉线），断了就
+    ``startedAt`` 一个值都没有 —— 任务卡上「用时」那格只能显示「—」，而用户要的
+    恰恰就是"这一跑花了多久"。``/history`` 的 ``status.messages`` 里 ComfyUI
+    自己记了 ``execution_start`` / ``execution_success`` 的 ``timestamp``，
+    这是**对面进程的墙钟**，与我们听没听见事件无关。
+
+    返回 ``(start, end)``，缺的那一端是 0（调用方按"不知道"处理）。
+    """
+    entry = (history or {}).get(prompt_id) if isinstance(history, dict) else None
+    if not isinstance(entry, dict):
+        return 0, 0
+    msgs = ((entry.get("status") or {}).get("messages") or [])
+    start = 0
+    end = 0
+    for item in msgs:
+        if not (isinstance(item, (list, tuple)) and len(item) >= 2):
+            continue
+        name = str(item[0] or "")
+        payload = item[1] if isinstance(item[1], dict) else {}
+        ts = payload.get("timestamp")
+        if not isinstance(ts, (int, float)) or ts <= 0:
+            continue
+        if name == "execution_start" and not start:
+            start = int(ts)
+        elif name in ("execution_success", "execution_error", "execution_interrupted"):
+            end = int(ts)
+    return start, end
+
+
+def fmt_duration(ms: int) -> str:
+    """``54000`` → ``15:00``；超过一小时给 ``1:02:03``。"""
+    if ms <= 0:
+        return "—"
+    sec = int(round(ms / 1000.0))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
 # ------------------------------ WebSocket 客户端 ------------------------------
 
 
@@ -382,6 +432,10 @@ class WsConn:
         self.sock: socket.socket | None = None
         self.closed = False
         self.detail = ""
+        #: 最后一次**真的收到消息**的时刻。半开连接（对面被 kill、NAT 掉表）上
+        #: ``recv`` 只会一路超时，``closed`` 永远是 False —— 光看 ``closed`` 会把
+        #: 一条死连接当成好连接一直用下去（2026-11-12 那跑 54 分钟零事件就是这样）。
+        self.last_msg_at = time.time()
 
     def connect(self) -> None:
         parsed = urlparse(self.url)
@@ -483,6 +537,8 @@ class WsConn:
                     continue
                 if isinstance(msg, dict):
                     events.append(msg)
+        if events:
+            self.last_msg_at = time.time()
         return events
 
     def _send(self, opcode: int, payload: bytes) -> None:
@@ -544,6 +600,8 @@ class RunWatcher:
         self._rescue_tries: dict[str, int] = {}
         self._phase_keys: dict[str, str] = {}
         self._idle_since: dict[str, float] = {}
+        #: 每台 ComfyUI 上次因"静默"重连时写给任务的告警时刻（节流用）
+        self._silent_warned_at: dict[str, float] = {}
         # 每台 ComfyUI 当前正在执行哪一跑。导演事件不带 prompt_id，要靠它归属。
         self._executing: dict[str, str] = {}
         self._last_reconcile_at = 0.0
@@ -848,6 +906,31 @@ class RunWatcher:
             if self.conns.get(base) is conn:
                 del self.conns[base]
 
+    def _note_silent(self, base: str, silent: float) -> None:
+        """把「这条连接静默到该重连了」记在**任务**上，而不只写进 last_error。
+
+        以前这类故障只有 ``/run/watch`` 的 ``lastError`` 能看到，而任务卡上只有
+        提交那几行 —— 用户看到的就是"跑完了，但剧本台一条日志都没有"。
+        """
+        self.last_error = "进度通道 %.0f s 没有消息（半开连接）⇒ 已重连 %s" % (silent, base)
+        now = time.time()
+        if now - self._silent_warned_at.get(base, 0.0) < SILENT_WARN_EVERY_SEC:
+            return
+        self._silent_warned_at[base] = now
+        with self.lock:
+            act = [
+                j for j in self.jobs
+                if is_active(j) and str(j.get("baseUrl") or "") == base
+            ]
+        for job in act:
+            self._log(
+                job,
+                "warn",
+                "进度通道 %.0f s 没收到任何消息（多半是半开连接）⇒ 重连一次；"
+                "ComfyUI 那边这一跑不受影响，后面的进度会接着来" % silent,
+            )
+            self.mark_dirty()
+
     def _pump(self) -> None:
         with self.lock:
             wanted = {str(j.get("baseUrl") or "") for j in self.jobs if is_active(j)}
@@ -864,6 +947,21 @@ class RunWatcher:
                 self._next_connect_at[base] = time.time() + _CONNECT_RETRY_SEC
                 self._idle_since.pop(base, None)
                 continue
+            # ★★★ 静默看门狗（2026-11-12）：半开连接上 ``recv`` 只会超时，
+            #   ``conn.closed`` 一直是 False ⇒ 旧代码会把一条死连接当好的用到底，
+            #   整跑 54 分钟一条事件都收不到（任务卡上只有提交那 7 行）。判据不能
+            #   只看"关没关"，还得看"最近说过话没有"：有活任务却长时间收不到
+            #   任何消息，就主动重连一次。重连只是"重新订阅"，不动 ComfyUI 那边
+            #   正在跑的任务，事件会在下一次推送时恢复。
+            if base in wanted:
+                silent = time.time() - float(getattr(conn, "last_msg_at", 0.0) or 0.0)
+                if silent >= SILENT_RECONNECT_SEC:
+                    self._note_silent(base, silent)
+                    conn.close()
+                    self._drop_conn(base, conn)
+                    self._next_connect_at[base] = 0.0
+                    self._last_reconcile_at = 0.0
+                    continue
             for msg in conn.poll():
                 self._on_message(msg, base)
             if base in wanted or conn.closed:
@@ -1229,7 +1327,27 @@ class RunWatcher:
         # 补收上来的任务可能还挂着当初那句「查不到结果」，不清掉的话界面
         # 一边显示已完成、一边显示红字错误。
         job["error"] = ""
-        job["endedAt"] = job.get("endedAt") or now_ms()
+        # ★ 收尾时用 ComfyUI 自己的时间戳校正一遍（见 history_times 的理由）：
+        #   推送断了的话 startedAt 是空的、endedAt 是"我发现它跑完"的时刻（比
+        #   真实完成晚几十秒）。两个时间都校正过，任务卡上的「用时」才是真的。
+        h_start, h_end = history_times(history, pid)
+        if h_start:
+            job["startedAt"] = h_start
+        if h_end:
+            job["endedAt"] = h_end
+        else:
+            job["endedAt"] = job.get("endedAt") or now_ms()
+        if h_start and int(job["endedAt"]) > h_start:
+            self._log(
+                job,
+                "info",
+                "用时 %s（%s → %s，ComfyUI 记的执行时间）"
+                % (
+                    fmt_duration(int(job["endedAt"]) - h_start),
+                    time.strftime("%H:%M:%S", time.localtime(h_start / 1000)),
+                    time.strftime("%H:%M:%S", time.localtime(int(job["endedAt"]) / 1000)),
+                ),
+            )
 
     def reconcile(self) -> None:
         """拿 ComfyUI 的 queue / history 校正本地状态。

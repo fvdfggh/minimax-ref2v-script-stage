@@ -320,26 +320,34 @@ class ProductsHub:
         }
 
     def snapshot(self, episode: str = "", since: int = -1, key: str = "") -> dict[str, Any]:
-        """读台账。``since`` 命中且没有新修订时只回一个几十字节的 changed=false。"""
+        """
+        读台账。``since`` 命中且没有新修订时只回一个几十字节的 changed=false。
+
+        浏览器每 4 秒问一次，绝大多数时候答案就是「没变」。原来却在判断之前
+        先把每一份 scope 的几百段记录 deepcopy 一遍（整份台账接近 2MB），还都
+        在锁里做 —— 等于每隔几秒就让所有 API 请求排队，哪个 tab 都跟着钝一下。
+        现在只先取几个整数状态位；真有变化才需要构造给浏览器的完整视图。
+        """
         with self.lock:
-            scopes = [
-                self._scope_view(s)
+            matching = [
+                s
                 for s in self.scopes.values()
                 if (not key or s.get("key") == key)
                 and (not episode or s.get("episodeId") == episode)
             ]
+            revision = max((int(s.get("revision") or 0) for s in matching), default=0)
+            synced_at = max((int(s.get("syncedAt") or 0) for s in matching), default=0)
+            out: dict[str, Any] = {
+                "revision": revision,
+                "syncedAt": synced_at,
+                "syncing": any(bool(s.get("pending")) for s in matching),
+                "changed": True,
+            }
+            if since >= 0 and revision <= since:
+                out["changed"] = False
+                return out
+            scopes = [self._scope_view(s) for s in matching]
         scopes.sort(key=lambda s: int(s.get("syncedAt") or 0), reverse=True)
-        revision = max((int(s["revision"]) for s in scopes), default=0)
-        synced_at = max((int(s["syncedAt"]) for s in scopes), default=0)
-        out: dict[str, Any] = {
-            "revision": revision,
-            "syncedAt": synced_at,
-            "syncing": any(s["pending"] for s in scopes),
-            "changed": True,
-        }
-        if since >= 0 and revision <= since:
-            out["changed"] = False
-            return out
         out["scopes"] = scopes
         return out
 
@@ -403,7 +411,13 @@ class ProductsHub:
         if self.http is None:
             return
         with self.lock:
-            scopes = {k: copy.deepcopy(s) for k, s in self.scopes.items()}
+            # 只取一层快照：下面长时间的网络请求不能占着锁，但也没必要每 4 秒
+            # 把整份台账（含时间线原文 + 几百段结果）deepcopy 一遍。会原地改的
+            # 只有 bases 这个 list；segments / errors 在 _sync 里都是整体替换。
+            scopes = {
+                k: {**s, "bases": list(s.get("bases") or [])}
+                for k, s in self.scopes.items()
+            }
             wanted = set(self._wanted)
             self._wanted.clear()
         if not scopes:
@@ -476,24 +490,33 @@ class ProductsHub:
             self._sync(key, scopes[key])
 
         with self.lock:
+            dirty = False
             for k, s in scopes.items():
-                if k in self.scopes:
-                    self.scopes[k].update(
-                        {
-                            "bases": s.get("bases") or [],
-                            "segments": s.get("segments") or [],
-                            "revision": s.get("revision", 0),
-                            "syncedAt": s.get("syncedAt", 0),
-                            "changedAt": s.get("changedAt", 0),
-                            "servedBase": s.get("servedBase", ""),
-                            "pending": s.get("pending", True),
-                            "retryAfter": s.get("retryAfter", 0),
-                            "errors": s.get("errors") or {},
-                            "probeError": s.get("probeError", ""),
-                        }
-                    )
-            self._dirty = True
-        self._save()
+                cur = self.scopes.get(k)
+                if cur is None:
+                    continue
+                patch = {
+                    "bases": s.get("bases") or [],
+                    "segments": s.get("segments") or [],
+                    "revision": s.get("revision", 0),
+                    "changedAt": s.get("changedAt", 0),
+                    "servedBase": s.get("servedBase", ""),
+                    "pending": s.get("pending", True),
+                    "errors": s.get("errors") or {},
+                    "probeError": s.get("probeError", ""),
+                }
+                # syncedAt 每轮都会刷新（表示「刚问过」），retryAfter 也带时间戳。
+                # 这两个每 4 秒必变，不能拿来判断台账是否真的改了 —— 否则又变成
+                # 每轮无条件把接近 2MB 的台账序列化 + 原子写盘，所有 API 跟着排队。
+                if any(cur.get(f) != v for f, v in patch.items()):
+                    dirty = True
+                cur.update(patch)
+                cur["syncedAt"] = s.get("syncedAt", 0)
+                cur["retryAfter"] = s.get("retryAfter", 0)
+            if dirty:
+                self._dirty = True
+        if dirty:
+            self._save()
 
     # ------------------------------ 同步一次 ------------------------------
 
