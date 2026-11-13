@@ -19,6 +19,7 @@ import StoryBlocksEditor from '@/components/common/StoryBlocksEditor.vue'
 import { useStoryRequirement } from '@/composables/useStoryRequirement'
 import { useStoryBlocks } from '@/composables/useStoryBlocks'
 import { requestEntityRegister } from '@/composables/useEntityRegister'
+import { useIncrementalList } from '@/composables/useIncrementalList'
 import { subjectPicturesOf } from '@/domain/references'
 import { beatFrames, beatsFrames, countHanzi, secondsFromFrames } from '@/domain/timing'
 import { makeEntityResolver, splitPieceMap } from '@/domain/beats'
@@ -89,6 +90,18 @@ async function loadProjectSubjects() {
 
 const settings = computed(() => project.settings)
 const list = computed(() => beats.ordered)
+
+/**
+ * 284 张 BeatCard 一次性全建出来，是切进这一页最重的一段。
+ * 统计、勾选、合并、侧边目录仍读全量 list，这里只切「渲染多少张」。
+ */
+const {
+  items: shownBeats,
+  more: moreBeats,
+  showAll: showAllBeats,
+  ensure: ensureBeat,
+  onScroll: onBeatsScroll
+} = useIncrementalList(list, 24)
 
 const totalFrames = computed(() => beatsFrames(list.value, settings.value))
 const totalSeconds = computed(() => secondsFromFrames(totalFrames.value, settings.value.fps))
@@ -162,6 +175,12 @@ const beatNav = computed<SectionNavItem[]>(() =>
     tone: beats.shouldSplit(b.id, settings.value) ? 'warn' : 'default'
   }))
 )
+
+/** 目录跳到还没铺到的片段：先扩容、等 DOM 挂上，再交给 SectionNav 定位 */
+async function beforeBeatJump(id: string): Promise<void> {
+  const idx = beatNav.value.findIndex((it) => it.id === id)
+  if (idx >= 0) await ensureBeat(idx)
+}
 
 /* --------------------------- 分批拆解 --------------------------- */
 
@@ -824,7 +843,7 @@ async function clearAll() {
       </div>
 
       <div style="flex: 1; min-height: 0; position: relative; display: flex">
-      <div class="scroll-pane" id="sp-beats" style="flex: 1; padding: 14px">
+      <div class="scroll-pane" id="sp-beats" style="flex: 1; padding: 14px" @scroll.passive="onBeatsScroll">
         <n-alert v-if="pipeline.error" type="error" :bordered="false" style="margin-bottom: 12px">
           {{ pipeline.error }}
         </n-alert>
@@ -854,7 +873,7 @@ async function clearAll() {
 
         <div class="sp-grid">
           <BeatCard
-            v-for="(b, i) in list"
+            v-for="(b, i) in shownBeats"
             :key="b.id"
             :beat="b"
             :index="i"
@@ -879,8 +898,25 @@ async function clearAll() {
             @move="move"
           />
         </div>
+
+        <!-- 按需铺开：滚到底自动续；通读 / Ctrl+F / 跨页拖拽时可一次铺完 -->
+        <div
+          v-if="moreBeats"
+          style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 0 8px"
+        >
+          <span class="muted" style="font-size: 12.5px">
+            已显示 {{ shownBeats.length }} / {{ list.length }} 个片段（滚到底自动续）
+          </span>
+          <n-button size="tiny" quaternary @click="showAllBeats">全部展开</n-button>
+        </div>
       </div>
-      <SectionNav v-if="list.length >= 2" title="片段" container="#sp-beats" :items="beatNav" />
+      <SectionNav
+        v-if="list.length >= 2"
+        title="片段"
+        container="#sp-beats"
+        :items="beatNav"
+        :before-jump="beforeBeatJump"
+      />
       </div>
     </div>
 

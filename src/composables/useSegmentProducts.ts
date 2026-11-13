@@ -17,7 +17,7 @@
  * 里提交时那份 `timeline_data`，拿不到才用 `domain/packInput` 现算（同一个
  * buildDirectorPack，与运行台提交路径同源）。
  */
-import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
+import { computed, onActivated, onDeactivated, onScopeDispose, ref, watch, type Ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useRegistryStore } from '@/stores/registry'
@@ -108,6 +108,15 @@ import {
 import { resolveConfigBase } from '@/domain/comfyServer'
 
 export function useSegmentProducts(active: Ref<boolean>) {
+  /*
+   * 交付页现在由 KeepAlive 缓存：切走时 v-if 把组件换成 comment，Vue 不再 patch
+   * 这个组件，父级传下来的 `active` 会停在 true —— 4 秒轮询和忙碌遮罩就跟着
+   * 在后台继续跑。用 activated / deactivated 钩子补上"在不在场"的另一半。
+   */
+  const keptAlive = ref(true)
+  onActivated(() => { keptAlive.value = true })
+  onDeactivated(() => { keptAlive.value = false })
+  const liveActive = computed(() => active.value && keptAlive.value)
   const project = useProjectStore()
   const clips = useClipsStore()
   const registry = useRegistryStore()
@@ -140,19 +149,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
   /* ------------------------------ 段计划 ------------------------------ */
 
-  /** 与交付页同一份派生：段顺序、帧数、镜头数都从这儿来 */
-  const views = computed(() => {
-    const cur = assembly.current
-    if (!cur) return []
-    return assembly.buildSegmentViews(
-      cur,
-      beats.ordered,
-      project.settings,
-      registry.entityById,
-      project.fieldSchema,
-      registry.assets
-    )
-  })
+  /** 与交付页同一份派生：直接读 store 里唯一的那份段视图 */
+  const views = computed(() => assembly.segmentViews)
 
   const plan = computed<SegmentPlanLite[]>(() =>
     views.value.map((v, i) => ({
@@ -610,9 +608,9 @@ export function useSegmentProducts(active: Ref<boolean>) {
     }
   }
 
-  // 交付页是 v-show 常驻的：只在它真的显示着的时候登记 + 轮询变化
+  // 只在这一页真的显示着的时候登记 + 轮询变化（含 KeepAlive 失活）
   watch(
-    active,
+    liveActive,
     (on) => {
       if (on) {
         void ensureLoaded()
@@ -1346,7 +1344,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
    */
   let cardsProbedUrl = ''
   watch(
-    [baseUrl, () => active.value] as const,
+    [baseUrl, () => liveActive.value] as const,
     ([url, on]) => {
       if (!url) return
       // 导演节点的枚举也是那台机器装了什么节点决定的：跟着同一个地址走

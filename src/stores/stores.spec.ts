@@ -222,6 +222,31 @@ describe('stores 端到端（真实 IndexedDB 语义）', () => {
     expect(JSON.parse(json).segments.length).toBe(views2.length)
   })
 
+  it('segmentViews 全应用只算一份：输入不变复用，改字段/生成记录后必须换新', async () => {
+    const { p, beats, registry } = await seed()
+    const assembly = useAssemblyStore()
+    await assembly.load(p.id)
+    await assembly.createAssembly(p.id, '方案A', 'scene_first', beats.beats, S, registry.entityById)
+
+    const first = assembly.segmentViews
+    expect(first.length).toBeGreaterThan(0)
+    // Vue 的 computed 缓存：没改任何输入，连数组引用都不换。
+    // 门禁 / 组合 / 交付 / 建议 / 运行面板读到的就是这一份。
+    expect(assembly.segmentViews).toBe(first)
+
+    // 手写 memo 的键原本不含 fieldPairs / segmentMeta：改了字段还拿回上一版
+    // views（界面显示旧值，且引用相同连重渲都不会发生）。
+    const gid = first[0].group.id
+    await assembly.setField(p.id, gid, 'overall_soundscape', 'a single distant bell')
+    const next = assembly.segmentViews
+    expect(next).not.toBe(first)
+    expect(next[0].fields.overall_soundscape).toBe('a single distant bell')
+    expect(assembly.segmentViews).toBe(next)
+
+    await assembly.markGenerated(p.id, gid, next[0].beats, registry.entities, next[0].frames)
+    expect(assembly.segmentViews).not.toBe(next)
+  })
+
   it('补帧之后段字段不算过期，但要标出「帧数改过」', async () => {
     const { p, beats, registry } = await seed()
     const assembly = useAssemblyStore()

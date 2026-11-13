@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   applyTemplateToApi,
   buildUpscaleMode,
+  disableDirectorLivePreview,
   estimateUpscaleSize,
   groupNodesByBranch,
   modelBranchesOf,
@@ -282,6 +283,66 @@ describe('upgradeUint8CreateVideo', () => {
     const r = upgradeUint8CreateVideo(plain)
     expect(r.upgraded).toBe(0)
     expect(r.api['10'].class_type).toBe('CreateVideo')
+  })
+})
+
+/**
+ * 采样实时预览只有 ComfyUI 原生界面在看，剧本台从不消费它；每步一次 TAE
+ * 解码白占采样时间。这里钉住"提交时一定关掉"，以及"关的时候别把时间线改糊"。
+ */
+describe('disableDirectorLivePreview', () => {
+  const tl = (extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ version: 3, segments: [{ i: 0 }], ...extra })
+
+  const withDirector = (timelineData: unknown): ApiWorkflow => ({
+    '39': { class_type: 'ComfyMiniMaxH3DirectorOpt', inputs: { timeline_data: timelineData } },
+    '14': { class_type: 'SaveVideo', inputs: { video: ['39', 0] } }
+  })
+
+  it('把开着的预览关掉，其余字段一个不少', () => {
+    const api = withDirector(tl({ liveTaePreview: true }))
+    expect(disableDirectorLivePreview(api)).toBe(1)
+    const back = JSON.parse(String(api['39'].inputs?.timeline_data))
+    expect(back.liveTaePreview).toBe(false)
+    // 时间线本身必须原样 —— 少一个字段就等于换了内容，段缓存会整片失效
+    expect(back.version).toBe(3)
+    expect(back.segments).toEqual([{ i: 0 }])
+  })
+
+  it('字段缺失时补上 false —— 节点默认是"开"，不写就是没关', () => {
+    const api = withDirector(tl())
+    expect(disableDirectorLivePreview(api)).toBe(1)
+    expect(JSON.parse(String(api['39'].inputs?.timeline_data)).liveTaePreview).toBe(false)
+  })
+
+  it('已经关了就不再写一遍（幂等）', () => {
+    const api = withDirector(tl({ liveTaePreview: false }))
+    expect(disableDirectorLivePreview(api)).toBe(0)
+  })
+
+  it('timeline_data 是对象时也能关，且不就地改写传入的那个对象', () => {
+    const original = { version: 3, liveTaePreview: true }
+    const api = withDirector(original)
+    expect(disableDirectorLivePreview(api)).toBe(1)
+    expect((api['39'].inputs?.timeline_data as Record<string, unknown>).liveTaePreview).toBe(false)
+    expect(original.liveTaePreview).toBe(true)
+  })
+
+  it('timeline_data 不是 JSON 时不炸、不猜，原样留着', () => {
+    const api = withDirector('不是 json')
+    expect(disableDirectorLivePreview(api)).toBe(0)
+    expect(api['39'].inputs?.timeline_data).toBe('不是 json')
+  })
+
+  it('没有导演节点时返回 0', () => {
+    const plain: ApiWorkflow = { '1': { class_type: 'LoadImage', inputs: {} } }
+    expect(disableDirectorLivePreview(plain)).toBe(0)
+  })
+
+  it('改的是传进来的那份 API —— 提交用的就是它，不需要再取返回值', () => {
+    const api = withDirector(tl({ liveTaePreview: true }))
+    disableDirectorLivePreview(api)
+    expect(JSON.parse(String(api['39'].inputs?.timeline_data)).liveTaePreview).toBe(false)
   })
 })
 

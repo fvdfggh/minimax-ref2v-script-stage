@@ -69,6 +69,7 @@ import {
 } from '@/domain/secondPass'
 import {
   applyTemplateToApi,
+  disableDirectorLivePreview,
   upgradeUint8CreateVideo,
   UINT8_CREATE_VIDEO
 } from '@/domain/workflow'
@@ -754,6 +755,15 @@ export const useRunStore = defineStore('run', () => {
     }
 
     /**
+     * 2.65) 关掉采样实时预览。
+     *
+     * 那一路每步都要 TAE 解一张 x0 小图推给界面，而剧本台从来不看它 —— 从
+     * 这里提交的每一跑都在为一块没人看的画面付采样时间。写死成 false，只影响
+     * 这次提交（模板和 ComfyUI 里的界面状态都不动）。
+     */
+    const previewOff = disableDirectorLivePreview(runRes.api) > 0
+
+    /**
      * 2.7) 建视频节点：原生 `CreateVideo` 拿到导演节点的 uint8 帧会整数溢出，
      * 整片变成**负片**（段片段正常、合成完全对不上）。换成 H3 包自带的 U8 版
      * 才能逐位一致；探测不到这个节点就保持原样，不让提交直接失败。
@@ -793,6 +803,7 @@ export const useRunStore = defineStore('run', () => {
       `已提交 · 模板「${input.templateName}」· 配置「${cfg.name}」`,
       `参数命中 ${withTemplate.applied + runRes.applied} 项，缓存目录 ${runRes.workflowName}`,
       uint8Note,
+      previewOff ? '已关闭采样实时预览（它只给 ComfyUI 界面看，剧本台不消费）' : '',
       onlySegments.length
         ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
         : '',
@@ -975,6 +986,10 @@ export const useRunStore = defineStore('run', () => {
         .api as unknown as Record<string, unknown>
     }
 
+    // 沿用配方 = 把上次那份 prompt 整份再提交一次，里面还带着
+    // ``liveTaePreview: true``。跟新起一跑同一条规矩：剧本台不看预览，关掉。
+    const previewOff = disableDirectorLivePreview(patched as unknown as ApiWorkflow) > 0
+
     const job = await runSubmitJob({
       baseUrl: source.baseUrl,
       prompt: patched,
@@ -991,6 +1006,7 @@ export const useRunStore = defineStore('run', () => {
         onlySegments.length
           ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
           : `全部 ${segmentTotal} 段`,
+        previewOff ? '已关闭采样实时预览' : '',
         Object.keys(appliedParams).length
           ? `本次改参数：${Object.entries(appliedParams)
               .map(([k, v]) => `${k}=${String(v)}`)

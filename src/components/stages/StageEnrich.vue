@@ -36,6 +36,7 @@ import { frameLabel, keyframesOf, slotDraftsOf, startFrameLabel } from '@/domain
 import { keyframeDrift } from '@/domain/keyframeDrift'
 import { beatFrames } from '@/domain/timing'
 import { useSlotBatch, type SlotPair } from '@/composables/useSlotBatch'
+import { useIncrementalList } from '@/composables/useIncrementalList'
 import { needsVoiceSlot, redundantVoiceSlots } from '@/domain/voiceover'
 import type { Asset, Beat, ID } from '@/domain/types'
 
@@ -220,6 +221,19 @@ const visible = computed(() => {
   return list.value
 })
 
+/**
+ * 284 张 EnrichBeatCard 一次性全建出来，是切页最重的一段。
+ * 只切渲染条数：统计、筛选、勾选、目录仍读全量 visible；slice 保留原来的位次，
+ * connectorOf(i) 与「第 N 拍」的编号口径不用改。
+ */
+const {
+  items: shownBeats,
+  more: moreBeats,
+  showAll: showAllBeats,
+  ensure: ensureBeat,
+  onScroll: onBeatsScroll
+} = useIncrementalList(visible, 24)
+
 /** 侧边目录跟可见列表走，否则点过滤后目录里的项根本不在 DOM 里 */
 const beatNav = computed<SectionNavItem[]>(() =>
   visible.value.map((b) => {
@@ -232,6 +246,12 @@ const beatNav = computed<SectionNavItem[]>(() =>
     }
   })
 )
+
+/** 目录跳到还没铺到的片段：先扩容、等 DOM 挂上，再交给 SectionNav 定位 */
+async function beforeBeatJump(id: string): Promise<void> {
+  const idx = beatNav.value.findIndex((it) => it.id === id)
+  if (idx >= 0) await ensureBeat(idx)
+}
 
 /** "过长被迫拆开"的分片血缘：beatId -> {index, total} */
 const splitPieces = computed(() => splitPieceMap(list.value))
@@ -259,6 +279,9 @@ function setFilter(v: FilterMode) {
 /** 紧凑模式点「展开编辑」：切到全字段，并把这一定位到视野中间 */
 async function expandTo(id: ID) {
   variant.value = 'full'
+  // 目标片段可能还没铺到（白模页点「第 N 拍」会直接跳到很后面）：先扩容再定位
+  const idx = visible.value.findIndex((b) => b.id === id)
+  if (idx >= 0) await ensureBeat(idx)
   await nextTick()
   document.getElementById('en-b-' + id)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
@@ -859,7 +882,7 @@ async function confirmAllReady() {
     />
 
     <div style="flex: 1; min-height: 0; position: relative; display: flex">
-      <div class="scroll-pane" id="en-list" style="flex: 1; padding: 14px 16px 40px">
+      <div class="scroll-pane" id="en-list" style="flex: 1; padding: 14px 16px 40px" @scroll.passive="onBeatsScroll">
         <n-alert v-if="pipeline.error" type="error" :bordered="false" style="margin-bottom: 12px">
           {{ pipeline.error }}
         </n-alert>
@@ -877,7 +900,7 @@ async function confirmAllReady() {
         </div>
 
         <div v-else class="en-grid" :class="`v-${variant}`">
-          <template v-for="(b, i) in visible" :key="b.id">
+          <template v-for="(b, i) in shownBeats" :key="b.id">
             <div v-if="connectorOf(i)" class="split-connector">
               <span class="split-connector-line" />
               <span class="split-connector-label">
@@ -907,9 +930,26 @@ async function confirmAllReady() {
             />
           </template>
         </div>
+
+        <!-- 按需铺开：滚到底自动续；通读 / Ctrl+F / 跨页拖拽时可一次铺完 -->
+        <div
+          v-if="moreBeats"
+          style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 0 8px"
+        >
+          <span class="muted" style="font-size: 12.5px">
+            已显示 {{ shownBeats.length }} / {{ visible.length }} 个片段（滚到底自动续）
+          </span>
+          <n-button size="tiny" quaternary @click="showAllBeats">全部展开</n-button>
+        </div>
       </div>
 
-      <SectionNav v-if="visible.length >= 2" title="片段" container="#en-list" :items="beatNav" />
+      <SectionNav
+        v-if="visible.length >= 2"
+        title="片段"
+        container="#en-list"
+        :items="beatNav"
+        :before-jump="beforeBeatJump"
+      />
     </div>
 
     <!-- 参考素材：段内素材（关键帧 / 音视频）/ 主体绑定图，各有各的槽位 -->

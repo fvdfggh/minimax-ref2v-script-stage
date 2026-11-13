@@ -948,3 +948,50 @@ export function upgradeUint8CreateVideo(api: ApiWorkflow): {
   }
   return { api: next, upgraded }
 }
+
+/**
+ * 关掉采样时的实时预览（`liveTaePreview`）。
+ *
+ * 那个预览是"每一步把预测的 x0 用 TAE 解成一张小图 → JPEG → base64 → 推给
+ * 界面"，而看它的只有 ComfyUI 原生界面 —— 剧本台从头到尾没有消费它。也就是说
+ * 凡是从剧本台提交的每一跑，都在为一块没人看的画面付采样时间：GPU 那半（TAE
+ * 解码）每步都得跑，插件侧即便把 CPU 那半（PIL/base64/推送）挪到独立线程并做
+ * 了"上一帧没发完就丢这一帧"，也省不掉 GPU 这一下。
+ *
+ * 这里把它钉成 `false`，动的是**这次提交用的那份 API** 里的 `timeline_data`：
+ * 模板不动、节点默认值不动、ComfyUI 里手点运行照样有预览。改的是解出来的副本，
+ * 传进来的对象不会被就地改写。
+ *
+ * 想恢复预览：删掉 `stores/run.ts` 里那两处 `disableDirectorLivePreview` 调用即可。
+ *
+ * 返回改了几个导演节点（0 表示本来就没开，或者这份工作流里没有导演节点）。
+ */
+export function disableDirectorLivePreview(api: ApiWorkflow): number {
+  let patched = 0
+  for (const node of Object.values(api)) {
+    if (!node || !DIRECTOR_TYPES.includes(String(node.class_type ?? ''))) continue
+    const inputs = node.inputs
+    if (!inputs) continue
+    const raw = inputs.timeline_data
+    let timeline: Record<string, unknown>
+    if (typeof raw === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        timeline = parsed as Record<string, unknown>
+      } catch {
+        // timeline_data 不是 JSON：不猜，原样留着让节点自己报错
+        continue
+      }
+    } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      timeline = { ...(raw as Record<string, unknown>) }
+    } else {
+      continue
+    }
+    if (timeline.liveTaePreview === false) continue
+    timeline.liveTaePreview = false
+    inputs.timeline_data = typeof raw === 'string' ? JSON.stringify(timeline) : timeline
+    patched += 1
+  }
+  return patched
+}

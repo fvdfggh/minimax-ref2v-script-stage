@@ -7,7 +7,7 @@
  * 这一份 meta，不回头改分镜；唯一的例外是镜头描述 / 画面描述 —— 它们本来就
  * 属于分镜，改了就写回 beat，预演由旧稿提示引导用户显式重新生成。
  */
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
 import {
   NButton,
   NButtonGroup,
@@ -983,18 +983,51 @@ function setPose(value: string | number | null): void {
   applyTime(true)
 }
 
-/** 镜头 / 画面描述属于分镜：改了就写回 beat，预演要重新生成才会按新描述重算 */
+/**
+ * 镜头 / 画面描述属于分镜：改了要写回 beat，预演重新生成才会按新描述重算。
+ *
+ * 但每敲一个字就 updateBeat 会换掉 beats.ordered 的引用，全应用唯一那份
+ * segmentViews 随即把 284 段重算一遍（含接缝合成分、配音帧长、逐段校验）。
+ * 改成本地草稿 + 失焦落库；切页时 onDeactivated 兜底把没来得及失焦的写回。
+ */
+const descDrafts = ref<Record<string, string>>({})
+type DescField = 'direction' | 'visualDesc'
+
+function descKey(beatId: string, field: DescField): string {
+  return `${beatId}:${field}`
+}
+function descValue(beatId: string, field: DescField, base: string): string {
+  return descDrafts.value[descKey(beatId, field)] ?? base
+}
+function draftDesc(beatId: string, field: DescField, value: string): void {
+  const k = descKey(beatId, field)
+  descDrafts.value = { ...descDrafts.value, [k]: value }
+}
 function setDirection(value: string): void {
   const beat = activeBeat.value
-  if (!beat || (beat.direction ?? '') === value) return
-  void beats.updateBeat(beat.id, { direction: value })
+  if (beat) draftDesc(beat.id, 'direction', value)
 }
-
 function setVisualDesc(value: string): void {
   const beat = activeBeat.value
-  if (!beat || (beat.visualDesc ?? '') === value) return
-  void beats.updateBeat(beat.id, { visualDesc: value })
+  if (beat) draftDesc(beat.id, 'visualDesc', value)
 }
+async function commitDesc(field: DescField): Promise<void> {
+  const beat = activeBeat.value
+  if (!beat) return
+  const value = descDrafts.value[descKey(beat.id, field)]
+  if (value === undefined || (beat[field] ?? '') === value) return
+  if (field === 'direction') await beats.updateBeat(beat.id, { direction: value })
+  else await beats.updateBeat(beat.id, { visualDesc: value })
+}
+onDeactivated(() => {
+  for (const [k, value] of Object.entries(descDrafts.value)) {
+    const [id, field] = k.split(':') as [string, DescField]
+    const beat = beats.ordered.find((b) => b.id === id)
+    if (!beat || (beat[field] ?? '') === value) continue
+    if (field === 'direction') void beats.updateBeat(id, { direction: value })
+    else void beats.updateBeat(id, { visualDesc: value })
+  }
+})
 
 function setShotDuration(value: number | null): void {
   const shot = activeShot.value
@@ -1169,8 +1202,17 @@ function setActionTurnAngle(action: DirectorActionClip, value: number | null): v
  * 生命周期
  * ------------------------------------------------------------------ */
 
+/*
+ * 这一页由 KeepAlive 缓存：切走时组件不再 patch，父级的 :active 会停在 true，
+ * 播放的 requestAnimationFrame 与保存计时器就不会停。补上失活钩子。
+ */
+const keptAlive = ref(true)
+onActivated(() => { keptAlive.value = true })
+onDeactivated(() => { keptAlive.value = false })
+const liveActive = computed(() => !!props.active && keptAlive.value)
+
 watch(
-  () => props.active,
+  liveActive,
   async (active) => {
     if (active) {
       await ensureLoaded()
@@ -1201,7 +1243,7 @@ watch(
     timeSec.value = 0
     savedAt.value = 0
     saveError.value = ''
-    if (props.active) void ensureLoaded()
+    if (liveActive.value) void ensureLoaded()
   }
 )
 
@@ -1238,7 +1280,7 @@ watch(
       timeSec.value = 0
       return
     }
-    if (props.active) void ensureLoaded()
+    if (liveActive.value) void ensureLoaded()
   }
 )
 
@@ -1415,9 +1457,10 @@ onUnmounted(() => {
                 type="textarea"
                 :autosize="{ minRows: 1, maxRows: 4 }"
                 style="flex: 1"
-                :value="activeBeat.direction ?? ''"
+                :value="descValue(activeBeat?.id ?? '', 'direction', activeBeat?.direction ?? '')"
                 placeholder="medium shot, eye level"
                 @update:value="setDirection"
+                @blur="() => commitDesc('direction')"
               />
             </div>
             <div class="pv-row pv-row-top">
@@ -1427,9 +1470,10 @@ onUnmounted(() => {
                 type="textarea"
                 :autosize="{ minRows: 1, maxRows: 4 }"
                 style="flex: 1"
-                :value="activeBeat.visualDesc ?? ''"
+                :value="descValue(activeBeat?.id ?? '', 'visualDesc', activeBeat?.visualDesc ?? '')"
                 placeholder="retaining the reference costume details"
                 @update:value="setVisualDesc"
+                @blur="() => commitDesc('visualDesc')"
               />
             </div>
             <div class="pv-desc-hint">改的是分镜里的英文描述；点上方「重新生成」后预演按新描述重算</div>
@@ -1560,7 +1604,7 @@ onUnmounted(() => {
             :class="{ open: expandedActionId === action.id }"
           >
             <div class="pv-action" @click="toggleAction(action.id)">
-              <span class="pv-caret">{{ expandedActionId === action.id ? '▾' : '▸' }}</span>
+              <span class="fold-caret" :class="{ open: expandedActionId === action.id }">▶</span>
               <span class="pv-action-name">
                 {{ actionTemplateOf(action).label }}
                 <em>{{ elementName(action.elementId) }}</em>
@@ -2386,16 +2430,17 @@ onUnmounted(() => {
   cursor: pointer;
 }
 
+/* 动作行是"点开编辑"的折叠头：hover 转主色浅底，展开态左边压一条主色，
+   和全局 .fold-head 说的是同一件事（徽标也换成同一颗 ▶）。 */
 .pv-action:hover {
-  background: var(--hover);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 
-.pv-caret {
-  width: 10px;
-  flex: 0 0 10px;
-  color: var(--muted-2);
-  font-size: 10px;
-  line-height: 1;
+.pv-action-card.open .pv-action {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .pv-action-edit {

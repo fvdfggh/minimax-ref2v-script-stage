@@ -11,7 +11,7 @@
  * 图片走的是 PictureN（主体参考图），不是段级的关键帧/素材 ——
  * 后者属于某个片段，在「细节填充」里管理。
  */
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onDeactivated, onMounted, ref, watch } from 'vue'
 import {
   NButton,
   NCheckbox,
@@ -983,6 +983,10 @@ watch(
     if (!v) detailOpen.value = false
   }
 )
+// KeepAlive 失活时 props 不再更新：详情弹窗 teleport 到 body，不收会浮在别的页上
+onDeactivated(() => {
+  detailOpen.value = false
+})
 
 /** 候选卡左上角那句来源：母版能取 / 模型按原文找的 / 只有名字 */
 function pendingSrcText(p: PendingSubject): string {

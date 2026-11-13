@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onDeactivated, onMounted, ref } from 'vue'
 import { NAlert, NButton, NInput, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
@@ -132,12 +132,22 @@ const segShown = ref(SEG_PAGE)
 const shownSegRows = computed(() => segRows.value.slice(0, segShown.value))
 const segMore = computed(() => Math.max(0, segRows.value.length - shownSegRows.value.length))
 
+/**
+ * 片段词条同样不能全铺：284 拍 × 标题 / 运镜 / 画面最多 3 个 n-input，
+ * 加起来又是八百多个输入框。它和段字段共用一个滚动容器，滚到底两处一起续一页。
+ */
+const BEAT_PAGE = 40
+const beatShown = ref(BEAT_PAGE)
+const shownBeatRows = computed(() => beats.ordered.slice(0, beatShown.value))
+const beatMore = computed(() => Math.max(0, beats.ordered.length - shownBeatRows.value.length))
+
 /** 快到底了就续一页，别让人真去点 */
 function onListScroll(ev: Event) {
-  if (!segMore.value) return
+  if (!segMore.value && !beatMore.value) return
   const el = ev.target as HTMLElement
   if (el.scrollTop + el.clientHeight >= el.scrollHeight - 400) {
-    segShown.value = Math.min(segRows.value.length, segShown.value + SEG_PAGE)
+    if (segMore.value) segShown.value = Math.min(segRows.value.length, segShown.value + SEG_PAGE)
+    if (beatMore.value) beatShown.value = Math.min(beats.ordered.length, beatShown.value + BEAT_PAGE)
   }
 }
 
@@ -234,6 +244,7 @@ async function runSegTasks(segs: SegRow[]) {
 }
 
 async function translateSegs(segs: SegRow[]) {
+  await flushAllDrafts()
   if (!provider.ready) {
     message.warning('请先在模型设置里配置好供应商')
     return
@@ -268,16 +279,18 @@ function translatePickedSegs() {
 }
 
 /** 手改英文：先落库；失焦再记对齐，避免每敲一个字都写一次基线 */
-async function editSegEn(s: SegRow, key: string, value: string) {
-  const pid = project.currentId
-  if (!pid) return
-  await assembly.setField(pid, s.v.group.id, key, value, 'en', 'user')
+function editSegEn(s: SegRow, key: string, value: string) {
+  setEnDraft('seg', s.v.group.id, key, value)
 }
 
 async function commitSegEn(s: SegRow, key: string) {
   const pid = project.currentId
+  if (!pid) return
+  await flushEnDraft('seg', s.v.group.id, key, (value) =>
+    assembly.setField(pid, s.v.group.id, key, value, 'en', 'user')
+  )
   const v = views.value.find((x) => x.group.id === s.v.group.id)
-  if (!pid || !v || !(v.fieldsEn[key] ?? '').trim()) return
+  if (!v || !(v.fieldsEn[key] ?? '').trim()) return
   await assembly.markSynced(pid, s.v.group.id, v.hash, [key])
 }
 
@@ -395,6 +408,7 @@ function clearPicks() {
 
 /** 把模型返回的词条落库：整表翻译、单条翻译共用同一条写入路径 */
 async function translate(bs: Beat[], es: Entity[]) {
+  await flushAllDrafts()
   const res = await pipeline.runGlossary(bs, es, settings.value)
   if (res.beats.length) {
     await beats.patchBeats(
@@ -504,26 +518,94 @@ async function runAll() {
   }
 }
 
+/* --------------------------- 输入草稿 --------------------------- */
+
+/**
+ * 逐键写 store 是这一页最贵的操作：fieldPairs / beats.ordered 一换引用，
+ * 全应用唯一那份 segmentViews 就要把 284 段重算一遍（接缝合成分、配音帧长、
+ * 过期指纹、逐段校验），本页一千多个输入框又会跟着整页 patch。
+ *
+ * 输入只改这份本地草稿，失焦才落库。点按钮、切 tab 都会让输入框先失焦；
+ * 万一没触发（切页时 DOM 被 KeepAlive 摘走），onDeactivated 兜底 flush 一次。
+ */
+const drafts = ref<Record<string, string>>({})
+type EntityEnField = 'nameEn' | 'voiceDescEn' | 'textDescEn' | 'costumeDescEn'
+type BeatEnField = 'titleEn' | 'directionEn' | 'visualDescEn'
+
+function draftKey(scope: string, id: ID, field: string): string {
+  return `${scope}:${id}:${field}`
+}
+function enValue(scope: string, id: ID, field: string, base: string): string {
+  return drafts.value[draftKey(scope, id, field)] ?? base
+}
+function setEnDraft(scope: string, id: ID, field: string, value: string): void {
+  const k = draftKey(scope, id, field)
+  drafts.value = { ...drafts.value, [k]: value }
+}
+/** 取出并删掉一份草稿；没改过就直接返回 */
+async function flushEnDraft(
+  scope: string,
+  id: ID,
+  field: string,
+  write: (value: string) => Promise<void>
+): Promise<void> {
+  const k = draftKey(scope, id, field)
+  const value = drafts.value[k]
+  if (value === undefined) return
+  const next = { ...drafts.value }
+  delete next[k]
+  drafts.value = next
+  await write(value)
+}
+
+/** 翻译动作 / 切页之前把所有没来得及失焦的草稿落库，别让模型读到旧值 */
+async function flushAllDrafts(): Promise<void> {
+  const items = Object.entries(drafts.value)
+  if (!items.length) return
+  drafts.value = {}
+  for (const [k, value] of items) {
+    const [scope, id, field] = k.split(':')
+    if (scope === 'seg') {
+      const pid = project.currentId
+      if (pid) await assembly.setField(pid, id, field, value, 'en', 'user')
+    } else if (scope === 'entity') {
+      await registry.updateEntity(id, { [field]: value.trim() || null } as Partial<Entity>)
+    } else if (scope === 'beat') {
+      await beats.updateBeat(id, { [field]: value.trim() || undefined } as Partial<Beat>)
+    }
+  }
+}
+onDeactivated(() => {
+  void flushAllDrafts()
+})
+
 /* --------------------------- 词条编辑 --------------------------- */
 
-async function editEntityName(e: Entity, value: string) {
-  await registry.updateEntity(e.id, { nameEn: value.trim() || null })
+function editEntityName(e: Entity, value: string) {
+  setEnDraft('entity', e.id, 'nameEn', value)
+}
+function editEntityVoice(e: Entity, value: string) {
+  setEnDraft('entity', e.id, 'voiceDescEn', value)
+}
+function editEntityText(e: Entity, value: string) {
+  setEnDraft('entity', e.id, 'textDescEn', value)
+}
+function editEntityCostume(e: Entity, value: string) {
+  setEnDraft('entity', e.id, 'costumeDescEn', value)
+}
+async function commitEntity(e: Entity, field: EntityEnField): Promise<void> {
+  await flushEnDraft('entity', e.id, field, async (value) => {
+    await registry.updateEntity(e.id, { [field]: value.trim() || null } as Partial<Entity>)
+  })
 }
 
-async function editEntityVoice(e: Entity, value: string) {
-  await registry.updateEntity(e.id, { voiceDescEn: value.trim() || null })
+function editBeat(kind: BeatEnField, b: Beat, value: string) {
+  setEnDraft('beat', b.id, kind, value)
 }
-
-async function editEntityText(e: Entity, value: string) {
-  await registry.updateEntity(e.id, { textDescEn: value.trim() || null })
-}
-
-async function editEntityCostume(e: Entity, value: string) {
-  await registry.updateEntity(e.id, { costumeDescEn: value.trim() || null })
-}
-
-async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Beat, value: string) {
-  await beats.updateBeat(b.id, { [kind]: value.trim() || undefined } as Partial<Beat>)
+async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
+  await flushEnDraft('beat', b.id, kind, async (value) => {
+    await beats.updateBeat(b.id, { [kind]: value.trim() || undefined } as Partial<Beat>)
+  })
 }
 
 </script>
@@ -680,10 +762,11 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="e.nameEn ?? ''"
+                    :value="enValue('entity', e.id, 'nameEn', e.nameEn ?? '')"
                     placeholder="英文名"
-                    :status="enFieldIssue(e.nameEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('entity', e.id, 'nameEn', e.nameEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityName(e, v)"
+                    @blur="() => commitEntity(e, 'nameEn')"
                   />
                 </div>
                 <div v-if="e.kind === 'speaking'" class="lo-row">
@@ -692,10 +775,11 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="e.voiceDescEn ?? ''"
+                    :value="enValue('entity', e.id, 'voiceDescEn', e.voiceDescEn ?? '')"
                     placeholder="a young male voice, slightly hoarse"
-                    :status="enFieldIssue(e.voiceDescEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('entity', e.id, 'voiceDescEn', e.voiceDescEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityVoice(e, v)"
+                    @blur="() => commitEntity(e, 'voiceDescEn')"
                   />
                 </div>
                 <div v-if="e.textDesc" class="lo-row">
@@ -704,10 +788,11 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="e.textDescEn ?? ''"
+                    :value="enValue('entity', e.id, 'textDescEn', e.textDescEn ?? '')"
                     placeholder="high cheekbones, pale skin, short black hair"
-                    :status="enFieldIssue(e.textDescEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('entity', e.id, 'textDescEn', e.textDescEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityText(e, v)"
+                    @blur="() => commitEntity(e, 'textDescEn')"
                   />
                 </div>
                 <!-- 服装单独一行：它只进三视图，和长相走的是两条出图通道 -->
@@ -717,10 +802,11 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="e.costumeDescEn ?? ''"
+                    :value="enValue('entity', e.id, 'costumeDescEn', e.costumeDescEn ?? '')"
                     placeholder="grey cotton jacket, worn jeans, canvas sneakers"
-                    :status="enFieldIssue(e.costumeDescEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('entity', e.id, 'costumeDescEn', e.costumeDescEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editEntityCostume(e, v)"
+                    @blur="() => commitEntity(e, 'costumeDescEn')"
                   />
                 </div>
               </div>
@@ -734,7 +820,7 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
             </div>
             <div class="lo-rows">
               <div
-                v-for="(b, i) in beats.ordered"
+                v-for="(b, i) in shownBeatRows"
                 :key="b.id"
                 class="lo-item"
                 :class="{ 'is-picked': pickedBeats.has(b.id) }"
@@ -756,10 +842,11 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="b.titleEn ?? ''"
+                    :value="enValue('beat', b.id, 'titleEn', b.titleEn ?? '')"
                     placeholder="英文标题"
-                    :status="enFieldIssue(b.titleEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('beat', b.id, 'titleEn', b.titleEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editBeat('titleEn', b, v)"
+                    @blur="() => commitBeat('titleEn', b)"
                   />
                 </div>
                 <div v-if="b.direction" class="lo-row lo-row-wide">
@@ -768,10 +855,11 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="b.directionEn ?? ''"
+                    :value="enValue('beat', b.id, 'directionEn', b.directionEn ?? '')"
                     placeholder="medium shot, eye level"
-                    :status="enFieldIssue(b.directionEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('beat', b.id, 'directionEn', b.directionEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editBeat('directionEn', b, v)"
+                    @blur="() => commitBeat('directionEn', b)"
                   />
                 </div>
                 <div v-if="b.visualDesc" class="lo-row lo-row-wide">
@@ -780,13 +868,24 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                   <span class="lo-ar">→</span>
                   <n-input
                     size="small"
-                    :value="b.visualDescEn ?? ''"
+                    :value="enValue('beat', b.id, 'visualDescEn', b.visualDescEn ?? '')"
                     placeholder="visual details"
-                    :status="enFieldIssue(b.visualDescEn) ? 'error' : undefined"
+                    :status="enFieldIssue(enValue('beat', b.id, 'visualDescEn', b.visualDescEn ?? '')) ? 'error' : undefined"
                     @update:value="(v: string) => editBeat('visualDescEn', b, v)"
+                    @blur="() => commitBeat('visualDescEn', b)"
                   />
                 </div>
               </div>
+            </div>
+            <!-- 片段词条也分批：滚到底自动续，Ctrl+F 通读时一次铺完 -->
+            <div v-if="beatMore" class="lo-more">
+              <span class="muted">
+                已显示 {{ shownBeatRows.length }} / {{ beats.ordered.length }} 拍（滚到底自动续）
+              </span>
+              <n-button size="tiny" @click="beatShown += BEAT_PAGE">
+                再显示 {{ Math.min(BEAT_PAGE, beatMore) }} 拍
+              </n-button>
+              <n-button size="tiny" quaternary @click="beatShown = beats.ordered.length">全部展开</n-button>
             </div>
           </div>
         </div>
@@ -887,7 +986,7 @@ async function editBeat(kind: 'titleEn' | 'directionEn' | 'visualDescEn', b: Bea
                 type="textarea"
                 size="small"
                 :autosize="{ minRows: 1, maxRows: 5 }"
-                :value="r.en"
+                :value="enValue('seg', s.v.group.id, r.f.key, r.en)"
                 :placeholder="r.need ? needLabel(r.need) : '英文译文'"
                 :status="r.need ? 'warning' : undefined"
                 @update:value="(val: string) => editSegEn(s, r.f.key, val)"

@@ -565,14 +565,17 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
           </n-alert>
 
           <div v-if="upscaleNode" class="panel up-card" :class="{ open: upscaleOpen }">
-            <div class="fold-head" @click="upscaleOpen = !upscaleOpen">
+            <div class="fold-head" :class="{ open: upscaleOpen }" @click="upscaleOpen = !upscaleOpen">
               <div class="row" style="gap: 8px; min-width: 0">
                 <span class="fold-caret" :class="{ open: upscaleOpen }">▶</span>
                 <span>二采放大 · Latent Upscaler 3D</span>
                 <span class="tag-chip ups-tag">{{ upscaleSummary }}</span>
               </div>
-              <span class="fold-summary">
-                一采 {{ workflow.baseCanvas.width }} × {{ workflow.baseCanvas.height }}
+              <span class="disclosure-tail">
+                <span class="fold-summary">
+                  一采 {{ workflow.baseCanvas.width }} × {{ workflow.baseCanvas.height }}
+                </span>
+                <span class="disclosure-hint">{{ upscaleOpen ? '收起' : '展开' }}</span>
               </span>
             </div>
             <div v-if="upscaleOpen" class="panel-body" style="padding: 4px 16px 14px">

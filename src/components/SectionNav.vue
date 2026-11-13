@@ -25,6 +25,12 @@ const props = withDefaults(
     /** 滚动容器的 CSS 选择器，目录跟着它滚动高亮、点击定位也只动它 */
     container: string
     title?: string
+    /**
+     * 点条目前的准备动作。列表按需分段渲染时，目标区块可能还没挂到 DOM 上，
+     * 这里给页面一个机会先把那一段铺出来，再定位（返回值可以是 Promise）。
+     * 不传就是原来的同步跳转，其它页面零影响。
+     */
+    beforeJump?: (id: string) => void | Promise<void>
   }>(),
   { title: '目录' }
 )
@@ -81,7 +87,8 @@ function onScroll() {
   raf = requestAnimationFrame(spy)
 }
 
-function jump(id: string) {
+async function jump(id: string) {
+  if (props.beforeJump) await props.beforeJump(id)
   const c = resolveContainer()
   const el = document.getElementById(id)
   if (!c || !el) return
@@ -225,24 +232,28 @@ watch(activeId, () => {
   font-family: var(--mono);
 }
 
+/* 收/展是图标按钮：给底色和描边，否则在白底上只剩一个 12px 的细箭头，
+   看起来像装饰而不是开关。 */
 .sec-nav-toggle,
 .sec-nav-expand {
   flex: 0 0 auto;
-  border: none;
-  background: transparent;
-  color: var(--muted);
+  border: 1px solid var(--line-strong);
+  background: var(--panel-3);
+  color: var(--label);
   cursor: pointer;
   padding: 3px 5px;
   border-radius: 5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 
 .sec-nav-toggle:hover,
 .sec-nav-expand:hover {
   background: var(--accent-soft);
-  color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .sec-nav-list {

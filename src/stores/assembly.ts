@@ -63,6 +63,11 @@ import type {
 } from '@/domain/types'
 import { AUTO_KINDS, DEFAULT_SETTINGS } from '@/domain/types'
 import { validateSegment, validateGlobal, type RuleIssue } from '@/domain/rules'
+// 段视图改为全应用唯一的 computed：store 之间互相引用不会成环（这三个都不引用本 store），
+// 但组件里各自建 computed 会让同一次改动把 284 段重算 6 遍。
+import { useProjectStore } from './project'
+import { useRegistryStore } from './registry'
+import { useBeatStore } from './beats'
 
 export interface SegmentView {
   group: Group
@@ -164,6 +169,10 @@ export interface SegmentView {
 }
 
 export const useAssemblyStore = defineStore('assembly', () => {
+  const project = useProjectStore()
+  const registry = useRegistryStore()
+  const beatStore = useBeatStore()
+
   const assemblies = ref<Assembly[]>([])
   const currentId = ref<ID | null>(null)
   const loading = ref(false)
@@ -826,13 +835,14 @@ export const useAssemblyStore = defineStore('assembly', () => {
   /**
    * 上一份输入 → 上一次的结果。
    *
-   * 门禁、建议、合成、本地化、交付、运行面板、同步、产物区这 8 处各自包了一层
-   * computed，喂进去的是**同一份**输入。一次改动就是 8 遍全片重建：每一段都要
-   * 跑接缝合成分、配音帧长拟合、过期指纹比对，长片时这是明显的卡顿来源。
+   * 全应用只有 `segmentViews` 一个调用者（见下），所以这一层其实只是给外部
+   * 直接调 `buildSegmentViews` 的场景兜底。命中条件是"参数引用全等"。
    *
-   * 只缓存一份（最近一次），因为实际调用永远是这 8 个同参调用挨在一起；
-   * 命中条件是"参数引用全等" —— 本 store 的更新一律换引用（不可变），
-   * 所以引用没变就等于内容没变。参数是新建对象时（测试、临时构造）自然不命中。
+   * ★ 键必须包含 `fieldPairs` / `segmentMeta`：`_buildSegmentViews` 内部会读它们
+   *   （字段正文、同步状态、过期指纹），但它们不在形参里。漏掉的结果是改了字段
+   *   还拿回上一版的 views —— 界面显示旧值，且上层 computed 因为读到的是同一份
+   *   数组引用而根本不会重渲。把这两个 `.value` 放进 args 还有一层作用：Vue 在
+   *   求值 `segmentViews` 时会追踪到它们，写字段 computed 才会正确失效。
    */
   let viewsMemo: { args: unknown[]; views: SegmentView[] } | null = null
 
@@ -844,7 +854,16 @@ export const useAssemblyStore = defineStore('assembly', () => {
     schema: FieldSchema[],
     assets: Asset[] = []
   ): SegmentView[] {
-    const args = [assembly, beats, settings, entityById, schema, assets]
+    const args = [
+      assembly,
+      beats,
+      settings,
+      entityById,
+      schema,
+      assets,
+      fieldPairs.value,
+      segmentMeta.value
+    ]
     if (
       viewsMemo &&
       viewsMemo.args.length === args.length &&
@@ -856,6 +875,30 @@ export const useAssemblyStore = defineStore('assembly', () => {
     viewsMemo = { args, views }
     return views
   }
+
+  /**
+   * 全应用唯一的段视图。
+   *
+   * 门禁、建议、组合、交付、运行面板、产物区以前各包一层 computed 喂同一份输入：
+   * `assembly.current` 一换引用，6 个 computed 一起失效，284 段（接缝合成分、
+   * 配音帧长拟合、过期指纹、中英字段派生、逐段校验）被重算 6 次。现在只算一次，
+   * 其它页拿到的是同一个数组引用 —— 输入没变时连下游的重渲都不会发生。
+   *
+   * 用 Vue 自己的 computed 缓存，而不是手写 memo：依赖由运行时追踪，以后
+   * `_buildSegmentViews` 里再读一个新的 ref 也不会漏。
+   */
+  const segmentViews = computed<SegmentView[]>(() => {
+    const asm = current.value
+    if (!asm) return []
+    return buildSegmentViews(
+      asm,
+      beatStore.ordered,
+      project.settings,
+      registry.entityById,
+      project.fieldSchema,
+      registry.assets
+    )
+  })
 
   function _buildSegmentViews(
     assembly: Assembly,
@@ -1439,6 +1482,7 @@ export const useAssemblyStore = defineStore('assembly', () => {
     clearGroupPad,
     clearAllPads,
     buildSegmentViews,
+    segmentViews,
     globalIssues,
     markSynced,
     markKept,

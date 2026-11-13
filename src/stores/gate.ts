@@ -34,19 +34,8 @@ export const useGateStore = defineStore('gate', () => {
   const beats = useBeatStore()
   const assembly = useAssemblyStore()
 
-  /** 段视图：门禁必须和 ③④⑤ 各页看到的是同一份 */
-  const views = computed(() => {
-    const asm = assembly.current
-    if (!asm) return []
-    return assembly.buildSegmentViews(
-      asm,
-      beats.ordered,
-      project.settings,
-      registry.entityById,
-      project.fieldSchema,
-      registry.assets
-    )
-  })
+  /** 段视图：门禁必须和 ③④⑤ 各页看到的是同一份（store 里唯一的那次派生） */
+  const views = computed(() => assembly.segmentViews)
 
   const input = computed<GateInput>(() => ({
     beats: beats.ordered,

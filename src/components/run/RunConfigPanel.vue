@@ -663,14 +663,17 @@ function isOverridden(spec: DirectorInputSpec): boolean {
 
         <!-- 二采（默认展开：跑不跑二采是每次出片都要确认的决策） -->
         <section class="panel">
-          <div class="fold-head adv" @click="secondOpen = !secondOpen">
+          <div class="fold-head adv" :class="{ open: secondOpen }" @click="secondOpen = !secondOpen">
             <div class="row" style="gap: 8px; min-width: 0">
               <span class="fold-caret" :class="{ open: secondOpen }">▶</span>
               <span>二级采样</span>
               <span class="adv-tag">高级</span>
             </div>
-            <span class="fold-summary">
-              {{ hasUpscale ? '图中已接放大节点' : '图中没有放大节点' }}
+            <span class="disclosure-tail">
+              <span class="fold-summary">
+                {{ hasUpscale ? '图中已接放大节点' : '图中没有放大节点' }}
+              </span>
+              <span class="disclosure-hint">{{ secondOpen ? '收起' : '展开' }}</span>
             </span>
           </div>
           <div v-if="secondOpen" class="panel-body form">
@@ -834,18 +837,21 @@ function isOverridden(spec: DirectorInputSpec): boolean {
 
         <!-- 导演台其余参数（高级，默认折叠） -->
         <section class="panel">
-          <div class="fold-head adv" @click="directorOpen = !directorOpen">
+          <div class="fold-head adv" :class="{ open: directorOpen }" @click="directorOpen = !directorOpen">
             <div class="row" style="gap: 8px; min-width: 0">
               <span class="fold-caret" :class="{ open: directorOpen }">▶</span>
               <span>导演台其余参数</span>
               <span class="adv-tag">高级</span>
             </div>
-            <span class="fold-summary">
-              <template v-if="director.specLoading">读取中…</template>
-              <template v-else-if="director.knobs.length">
-                {{ extraKnobs.length }} 项（共 {{ director.knobs.length }} 项）
-              </template>
-              <template v-else-if="director.specError">{{ director.specError }}</template>
+            <span class="disclosure-tail">
+              <span class="fold-summary">
+                <template v-if="director.specLoading">读取中…</template>
+                <template v-else-if="director.knobs.length">
+                  {{ extraKnobs.length }} 项（共 {{ director.knobs.length }} 项）
+                </template>
+                <template v-else-if="director.specError">{{ director.specError }}</template>
+              </span>
+              <span class="disclosure-hint">{{ directorOpen ? '收起' : '展开' }}</span>
             </span>
           </div>
           <div v-if="directorOpen" class="panel-body form">
@@ -1007,9 +1013,8 @@ function isOverridden(spec: DirectorInputSpec): boolean {
   color: var(--muted);
   background: var(--hover);
 }
-.fold-head.adv {
-  border-bottom: 1px solid transparent;
-}
+/* 折叠头现在是全局 .fold-head（有底色 + 徽标 + 展开/收起提示），
+   这里不再覆盖边线 —— 收起态也要有下边线，否则那条栏浮在卡片上没着落。 */
 .cfg-foot {
   flex: 0 0 auto;
   padding: 10px 12px;

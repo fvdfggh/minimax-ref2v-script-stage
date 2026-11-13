@@ -81,11 +81,52 @@ const themeOverrides: GlobalThemeOverrides = {
     boxShadow2: '0 1px 2px rgba(16, 24, 40, 0.06), 0 4px 12px rgba(16, 24, 40, 0.05)',
     boxShadow3: '0 8px 28px rgba(16, 24, 40, 0.12)'
   },
+  /*
+   * 按钮：三档必须一眼分得开。
+   *
+   * naive 的默认值有三个"隐形"：
+   *   color:            '#0000'  ← 普通按钮全透明，只剩一根 #e5e7eb 的边
+   *   colorQuaternary:  '#0000'  ← 130 多处行内操作连边都没有，纯文字
+   *   colorTertiary:    浅到和 panel-2 同色
+   * 它们压在白卡上就是"看不见可以点"。这里给每档一个真实底色：
+   *
+   *   primary     蓝填充（naive 自带，只补投影，见 global.css）
+   *   普通按钮     近白底 + 明确的灰边 → hover 转浅蓝底 + 主色边
+   *   quaternary  冷灰蓝底（#dde6f5），和 panel-2 差两档 → hover 加深
+   *   text        仍然透明，只给真正的文字链接用
+   *
+   * 注意 quaternary 在 naive 里不渲染 border 节点（showBorder 为 false），
+   * 所以它靠底色区分，不要指望描边 —— 底色就必须够深，不能用 #eef2f8。
+   */
   Button: {
     borderRadiusTiny: '6px',
     borderRadiusSmall: '6px',
     borderRadiusMedium: '8px',
-    fontWeight: '500'
+    fontWeight: '500',
+
+    /* 普通按钮（没有 type 的那些） */
+    color: '#f6f8fc',
+    colorHover: '#e7eefc',
+    colorPressed: '#d8e4fa',
+    colorFocus: '#f6f8fc',
+    border: '1px solid #d3dbe8',
+    borderHover: '1px solid #3b6ef5',
+    borderPressed: '1px solid #2f5cd6',
+    borderFocus: '1px solid #b6c6e6',
+    textColor: '#2b3444',
+    textColorHover: '#23448f',
+    textColorPressed: '#1c3a7a',
+
+    /* 行内小操作（quaternary / tertiary / secondary） */
+    colorQuaternary: '#dde6f5',
+    colorQuaternaryHover: '#ccddf9',
+    colorQuaternaryPressed: '#bdd0f7',
+    colorTertiary: '#dde6f5',
+    colorTertiaryHover: '#ccddf9',
+    colorTertiaryPressed: '#bdd0f7',
+    colorSecondary: '#dde6f5',
+    colorSecondaryHover: '#ccddf9',
+    colorSecondaryPressed: '#bdd0f7'
   },
   Input: {
     borderRadius: '8px'

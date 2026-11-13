@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton, NSpin, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
@@ -86,23 +86,95 @@ const booted = ref(false)
 const backendReady = ref(false)
 
 /**
- * 阶段页改成「进过才挂载」。
+ * 阶段页按当前 tab 卸载子树，实例交给 KeepAlive 保活。
  *
- * 原来八个 tab 全用 v-show：打开一集的那一刻，⑤ 本地化的 284 段 × 每段 5–6 个
- * 字段（约 1700 个 textarea）、⑦ 交付的整段详情、③ 组合的走位，全都先建进 DOM，
- * 哪怕人还停在 ② 分镜。结果是首屏慢、内存高，切到哪个 tab 都跟着钝 ——
- * 「所有 tab 都卡」不是每个 tab 各自慢，是它们一起被预先建了出来。
+ * 原来八个 tab 全用 v-show：进过一次之后 ② 的 284 张片段卡、③ 的 284 段走位、
+ * ④ 的镜头表、⑥ 的同步项就永远留在 document 里。display:none 只省绘制，不省
+ * Vue 的 render / patch，也不省 autosize 与 ResizeObserver 的测量 —— 任何一次
+ * 全局状态变化都要把这几万个节点一起走一遍，所以「切到哪个 tab 都钝」。
  *
- * 现在第一次点进来之前不建；进过之后照旧 v-show 保活（滚动位置、走位不丢）。
- * flush:'sync' 是为了 tab 被 boot 回填时同一帧就挂上，不闪一帧空白。
+ * 现在 v-if 决定谁在 DOM 上；KeepAlive 把实例、草稿、时间轴走位留着。
+ *
+ * 滚动位置用「被动记、精确还」：上一版在切走前对整棵子树做 querySelectorAll('*')
+ * 并逐节点读 scrollTop / scrollHeight，交付页八千多个节点，等于每次点 tab 都在
+ * 点击响应里同步扫一遍、还强制浏览器做全量布局 —— 切页越切越钝，就是它。
+ * 现在只在真的发生滚动时记下容器节点和位置；KeepAlive 保活的是同一批 DOM 节点，
+ * 切回来直接把 scrollTop 写回这些节点即可，切页本身不再遍历任何子树。
  */
-const visited = ref<string[]>([tab.value])
+const stageHost = ref<HTMLElement | null>(null)
+/** slot key -> 滚动容器节点 -> 离开时的 scrollTop */
+const scrollMemo = new Map<string, Map<HTMLElement, number>>()
+/** 切页这一瞬 DOM 正在被 KeepAlive 搬走，浏览器可能把 scrollTop 清零，别当真 */
+let scrollFrozen = false
+
+function onStageScroll(ev: Event): void {
+  if (scrollFrozen) return
+  const el = ev.target as HTMLElement | null
+  // 只认在场的元素节点；document / window 的滚动不归阶段页管
+  if (!el || el.nodeType !== 1 || !el.isConnected) return
+  const slot = el.closest<HTMLElement>('.stage-slot[data-slot]')
+  const key = slot?.dataset.slot
+  if (!key) return
+  let memo = scrollMemo.get(key)
+  if (!memo) scrollMemo.set(key, (memo = new Map()))
+  if (el.scrollTop > 0) memo.set(el, el.scrollTop)
+  else memo.delete(el)
+}
+
+function restoreScroll(key: string, attempt = 0): void {
+  const saved = scrollMemo.get(key)
+  if (!saved?.size) return
+  let pending = false
+  for (const [el, top] of saved) {
+    // 节点还在 KeepAlive 的缓存容器里（异步阶段页可能晚一帧挂上）
+    if (!el.isConnected) {
+      pending = true
+      continue
+    }
+    if (el.scrollHeight > el.clientHeight) el.scrollTop = top
+  }
+  if (pending && attempt < 3 && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => restoreScroll(key, attempt + 1))
+  }
+}
+
+function attachScrollSpy(): void {
+  stageHost.value?.addEventListener('scroll', onStageScroll, { capture: true, passive: true })
+}
+function detachScrollSpy(): void {
+  stageHost.value?.removeEventListener('scroll', onStageScroll, true)
+}
+onMounted(attachScrollSpy)
+onActivated(attachScrollSpy)
+onDeactivated(detachScrollSpy)
+onUnmounted(detachScrollSpy)
+
+/** 带 ?perf=1 时在控制台打印切页耗时，方便定位具体是哪一阶段拖慢 */
+const perfOn = typeof location !== 'undefined' && new URLSearchParams(location.search).has('perf')
+let tabSwitchAt = 0
+
 watch(
   tab,
-  (v) => {
-    if (!visited.value.includes(v)) visited.value = [...visited.value, v]
+  (next) => {
+    scrollFrozen = true
+    tabSwitchAt = perfOn ? performance.now() : 0
+    void nextTick(() => {
+      const done = () => {
+        // 连点时只认最后一次：旧的那次别提前解冻，也别把旧页的滚动位置写回去
+        if (tab.value !== next) return
+        restoreScroll(next)
+        scrollFrozen = false
+        if (tabSwitchAt) {
+          // eslint-disable-next-line no-console
+          console.debug(`[perf] 切到 ${next}：${(performance.now() - tabSwitchAt).toFixed(1)}ms`)
+          tabSwitchAt = 0
+        }
+      }
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(done)
+      else done()
+    })
   },
-  { immediate: true, flush: 'sync' }
+  { flush: 'pre' }
 )
 
 /** 冻结本实例的集 id：失活时别的路由变化不会把它带跑（见 keepAliveView.ts） */
@@ -663,7 +735,7 @@ async function renumberIfNeeded() {
       <span class="gate-bar-text">{{ currentGate.warns.join('；') }}</span>
     </div>
 
-    <main style="flex: 1; min-height: 0; overflow: hidden">
+    <main ref="stageHost" style="flex: 1; min-height: 0; overflow: hidden">
       <div
         v-if="!backendReady"
         style="height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px"
@@ -690,48 +762,75 @@ async function renumberIfNeeded() {
 
       <template v-else>
         <!--
-          active 要带上整页激活态：阶段页是 v-show 常驻的，整页被缓存但失活时
-          仍以为自己「站在这一页」，会继续登记全局忙碌遮罩、继续写草稿。
+          active 仍要带上整页激活态：整页被外层 KeepAlive 缓存时，失活的实例
+          不能继续登记全局忙碌遮罩、继续写草稿。
 
-          v-if 是「进过才建」：见 script 里 visited 的说明。进过之后仍走 v-show，
-          实例、滚动、走位都留在原地。
+          v-if 只留当前 tab，其余页面的子树从 document 上摘掉；KeepAlive 保住
+          组件实例。外层 div 用 display:contents，不生成盒子，原来的 flex 布局不变。
         -->
-        <SubjectManager
-          v-if="visited.includes('subjects')"
-          v-show="tab === 'subjects'"
-          scope="episode"
-          :project-id="projectId"
-          :series-id="seriesId"
-          :active="activated && tab === 'subjects'"
-        />
-        <StageSplit
-          v-if="visited.includes('split')"
-          v-show="tab === 'split'"
-          @changed="renumberIfNeeded"
-          @register="tab = 'subjects'"
-        />
-        <StageEnrich
-          v-if="visited.includes('enrich')"
-          v-show="tab === 'enrich'"
-          :focus-beat-id="enrichFocusId"
-          @changed="renumberIfNeeded"
-        />
-        <StagePrevis
-          v-if="previsVisited"
-          v-show="tab === 'previs'"
-          :project-id="projectId"
-          :active="activated && tab === 'previs'"
-          @register="tab = 'subjects'"
-          @focus-beat="focusEnrichBeat"
-        />
-        <StageAssemble v-if="visited.includes('assemble')" v-show="tab === 'assemble'" />
-        <StageLocalize v-if="visited.includes('localize')" v-show="tab === 'localize'" />
-        <StageSync v-if="visited.includes('sync')" v-show="tab === 'sync'" />
-        <StageDeliver
-          v-if="visited.includes('deliver')"
-          v-show="tab === 'deliver'"
-          :active="activated && tab === 'deliver'"
-        />
+        <div class="stage-slot" data-slot="subjects">
+          <KeepAlive>
+            <SubjectManager
+              v-if="tab === 'subjects'"
+              scope="episode"
+              :project-id="projectId"
+              :series-id="seriesId"
+              :active="activated && tab === 'subjects'"
+            />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="split">
+          <KeepAlive>
+            <StageSplit
+              v-if="tab === 'split'"
+              @changed="renumberIfNeeded"
+              @register="tab = 'subjects'"
+            />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="enrich">
+          <KeepAlive>
+            <StageEnrich
+              v-if="tab === 'enrich'"
+              :focus-beat-id="enrichFocusId"
+              @changed="renumberIfNeeded"
+            />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="previs">
+          <KeepAlive>
+            <StagePrevis
+              v-if="tab === 'previs'"
+              :project-id="projectId"
+              :active="activated && tab === 'previs'"
+              @register="tab = 'subjects'"
+              @focus-beat="focusEnrichBeat"
+            />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="assemble">
+          <KeepAlive>
+            <StageAssemble v-if="tab === 'assemble'" />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="localize">
+          <KeepAlive>
+            <StageLocalize v-if="tab === 'localize'" />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="sync">
+          <KeepAlive>
+            <StageSync v-if="tab === 'sync'" />
+          </KeepAlive>
+        </div>
+        <div class="stage-slot" data-slot="deliver">
+          <KeepAlive>
+            <StageDeliver
+              v-if="tab === 'deliver'"
+              :active="activated && tab === 'deliver'"
+            />
+          </KeepAlive>
+        </div>
 
       </template>
     </main>
@@ -752,6 +851,11 @@ async function renumberIfNeeded() {
 </template>
 
 <style scoped>
+/* 只用来挂 data-slot 记滚动位置：不生成盒子，阶段页原来的 flex 布局不变 */
+.stage-slot {
+  display: contents;
+}
+
 /* ------------------------------------------------------------------ *
  * 工作台头部
  *

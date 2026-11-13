@@ -92,9 +92,16 @@ const fullStatusText = computed(() => STATUS_TEXT[fullStatus.value] ?? '—')
 <template>
   <div v-if="hasRefClips" class="rmb">
     <div class="rmb-head">
-      <button type="button" class="rmb-toggle" @click="expanded = !expanded">
-        <span class="rmb-caret">{{ expanded ? '▾' : '▸' }}</span>
+      <button
+        type="button"
+        class="rmb-toggle"
+        :class="{ open: expanded }"
+        :aria-expanded="expanded"
+        @click="expanded = !expanded"
+      >
+        <span class="fold-caret" :class="{ open: expanded }">▶</span>
         <b>参考视频合并</b>
+        <span class="disclosure-hint">{{ expanded ? '收起' : '展开' }}</span>
       </button>
       <n-tag size="small" :bordered="false">{{ counts.segments }} 段 / {{ counts.clips }} 片</n-tag>
       <n-tag v-if="counts.fresh" size="small" type="success" :bordered="false">
@@ -225,21 +232,38 @@ const fullStatusText = computed(() => STATUS_TEXT[fullStatus.value] ?? '—')
   gap: 8px;
   flex-wrap: wrap;
 }
+/*
+ * 折叠开关从"纯文字 + 小三角"改成一颗胶囊：底色 + 描边 + 方形徽标。
+ * 这一条是整段参考视频的入口，压在白底上原来和旁边的 n-tag 完全同级，
+ * 用户找不到"点哪里展开"。展开态转主色浅底，和下面的列表连成一块。
+ */
 .rmb-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0;
+  gap: 6px;
+  padding: 2px 10px 2px 5px;
   font: inherit;
   font-size: 12.5px;
+  font-weight: 600;
   color: var(--text);
-  background: none;
-  border: 0;
+  background: var(--panel-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
-.rmb-caret {
-  color: var(--muted);
-  font-size: 10px;
+.rmb-toggle:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.rmb-toggle.open {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+}
+.rmb-toggle .disclosure-hint {
+  font-weight: 400;
 }
 .rmb-spacer {
   flex: 1 1 0;

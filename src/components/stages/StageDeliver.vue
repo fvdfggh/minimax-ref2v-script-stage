@@ -446,17 +446,8 @@ const schema = computed(() => project.fieldSchema)
 const list = computed(() => beats.ordered)
 const current = computed(() => assembly.current)
 
-const views = computed(() => {
-  if (!current.value) return []
-  return assembly.buildSegmentViews(
-    current.value,
-    list.value,
-    settings.value,
-    registry.entityById,
-    project.fieldSchema,
-    registry.assets
-  )
-})
+/** 全应用共用 store 里的那一份段视图：这里不再各自重算 284 段 */
+const views = computed(() => assembly.segmentViews)
 
 const active = computed(() => views.value[activeSegment.value] ?? null)
 

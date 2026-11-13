@@ -12,7 +12,8 @@
 -->
 <template>
   <section class="sf">
-    <header class="sf-h" :title="open ? '收起这一段的字段' : '展开这一段的字段'" @click="toggle">
+    <header class="sf-h" :class="{ open }" :title="open ? '收起这一段的字段' : '展开这一段的字段'" @click="toggle">
+      <span class="fold-caret" :class="{ open }">▶</span>
       <span class="sf-lead">段字段</span>
       <span class="sf-count mono">{{ filled }}/{{ llmFields.length }}</span>
       <span v-if="state.tone !== 'ok'" class="sf-state" :class="`t-${state.tone}`">
@@ -31,7 +32,7 @@
       >
         {{ running ? '生成中…' : status === 'done' ? '重新生成' : '生成本段' }}
       </button>
-      <span class="sf-more">{{ open ? '收起' : '展开' }}</span>
+      <span class="chip-btn sf-more">{{ open ? '收起' : '展开' }}</span>
     </header>
 
     <p v-if="failedText" class="sf-note err"><b>失败</b>{{ failedText }}</p>
@@ -59,7 +60,7 @@
           <div class="fld-val mono" :class="[clampClass(f.source), { open: isFieldOpen(f.key) }]">
             {{ textOf(f).trim() || blankText(f) }}
           </div>
-          <button v-if="isLongField(textOf(f), f.source)" class="fld-toggle" @click="toggleField(f.key)">
+          <button v-if="isLongField(textOf(f), f.source)" class="chip-btn fld-toggle" @click="toggleField(f.key)">
             {{ isFieldOpen(f.key) ? '收起' : '展开全文' }}
           </button>
         </FieldRow>
@@ -80,7 +81,7 @@
           <div class="fld-val mono" :class="[clampClass(f.source), { open: isFieldOpen(f.key) }]">
             {{ textOf(f).trim() || '（空）' }}
           </div>
-          <button v-if="isLongField(textOf(f), f.source)" class="fld-toggle" @click="toggleField(f.key)">
+          <button v-if="isLongField(textOf(f), f.source)" class="chip-btn fld-toggle" @click="toggleField(f.key)">
             {{ isFieldOpen(f.key) ? '收起' : '展开全文' }}
           </button>
         </FieldRow>
@@ -243,13 +244,40 @@ function clampClass(source: string): string {
   border-top: 1px dashed var(--line);
 }
 
+/*
+ * 段字段头：可点开的整条栏。
+ *
+ * 原样是"一行细字 + 一个 accent 色的展开"，和卡片里其它只读信息同级 ——
+ * 用户不会想到整行能点。现在给它底色和描边（和全局 .fold-head 同一套语言，
+ * 只是这一条要塞下计数/状态/缺失/待同步，所以自己排版），hover 与展开态
+ * 都转主色浅底 + 左侧 3px 主色条。
+ */
 .sf-h {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  padding: 5px 8px;
+  background: var(--panel-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
   cursor: pointer;
   user-select: none;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+
+.sf-h:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.sf-h.open {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  box-shadow: inset 3px 0 0 var(--accent);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
 }
 
 .sf-lead {
@@ -301,22 +329,26 @@ function clampClass(source: string): string {
   min-width: 0;
 }
 
-/* 卡里的动作按钮：比段头那排更轻，它是"这一段"的动作不是"整页"的 */
+/* 卡里的动作按钮：比段头那排更轻，它是"这一段"的动作不是"整页"的。
+   但必须是"按钮"的样子 —— 白底 + 明确的灰边，不能和它所在的折叠头糊在一起。 */
 .sf-act {
-  padding: 1px 8px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
+  padding: 1px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
   background: var(--panel);
   color: var(--label);
   font-family: inherit;
   font-size: 11.5px;
+  font-weight: 500;
   line-height: 18px;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 
 .sf-act:hover:not(:disabled) {
-  border-color: var(--accent-line);
-  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .sf-act:disabled {
@@ -324,9 +356,9 @@ function clampClass(source: string): string {
   cursor: default;
 }
 
+/* 展开/收起：现在是 .chip-btn（见 global.css），这里只留位置语义 */
 .sf-more {
-  font-size: 11.5px;
-  color: var(--accent);
+  flex: 0 0 auto;
 }
 
 .sf-note {
@@ -389,19 +421,10 @@ function clampClass(source: string): string {
   opacity: 0.9;
 }
 
+/* 展开全文：原来是 accent 色下划线文字，和正文字号几乎一样。
+   现在复用 .chip-btn（有底有边的胶囊），这里只补一个上边距。 */
 .fld-toggle {
   margin-top: 3px;
-  padding: 0;
-  border: 0;
-  background: none;
-  font: inherit;
-  font-size: 11px;
-  color: var(--accent);
-  cursor: pointer;
-}
-
-.fld-toggle:hover {
-  text-decoration: underline;
 }
 
 .flds-sep {

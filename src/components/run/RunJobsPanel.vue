@@ -134,18 +134,8 @@ watch(episodeId, async (id) => {
 const settings = computed(() => project.settings)
 const schema = computed(() => project.fieldSchema)
 
-const views = computed(() => {
-  const cur = assembly.current
-  if (!cur) return []
-  return assembly.buildSegmentViews(
-    cur,
-    beats.ordered,
-    settings.value,
-    registry.entityById,
-    schema.value,
-    registry.assets
-  )
-})
+/** 全应用共用 store 里的那一份段视图：这里不再各自重算 284 段 */
+const views = computed(() => assembly.segmentViews)
 
 const cfg = computed(() =>
   (episodeId.value ? run.configForEpisode(episodeId.value) : null) ?? run.active

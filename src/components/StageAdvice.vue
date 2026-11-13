@@ -171,19 +171,8 @@ const withSegments = computed(
   () => !['split', 'enrich', 'subjects', 'previs'].includes(props.stage)
 )
 
-const views = computed(() => {
-  if (!withSegments.value) return []
-  const asm = assembly.current
-  if (!asm) return []
-  return assembly.buildSegmentViews(
-    asm,
-    ordered.value,
-    settings.value,
-    registry.entityById,
-    project.fieldSchema,
-    registry.assets
-  )
-})
+/** 非段类阶段直接空数组；其余复用 store 唯一的那一份段视图 */
+const views = computed(() => (withSegments.value ? assembly.segmentViews : []))
 
 const segmentBriefs = computed<AdviceSegmentBrief[]>(() =>
   views.value.map((v, i) => ({

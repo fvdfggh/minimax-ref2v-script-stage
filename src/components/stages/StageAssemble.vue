@@ -100,17 +100,8 @@ async function setMaxFrames(v: number) {
   }
 }
 
-const views = computed(() => {
-  if (!current.value) return []
-  return assembly.buildSegmentViews(
-    current.value,
-    list.value,
-    settings.value,
-    registry.entityById,
-    project.fieldSchema,
-    registry.assets
-  )
-})
+/** 全应用共用 store 里的那一份段视图：这里不再各自重算 284 段 */
+const views = computed(() => assembly.segmentViews)
 
 /**
  * 段字段的口径（缺几项 / 能不能生成 / 现在筛哪一类）统一走这一个实例。
@@ -388,6 +379,55 @@ const totals = computed(() => {
   )
   return { frames, black, transition, cut, over, errors }
 })
+
+/**
+ * 段卡按需铺开。
+ *
+ * 284 张段卡一次性全建出来，切进这一页时主线程要按住好几秒；被 KeepAlive
+ * 搬进 / 搬出 document 时，浏览器还要对整棵子树重算一遍样式与布局 —— 这才是
+ * 「切到哪个 tab 都钝」最重的一段。先铺 24 段，滚到底自动续；侧边目录点远处
+ * 的段时先把那一段铺出来再定位；「全部展开」留给要 Ctrl+F 通读的场合。
+ * 目录始终是全集，筛选也照旧按 sf.hidden 过滤。
+ */
+const SEG_PAGE = 24
+const segShown = ref(SEG_PAGE)
+/** 保留段在全集中的位次：模板里 segNN / 插空口都按这个 i 算 */
+const shownEntries = computed(() => {
+  const out: Array<{ v: SegmentView; i: number }> = []
+  const all = views.value
+  for (let i = 0; i < all.length && out.length < segShown.value; i++) {
+    const v = all[i]
+    if (!sf.hidden(v)) out.push({ v, i })
+  }
+  return out
+})
+const visibleSegCount = computed(() =>
+  views.value.reduce((n, v) => n + (sf.hidden(v) ? 0 : 1), 0)
+)
+const segMore = computed(() => Math.max(0, visibleSegCount.value - shownEntries.value.length))
+
+function appendSegPage(): void {
+  if (segMore.value) segShown.value = Math.min(visibleSegCount.value, segShown.value + SEG_PAGE)
+}
+function showAllSegs(): void {
+  segShown.value = Math.max(segShown.value, visibleSegCount.value)
+}
+function onListScroll(ev: Event): void {
+  if (!segMore.value) return
+  const el = ev.target as HTMLElement
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 500) appendSegPage()
+}
+/** 目录跳到还没铺到的段：先扩容、等 DOM 挂上，再交给 SectionNav 定位 */
+async function ensureSegRendered(id: string): Promise<void> {
+  const target = views.value.findIndex((v) => `as-g-${v.group.id}` === id)
+  if (target < 0) return
+  let rank = 0
+  for (let i = 0; i <= target; i++) if (!sf.hidden(views.value[i])) rank++
+  if (rank > segShown.value) {
+    segShown.value = rank
+    await nextTick()
+  }
+}
 
 /** 侧边目录：逐段定位，超限标红、黑屏兜底标黄 */
 const segNav = computed<SectionNavItem[]>(() =>
@@ -832,7 +872,7 @@ async function fixStrays(v: SegmentView) {
     />
 
     <div style="flex: 1; min-height: 0; position: relative; display: flex">
-    <div class="scroll-pane" id="as-list" style="flex: 1; padding: 16px">
+    <div class="scroll-pane" id="as-list" style="flex: 1; padding: 16px" @scroll.passive="onListScroll">
       <div v-if="!assembly.assemblies.length" class="empty">
         <div style="font-size: 15px; margin-bottom: 6px">还没有组合方案</div>
         <div>
@@ -944,7 +984,7 @@ async function fixStrays(v: SegmentView) {
             ＋ 在最前面新增视频段
           </button>
         </div>
-        <template v-for="(v, i) in views" :key="v.group.id">
+        <template v-for="({ v, i }) in shownEntries" :key="v.group.id">
         <div v-if="!sf.hidden(v)" :id="'as-g-' + v.group.id" style="margin-bottom: 6px">
           <div v-if="v.seam" style="margin-bottom: 2px">
             <!-- 段间只留一行"怎么缝"；六个明细字段挪进「详情」，列表里不再重复 -->
@@ -1285,10 +1325,27 @@ async function fixStrays(v: SegmentView) {
             />
           </div>
         </div>
+
+        <!-- 段卡分页：滚到底自动续；通读 / Ctrl+F 时可一次铺完 -->
+        <div
+          v-if="segMore"
+          style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 0 18px"
+        >
+          <span class="muted" style="font-size: 12.5px">
+            已显示 {{ shownEntries.length }} / {{ visibleSegCount }} 段（滚到底自动续）
+          </span>
+          <n-button size="tiny" quaternary @click="showAllSegs">全部展开</n-button>
+        </div>
       </template>
 
     </div>
-    <SectionNav v-if="views.length >= 2" title="视频段" container="#as-list" :items="segNav" />
+    <SectionNav
+      v-if="views.length >= 2"
+      title="视频段"
+      container="#as-list"
+      :items="segNav"
+      :before-jump="ensureSegRendered"
+    />
     </div>
 
     <n-modal v-model:show="showCreate" preset="card" title="新建组合方案" style="max-width: 520px">
@@ -1783,7 +1840,8 @@ async function fixStrays(v: SegmentView) {
   cursor: pointer;
 }
 .seg-invalid-btn:hover {
-  border-color: var(--err-line);
+  background: var(--err-soft);
+  border-color: var(--err);
 }
 
 /* ---------------- 段间插空口 ---------------- */
@@ -1806,7 +1864,8 @@ async function fixStrays(v: SegmentView) {
   background: transparent;
   border: 1px dashed var(--line);
   border-radius: 10px;
-  opacity: 0.42;
+  /* 0.42 太淡，不 hover 几乎看不见这一口能插段；抬到 0.55 仍然安静 */
+  opacity: 0.55;
   cursor: pointer;
   transition: opacity 0.15s, color 0.15s, border-color 0.15s;
 }

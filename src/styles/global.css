@@ -38,6 +38,14 @@
   --accent-line: #cfdcff;
   --accent-ink: #2b56b8;
 
+  /* ---------- 可点击件：小按钮 / 胶囊按钮的底与边 ---------- */
+  /* 和 App.vue 里 Button.colorQuaternary 系列是同一组值（naive 只吃字面量，
+     那边没法引用变量），改色时两处一起改，否则原生按钮和 n-button 会差一档。 */
+  --click-bg: #dde6f5;
+  --click-bg-hover: #ccddf9;
+  --click-line: #cbd6e8;
+  --click-ink: #23448f;
+
   /* ---------- 状态：绿 / 黄 / 红 ---------- */
   --ok: #2f9e6f;
   --ok-soft: #e9f7ef;
@@ -1057,36 +1065,208 @@ body {
   color: var(--muted);
 }
 
+/* ================================================================== *
+ * 可点击性 —— 全项目第一原则
+ *
+ * 背景：这套界面里"能点"和"不能点"长期长得一样。原因有三条，都不在组件里：
+ *   1. naive 的普通按钮 color 是 #0000（全透明），只剩一根 #e5e7eb 的浅边，
+ *      压在白卡上等于没有；
+ *   2. quaternary 按钮 colorQuaternary 也是 #0000，整整 130 多处行内操作
+ *      （删除、刷新、切换、次要动作）在没 hover 之前是纯文字；
+ *   3. 折叠头没有底色，和正文同色，只有右边一个 11px 的 ▶。
+ * 于是"哪里能点"要靠记忆。这一层统一解决，颜色由 App.vue 的 Button 主题
+ * 覆盖给（那才是字号/圆角/底色的唯一来源），这里只补形状与状态。
+ *
+ * 三条硬规则：
+ *   · 任何可点元素必须有底色或描边，且和静态文字至少差一档灰；
+ *   · hover 必须是"底色变深 + 描边转主色"，不能只换字色；
+ *   · 键盘可达：focus-visible 一律有 2px 主色环。
+ * ================================================================== */
+
+/* ---------- 键盘焦点：所有可点的东西同一套环 ---------- */
+.n-button:focus-visible,
+.n-base-selection:focus-visible,
+button:focus-visible,
+.stage-tab:focus-visible,
+.disclosure:focus-visible,
+.fold-head:focus-visible,
+.side-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 主按钮：轻投影，压过所有次按钮 ----------
+ * 用 :has(.n-button__border) 认"真的带边"的主按钮：naive 会给 text / quaternary
+ * 这类不渲染 border 节点的按钮留出透明底，给它们加投影只会浮出一圈灰边。
+ * 不支持 :has() 时这条直接失效 —— 主按钮照样是蓝的，只是少一点投影。
+ */
+.n-button--primary-type:has(.n-button__border):not(.n-button--ghost):not(.n-button--disabled) {
+  box-shadow: 0 1px 2px rgba(43, 86, 184, 0.22);
+}
+.n-button--primary-type:has(.n-button__border):not(.n-button--ghost):not(.n-button--disabled):hover {
+  box-shadow: 0 2px 6px rgba(43, 86, 184, 0.26);
+}
+
+/* ---------- 无描边的按钮（quaternary / tertiary / secondary）补一圈极淡的边 ----------
+ * naive 对这几类不渲染 .n-button__border 节点，只有底色没有边。纯色块在白卡上
+ * 容易读成"高亮胶囊"而不是"按钮"；补 1px 内描边就立刻有边界感。
+ *
+ * 判据用 :has()：有 border 节点的（普通按钮、ghost）不动，只处理真正没边的那些。
+ * 浏览器不支持 :has() 时整条规则被丢弃，退化成"只有底色"，不会坏。
+ * 单独成条，避免选择器列表里的不兼容项把别的规则一起作废。
+ */
+.n-button--default-type:not(:has(.n-button__border)):not(.n-button--disabled) {
+  box-shadow: inset 0 0 0 1px var(--click-line);
+}
+
+/* ---------- 纯文字按钮（text）：naive 不渲染 border 节点、底色透明 ----------
+ * 不需要额外规则 —— 上面那条 :has() 判据正好放过了 text + type="primary"
+ * 的组合（它们有 primary 类但没有 border 节点），所以"链接"仍然是链接。 */
+
 /* ------------------------------------------------------------------ *
- * 折叠分区（"高级参数"用）
+ * 可展开区（disclosure）
+ *
+ * 折叠头必须一眼看出"这是一条能点开的栏"，所以它不是透明的：给 panel-2
+ * 底色 + 一条下边线，hover 时整条转主色浅底、左边压 3px 主色条。
+ * 左边的方角 ▶ 徽标是第二个信号 —— 收起的箭头朝右，展开后转 90°。
+ *
+ * 类名两种都认：.fold-head 是历史名字（15 处已用），.disclosure 给新代码。
+ * 两者完全同源，改一处就够。
  * ------------------------------------------------------------------ */
-.fold-head {
+.fold-head,
+.disclosure {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 14px;
+  padding: 8px 12px;
   cursor: pointer;
   user-select: none;
   font-size: 13px;
-  font-weight: 500;
-}
-.fold-head:hover {
+  font-weight: 600;
+  color: var(--text);
   background: var(--panel-2);
+  /* 不要用透明边框占位：卡片本身有 1px 边，透明边会漏出一条白缝 */
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  /* 圆角跟父级走 —— 折叠头几乎都长在 .panel / .card 的第一层，
+     自己写 6px 会和卡片 10px 的圆角对不齐（露出白三角） */
+  border-radius: inherit;
+  transition: background 0.12s, box-shadow 0.12s;
 }
-.fold-caret {
-  font-size: 11px;
-  color: var(--muted);
-  transition: transform 0.14s;
-  display: inline-block;
+.fold-head:hover,
+.disclosure:hover {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line), inset 3px 0 0 var(--accent);
 }
-.fold-caret.open {
+/* 展开状态：底色留一层主色，标明"下面这块归这一条管" */
+.fold-head.open,
+.disclosure.open {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line), inset 3px 0 0 var(--accent);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+/* ▶ 徽标：没收起/展开这块小方块，触控目标靠整条 header 兜，徽标只负责"能点" */
+.fold-caret,
+.disclosure-caret {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--panel-3);
+  border: 1px solid var(--line-strong);
+  color: var(--accent-ink);
+  font-size: 8px;
+  line-height: 1;
+  transition: transform 0.14s, background 0.12s, border-color 0.12s, color 0.12s;
+}
+.fold-head:hover .fold-caret,
+.fold-head:hover .disclosure-caret,
+.disclosure:hover .disclosure-caret,
+.fold-caret.open,
+.disclosure-caret.open {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.fold-caret.open,
+.disclosure-caret.open {
   transform: rotate(90deg);
 }
+
+/* "展开/收起"提示字：只在这一条里出现，别处不要再写一份 */
+.disclosure-hint {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.fold-head:hover .disclosure-hint,
+.disclosure:hover .disclosure-hint {
+  color: var(--accent-ink);
+}
+/* 右侧的「摘要 + 提示」要贴在一起，否则 space-between 会把两者拆到两头 */
+.disclosure-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .fold-summary {
   font-size: 12px;
   font-weight: 400;
   color: var(--muted);
+}
+
+/* ------------------------------------------------------------------ *
+ * 小胶囊按钮（.chip-btn）
+ *
+ * 给原生 <button> 用的"小操作"。n-button 有主题管，原生按钮没有，以前只能
+ * 写成 accent 色下划线文字（"展开全文""收起"），和旁边的正文几乎分不开。
+ * 现在是一颗有底有边的胶囊，hover 转主色。
+ * ------------------------------------------------------------------ */
+.chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--click-line);
+  border-radius: var(--r-pill);
+  background: var(--click-bg);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.chip-btn:hover {
+  background: var(--click-bg-hover);
+  border-color: var(--accent);
+  color: var(--click-ink);
+}
+.chip-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+}
+.chip-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+}
+.chip-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 /* 重名提示条：存量数据改不动，但至少要让人一眼看见并一键处理 */

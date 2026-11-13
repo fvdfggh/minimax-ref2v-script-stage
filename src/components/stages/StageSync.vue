@@ -10,6 +10,7 @@ import FieldRow from '@/components/FieldRow.vue'
 import StageAdvice from '@/components/StageAdvice.vue'
 import InfoTip from '@/components/common/InfoTip.vue'
 import { useSyncItems } from '@/composables/useSyncItems'
+import { useIncrementalList } from '@/composables/useIncrementalList'
 import { fieldLabel } from '@/domain/fieldLabels'
 import {
   actionText,
@@ -76,6 +77,17 @@ const groups = computed(() => {
     .map(([groupId, g]) => ({ groupId, ...g }))
     .sort((a, b) => a.segNo - b.segNo)
 })
+
+/**
+ * 284 段同步项一次性全建出来，切进这一页要按住主线程好几秒。
+ * 只切渲染条数：统计、筛选、自动对齐仍读全量 groups/items。
+ */
+const {
+  items: shownGroups,
+  more: moreGroups,
+  showAll: showAllGroups,
+  onScroll: onGroupsScroll
+} = useIncrementalList(groups, 24)
 
 const manualCount = computed(() => stats.value.manual)
 const autoCount = computed(() => stats.value.total - stats.value.manual)
@@ -407,7 +419,7 @@ async function generateStaleEmpty() {
 </script>
 
 <template>
-  <div class="sync-page">
+  <div class="sync-page" @scroll.passive="onGroupsScroll">
     <!-- 页头：只留数量与动作。段数、字段数这些细节在列表里都能看到 -->
     <div class="sy-head">
       <span class="sy-title">同步</span>
@@ -464,7 +476,7 @@ async function generateStaleEmpty() {
       </div>
 
       <template v-else>
-        <section v-for="g in groups" :key="g.groupId" class="seg">
+        <section v-for="g in shownGroups" :key="g.groupId" class="seg">
           <header class="seg-h">
             <span class="seg-no">{{ segLabel(g.segNo) }}</span>
             <span class="seg-count">{{ g.items.length }} 项</span>
@@ -558,6 +570,17 @@ async function generateStaleEmpty() {
           />
         </p>
       </template>
+
+      <!-- 按需铺开：滚到底自动续；通读 / Ctrl+F 时可一次铺完 -->
+      <div
+        v-if="moreGroups"
+        style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 0 8px"
+      >
+        <span class="muted" style="font-size: 12.5px">
+          已显示 {{ shownGroups.length }} / {{ groups.length }} 段（滚到底自动续）
+        </span>
+        <n-button size="tiny" quaternary @click="showAllGroups">全部展开</n-button>
+      </div>
     </div>
 
     <!-- 同步页只改段字段，且补丁自带 lang：写中文还是英文由每条意见自己说 -->
