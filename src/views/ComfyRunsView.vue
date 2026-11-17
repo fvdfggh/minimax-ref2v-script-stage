@@ -18,7 +18,7 @@ import { useStorageStore } from '@/stores/storage'
 import RunOutputs from '@/components/run/RunOutputs.vue'
 import ServerFleet from '@/components/run/ServerFleet.vue'
 import { detailText, durationLabel, isActiveStatus, percentOf, statusOf } from '@/domain/runStatus'
-import type { RunJob } from '@/domain/runJob'
+import { isTemplateJob, type RunJob } from '@/domain/runJob'
 
 const run = useRunStore()
 const storage = useStorageStore()
@@ -132,6 +132,9 @@ function openEpisode(job: RunJob) {
             <span class="jv-name" :title="job.episodeName || job.episodeId">{{
               job.episodeName || job.episodeId || '未命名'
             }}</span>
+            <span v-if="isTemplateJob(job)" class="jv-tpl" title="镜头模板试拍 / 批量生成的任务，不绑任何一集的缓存">
+              模板
+            </span>
             <span class="jv-state mono">{{ statusOf(job).text }}</span>
           </div>
           <div class="jv-row-l2">
@@ -152,7 +155,12 @@ function openEpisode(job: RunJob) {
         <template v-if="selected">
           <div class="jv-detail-head">
             <div>
-              <div class="jv-detail-title">{{ selected.episodeName || selected.episodeId || '未命名' }}</div>
+              <div class="jv-detail-title">
+                {{ selected.episodeName || selected.episodeId || '未命名' }}
+                <span v-if="isTemplateJob(selected)" class="jv-tpl" title="镜头模板试拍 / 批量生成的任务，不绑任何一集的缓存">
+                  模板
+                </span>
+              </div>
               <div class="muted mono">{{ selected.id }}</div>
             </div>
             <span class="tag-chip">{{ statusOf(selected).text }}</span>
@@ -306,6 +314,17 @@ function openEpisode(job: RunJob) {
   font-size: 11px;
   color: var(--muted);
   flex: 0 0 auto;
+}
+/* 「模板」徽标：镜头模板试拍 / 批量生成的任务，和正片分堆认。
+   用暖色软底，不抢状态灯（运行中/完成）的注意力，但一眼能扫到。 */
+.jv-tpl {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  line-height: 16px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--warn-soft);
+  color: var(--warn-ink);
 }
 .jv-bar {
   height: 3px;

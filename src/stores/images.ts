@@ -659,6 +659,37 @@ export const useImageStore = defineStore('images', () => {
   }
 
   /**
+   * 素材 id → 「能当参考图的一条」。
+   *
+   * 重开编辑时要按上一次勾的那几张还原，而它们常常不在**这一次**的候选里
+   * （上次是从图库补挑的、或者是另一组的组头），只有 id 也得能变回带缩略图的一张。
+   * 找不到（素材已删）就返回 null —— 少一张参考图好过整个弹窗打不开。
+   */
+  function refCandidateOf(assetId: ID): RefCandidate | null {
+    const asset = registry.assets.find((a) => a.id === assetId)
+    if (!asset) return null
+    if (asset.media === 'audio' || asset.media === 'video') return null
+    const ent = asset.refId ? registry.entityById.get(asset.refId) : undefined
+    const kind: RefCandidate['kind'] =
+      asset.kind === 'plate' ? 'plate' : asset.kind === 'scene' ? 'scene' : 'subject'
+    const label =
+      kind === 'plate'
+        ? '场景总图'
+        : kind === 'scene'
+          ? asset.label || '场景图'
+          : ent
+            ? ent.name
+            : asset.label || asset.fileName
+    return {
+      key: asset.id,
+      label,
+      kind,
+      ref: { projectId: asset.projectId, fileName: asset.fileName },
+      url: registry.assetUrl(asset)
+    }
+  }
+
+  /**
    * 按场景总图编辑这一镜的提示词（没有总图时返回空串，调用方退回文生图）。
    *
    * action 给 AI 排布的行用：模型对画面的描述比字段更具体，把它接在
@@ -1090,6 +1121,7 @@ export const useImageStore = defineStore('images', () => {
     batchTotal,
     /* 参考图（按主体图片编辑） */
     refCandidatesFor,
+    refCandidateOf,
     defaultRefsFor,
     /* 场景总图 → 按图编辑各镜 */
     plateEditPromptFor,

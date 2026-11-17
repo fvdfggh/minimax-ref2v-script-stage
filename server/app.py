@@ -32,6 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from store import COLLECTIONS, Workspace, WorkspaceError  # noqa: E402
 import auth as auth_service  # noqa: E402
 import hubwatch  # noqa: E402
+import medialib  # noqa: E402
+import preview  # noqa: E402
 import products  # noqa: E402
 import runwatch  # noqa: E402
 import sheet as sheet_service  # noqa: E402
@@ -447,6 +449,37 @@ def clip_key(raw: str) -> str:
 
 def clip_filename(key: str) -> str:
     return f"clip_{clip_key(key)}.mp4"
+
+
+# --------------------------- 模板试拍留档 ---------------------------
+
+#: 试次 id → 磁盘文件名。id 本来就只有 `tr_` + 时间戳 + 随机尾，这里仍然过一遍：
+#: 前端传什么都不能决定磁盘路径。
+_TPL_TRIAL_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def template_clip_name(trial_id: str) -> str:
+    safe = _TPL_TRIAL_RE.sub("-", str(trial_id or "")).strip("-")[:72]
+    return f"tpl_{safe or 'trial'}.mp4"
+
+
+def looks_like_mp4(path: Path) -> bool:
+    """粗检它到底是不是一段视频。
+
+    为什么要这一步：`/minimax/director_opt/segment_clip` 在片段还没出、或者
+    节点报错时，可能回一个 200 的 JSON 错误体。不校验的话，这份 JSON 会被
+    当成 mp4 存进 `templates/clips/`，试次从此指着一个永远播不了的文件 ——
+    而界面上「已收进剧本台」的标记还是绿的。宁可当次报失败，下轮再收。
+    """
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    if len(head) < 12:
+        return False
+    # ISO BMFF：前 4 字节是 box 长度，紧跟 `ftyp`（少数片段是 `moov` / `free`）
+    return head[4:8] in (b"ftyp", b"moov", b"free", b"mdat")
 
 
 def download_comfy_media(url: str, target: Path) -> int:
@@ -1026,6 +1059,11 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
     if parts == ["providers"]:
         return 200, ws.get_providers()
 
+    if parts == ["media"]:
+        # 播放缓存（剧本台自己存的视频）的占用情况。给设置页显示一句
+        # "媒资 X 份 / Y GB"，也方便用户看清楚磁盘被谁占着。
+        return 200, medialib.stats()
+
     if len(parts) == 2 and parts[0] == "kv":
         found, value = ws.get_kv(unquote(parts[1]))
         return 200, {"found": found, "value": value}
@@ -1131,6 +1169,58 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
     if parts == ["hub", "watch"]:
         return 200, _hub_queue().status()
 
+    # ---- 模板资产：测试班子的参考图、试拍产物 ----
+    #
+    # 挂在 /templates 下而不是某个项目里：镜头模板跨集复用，班子不能随着
+    # 某一集被删而消失。图片（参考图 / 首帧 / 白模抽帧）直接收字节。
+    #
+    # 试拍产物另有「留档」一条：视频不在前端转 base64 传，由后端从 ComfyUI
+    # 流式收一份到 `<数据目录>/templates/clips/`，试次只记**本地文件名**。
+    # 存坐标不行 —— 那段缓存归 ComfyUI 管，清一次缓存、换一版工作流、
+    # 换台机器打开，试次就只剩一个 404。试次是实验记录，它指向的东西要能
+    # 长期躺着。
+    if parts == ["templates", "assets"]:
+        return 200, {"files": ws.list_template_assets()}
+
+    if len(parts) == 3 and parts[:2] == ["templates", "assets"]:
+        path = ws.template_asset_path(unquote(parts[2]))
+        if not path.is_file():
+            raise ApiError(404, "模板资产不存在")
+        # 预演录像（白模自己演的那一段）也落在这个目录里。视频要走 __media__：
+        # 只有它支持 Range，`<video>` 才拖得动进度、不用等整段下完才出第一帧。
+        if path.suffix.lower() in STORY_VIDEO_EXTS:
+            return 200, {"__media__": str(path)}
+        return 200, {"__file__": str(path)}
+
+    if parts == ["templates", "clips"]:
+        return 200, {"files": ws.list_template_clips()}
+
+    if len(parts) == 3 and parts[:2] == ["templates", "clips"]:
+        name = unquote(parts[2])
+        # 卡片预览：`<试次>.gif` 和 `<试次>.mp4` 是同一份片子的两个形态。
+        # 请求 .gif 就是「给我一张能动的小图」——第一次现压，之后直接复用；
+        # 片子本身不经过这里，整条 mp4 只在用户真要看全片时才会被下载。
+        if name.lower().endswith(".gif"):
+            src = ws.template_clip_path(f"{name[:-4]}.mp4")
+            if not src.is_file():
+                raise ApiError(404, "这份试拍产物还没收进剧本台")
+            try:
+                gif = preview.ensure_gif(src)
+            except preview.NoFFmpeg as exc:
+                raise ApiError(
+                    503,
+                    "压不出预览图：本机没找到 ffmpeg。装一份、或用 SCRIPTSTAGE_FFMPEG "
+                    "指到 ffmpeg.exe 之后刷新即可 —— 片子本身已经存好了，不缺东西。",
+                ) from exc
+            except preview.PreviewFailed as exc:
+                raise ApiError(502, f"压预览失败：{exc}") from exc
+            return 200, {"__media__": str(gif)}
+        path = ws.template_clip_path(name)
+        if not path.is_file():
+            raise ApiError(404, "这份试拍产物还没收进剧本台")
+        # 视频要支持 Range，`__file__` 会整份读进内存
+        return 200, {"__media__": str(path)}
+
     raise ApiError(404, f"未知路径：/{'/'.join(parts)}")
 
 
@@ -1183,6 +1273,105 @@ def route_put(parts: list[str], body: dict) -> tuple[int, Any]:
 
 def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
     ws = HOLDER.ws
+
+    if parts == ["templates", "assets"]:
+        filename = query.get("filename", [""])[0]
+        if not filename:
+            raise ApiError(400, "缺少 filename")
+        if not raw:
+            raise ApiError(400, "空文件")
+        name = ws.write_template_asset(filename, raw)
+        return 200, {"fileName": name}
+
+    # ---- 模板试拍留档：把这一段从 ComfyUI 收一份进剧本台 ----
+    #
+    # 与项目成片留档的差别只有「归属」：那边按项目键（seg01 / full），这边按
+    # 试次 id。相同的是三件事：
+    #   ① 覆盖语义：同一条试次重收就替换，不堆版本（每收一次几百 MB 会炸盘）；
+    #   ② 幂等：出处没变且本地文件还在就跳过，进页面重扫不会反复搬；
+    #   ③ 先写 `.part` 再改名，且收完检查真的是 mp4 才认账。
+    #
+    # 前端只给「这一段在哪」（段号 / 节点 / 工作流 / 运行台地址），不给文件名：
+    # 目录结构是 ComfyUI 的实现细节，让前端猜它，换一版节点就全错。
+    if parts == ["templates", "clips"]:
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(400, f"请求体不是合法 JSON：{exc}") from exc
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list) or not items:
+            raise ApiError(400, "缺少 items（要收的试拍产物）")
+        force = bool(body.get("force")) if isinstance(body, dict) else False
+
+        saved: list[dict] = []
+        failed: list[dict] = []
+        unchanged: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            trial_id = str(item.get("id") or "").strip()
+            if not trial_id:
+                failed.append({"key": "", "reason": "没有试次 id，收了也无处挂"})
+                continue
+            base = comfy_base(str(item.get("base") or ""))
+            ident = medialib.clip_ident(
+                base,
+                str(item.get("nodeId") or ""),
+                str(item.get("workflowName") or ""),
+                item.get("index") or 0,
+                str(item.get("variant") or "1st"),
+                str(item.get("episodeId") or ""),
+            )
+            name = template_clip_name(trial_id)
+            target = ws.templates_clips_dir() / name
+            meta_path = target.with_suffix(".json")
+
+            # 幂等：这条试次的出处没变、文件还在 → 不重搬
+            prev: dict = {}
+            if meta_path.is_file():
+                try:
+                    prev = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    prev = {}
+            if (
+                not force
+                and target.is_file()
+                and target.stat().st_size > 0
+                and isinstance(prev.get("source"), dict)
+                and prev["source"] == ident
+            ):
+                # 带上 id + 文件名：前端可能丢了 video 记的只是没写回去
+                unchanged.append({"id": trial_id, "fileName": name})
+                continue
+
+            url = medialib.clip_url(base, ident)
+            try:
+                size = download_comfy_media(url, target)
+                if not looks_like_mp4(target):
+                    target.unlink(missing_ok=True)
+                    failed.append({"id": trial_id, "key": name, "reason": "对方回的不是视频（片段可能还没出）"})
+                    continue
+            except urllib.error.HTTPError as exc:
+                failed.append({"id": trial_id, "key": name, "reason": f"ComfyUI 回 {exc.code}"})
+                continue
+            except ApiError as exc:
+                failed.append({"id": trial_id, "key": name, "reason": exc.message})
+                continue
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"id": trial_id, "key": name, "reason": f"{type(exc).__name__}: {exc}"})
+                continue
+
+            row = {"source": ident, "bytes": size, "at": int(time.time() * 1000)}
+            # 换了新片子，旧预览图立刻作废 —— 否则卡片上还是上一版的样子
+            target.with_suffix(".gif").unlink(missing_ok=True)
+            try:
+                meta_path.write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+            # 把试次 id 原样带回去：文件名经过清洗，前端反推不可靠
+            saved.append({"id": trial_id, "fileName": name, **row})
+
+        return 200, {"saved": saved, "failed": failed, "unchanged": unchanged}
 
     if len(parts) == 3 and parts[0] == "projects" and parts[2] == "assets":
         filename = query.get("filename", [""])[0]
@@ -1562,6 +1751,14 @@ def route_delete(parts: list[str], body: dict) -> tuple[int, Any]:
         ws.delete_asset(parts[1], unquote(parts[3]))
         return 200, {"ok": True}
 
+    if len(parts) == 3 and parts[:2] == ["templates", "assets"]:
+        ws.delete_template_asset(unquote(parts[2]))
+        return 200, {"ok": True}
+
+    if len(parts) == 3 and parts[:2] == ["templates", "clips"]:
+        ws.delete_template_clip(unquote(parts[2]))
+        return 200, {"ok": True}
+
     if len(parts) == 4 and parts[0] == "projects" and parts[2] == "clips":
         key = clip_key(unquote(parts[3]))
         ws.delete_asset(parts[1], clip_filename(key))
@@ -1579,6 +1776,10 @@ def route_delete(parts: list[str], body: dict) -> tuple[int, Any]:
     if len(parts) == 2 and parts[0] == "kv":
         ws.delete_kv(unquote(parts[1]))
         return 200, {"ok": True}
+
+    if parts == ["media"]:
+        # 清播放缓存。只删 `<数据目录>/media/`，项目数据、留档、素材一个不动。
+        return 200, {"ok": True, "removed": medialib.clear()}
 
     if len(parts) == 3 and parts[:2] == ["run", "jobs"]:
         # 只是把这条记录从列表里去掉 —— 不碰 ComfyUI，队列该跑还跑
@@ -1820,12 +2021,25 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "未知的鉴权接口")
 
     def _proxy_comfy_media(self, query: dict[str, list[str]]) -> None:
-        """把 ComfyUI 的 `/view`（整片/图片产物）流式转给浏览器。"""
+        """把 ComfyUI 的 `/view`（整片/图片产物）流式转给浏览器。
+
+        视频（整片）先看剧本台自己那份媒资库：收过一次之后，播的就是本地文件
+        —— ComfyUI 关掉、缓存被清都不影响预览，拖进度条也不用再跨进程。
+        图片不走缓存（数量大、单张小，现取更划算），仍按原来的转发。
+        """
         base = comfy_base(query.get("base", [""])[0])
+        filename = query.get("filename", [""])[0]
+        subfolder = query.get("subfolder", [""])[0]
+        type_ = query.get("type", [""])[0] or "output"
         qs = urlencode(
-            {k: query.get(k, [""])[0] for k in ("filename", "subfolder", "type") if query.get(k)}
+            {k: v for k, v in (("filename", filename), ("subfolder", subfolder), ("type", type_)) if v}
         )
-        self._stream_from_comfy(f"{base}/view?{qs}")
+        url = f"{base}/view?{qs}"
+        ext = Path(filename).suffix.lower()
+        if ext in STORY_VIDEO_EXTS:
+            self._serve_media("view", medialib.view_ident(base, filename, subfolder, type_), url, ext)
+            return
+        self._stream_from_comfy(url)
 
     def _proxy_comfy_clip(self, query: dict[str, list[str]]) -> None:
         """导演台的「段片段」转发（`/minimax/director_opt/segment_clip`）。
@@ -1834,18 +2048,46 @@ class Handler(BaseHTTPRequestHandler):
         直接判 `MEDIA_ERR_SRC_NOT_SUPPORTED`（ComfyUI 默认不带 CORS 头），
         地址栏单独打开却是好的 —— 表现为"链接能播、页面上是黑块"。整片产物
         早就走后端转发了，段片段也得走同一条路。
+
+        现在多一步：**段片段一律先落到剧本台自己的媒资库**（`medialib`），
+        播放读本地文件。渲染时后台已经预取过一遍（见 `products._sync`），
+        所以正常点开就是本地秒开；没预取到的，这一下现收一次，收不下来才
+        退回转发。
         """
         base = comfy_base(query.get("base", [""])[0])
-        qs = urlencode(
-            {
-                k: query.get(k, [""])[0]
-                for k in ("node_id", "workflow_name", "index", "variant", "episode_id")
-                if query.get(k)
-            }
+        ident = medialib.clip_ident(
+            base,
+            query.get("node_id", [""])[0],
+            query.get("workflow_name", [""])[0],
+            query.get("index", [""])[0],
+            query.get("variant", [""])[0] or "1st",
+            query.get("episode_id", [""])[0],
         )
-        self._stream_from_comfy(f"{base}/minimax/director_opt/segment_clip?{qs}")
+        self._serve_media("clip", ident, medialib.clip_url(base, ident), ".mp4")
 
-    def _stream_local(self, path: Path) -> None:
+    def _serve_media(self, kind: str, ident: dict[str, str], url: str, ext: str) -> None:
+        """先给剧本台自己那一份；收不下来才退回现取（播放不能因为缓存层变黑）。
+
+        段片段（几兆）等得起：本地没有就现收一份再播，之后全是本地秒播。
+        整片（几百兆）等不起：本地没有就先转发、后台慢慢收 —— 一页十来个
+        `<video preload="metadata">` 不能让浏览器为"看一眼"先下 2 GB。
+        """
+        eager = kind != "view"
+        try:
+            path = medialib.resolve(kind, ident, url, ext=ext, fetch=eager)
+        except Exception as exc:  # noqa: BLE001 —— 缓存层的任何问题都不该挡住播放
+            print(f"[media] 取本地片子失败（{kind}）：{type(exc).__name__}: {exc}")
+            path = None
+        if path is not None:
+            self._stream_local(path, source="media")
+            return
+        try:
+            medialib.warm(kind, ident, url, ext=ext)
+        except Exception:  # noqa: BLE001 —— 预取失败不影响这一帧
+            pass
+        self._stream_from_comfy(url)
+
+    def _stream_local(self, path: Path, *, source: str = "local") -> None:
         """把磁盘上的留档视频流给浏览器，支持 Range。
 
         和 `_stream_from_comfy` 是同一件事的两端：那边转发远端、这边读本地。
@@ -1891,6 +2133,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        # 这一份是谁给的：`media` = 剧本台自己的媒资库（`<数据目录>/media/`），
+        # `local` = 项目素材/留档。排障时一眼能看出"播的到底是不是本地的"。
+        self.send_header("X-Media-Source", source)
         self._cors()
         self.end_headers()
 
@@ -1955,6 +2200,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header(name, value)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "private, max-age=60")
+            # 退路：这一份是现从 ComfyUI 取的（媒资库没收到 / 不是视频），
+            # 不是剧本台自己存的那份。
+            self.send_header("X-Media-Source", "comfy")
             self._cors()
             self.end_headers()
             try:
@@ -2213,6 +2461,13 @@ def main(argv: list[str] | None = None) -> int:
     # 运行任务看守在这里起来：它自己连 ComfyUI 的 /ws、自己记账、自己回收产物。
     # 路径用 lambda 现取，因为数据目录可以在运行中被 /api/config 改走。
     watcher = runwatch.init(comfy_call, lambda: HOLDER.ws.root / "run-jobs.json")
+
+    # 播放缓存（剧本台自己存视频）：放数据目录下的 media/，收片走 download_comfy_media。
+    # 路径同样用 lambda 现取 —— 数据目录可以在运行中被 /api/config 改走。
+    medialib.configure(
+        lambda: HOLDER.ws.root / medialib.MEDIA_DIRNAME,
+        download_comfy_media,
+    )
 
     # 段产物台账：它自己盯住 runwatch 的任务表与每台 ComfyUI 的队列/历史，
     # 有变化才把分段结果同步一次到 segment-products.json。浏览器只读台账。

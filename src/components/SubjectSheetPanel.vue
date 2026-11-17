@@ -34,6 +34,7 @@ import { usePipelineStore } from '@/stores/pipeline'
 import { useHubStore } from '@/stores/hub'
 import { isHubActive, hubTargetFor } from '@/domain/hubJob'
 import type { HubBind } from '@/domain/hubJob'
+import type { GenPrevRun } from '@/domain/genMemory'
 import { uid, now } from '@/core/id'
 import {
   addGroup,
@@ -106,6 +107,20 @@ function urlOf(a: Asset | null | undefined, bustIt = false): string | null {
 
 const master = computed(() => registry.sheetAssetById(sheet.value.masterId))
 const masterUrl = computed(() => urlOf(master.value, true))
+
+/**
+ * 「上一次那一跑」的样子：这张图当时是按什么出来的（提示词 / 参考图 / 它自己）。
+ * 老素材上没有溯源就只给结果 —— 提示词那份由弹窗的本地记忆补。
+ */
+function prevOf(a: Asset | null | undefined): GenPrevRun | null {
+  if (!a) return null
+  return { prompt: a.genPrompt, refIds: a.refAssetIds, resultUrl: urlOf(a) }
+}
+
+/** 槽位标识：重出一张会换素材 id，但「哪个主体的哪个槽」没变 */
+function memKeyOf(slot: SheetSlot, groupId: ID | null, extra?: string | number): string {
+  return `sheet:${props.entity.id}:${slot}:${groupId ?? '-'}${extra === undefined ? '' : `:${extra}`}`
+}
 
 /** 旁白 / 画外音：只有音色要配，整块设定图组与拼接参考图都不适用 */
 const voiceOnly = computed(() => !!liveEntity.value.voiceOnly)
@@ -192,6 +207,13 @@ interface GenState {
   groupId: ID | null
   replacing: ID | null
   /**
+   * 这个槽位「上一次那一跑」的样子（提示词 / 参考图 / 结果）。
+   * 有旧图重出时按它的来处铺回来，而不是把模板重新拼一遍。
+   */
+  previous?: GenPrevRun | null
+  /** 槽位标识：重出一张会换素材 id，槽位没变 */
+  memoryKey?: string
+  /**
    * 这一跑要落回主体的哪个槽位。交给后台队列后，就算页面刷新 / 弹窗关掉，
    * 产物也会由队列直接写进 refSheet —— 不再只靠浏览器内存里那条等待。
    */
@@ -245,6 +267,8 @@ function regenMaster() {
     size: headGenSize.value,
     groupId: null,
     replacing: master.value?.id ?? null,
+    previous: prevOf(master.value),
+    memoryKey: memKeyOf('master', null),
     bind: slotBind('master', { replaceAssetId: master.value?.id })
   }
 }
@@ -274,6 +298,8 @@ function startHead(groupId: ID | null) {
       size: headGenSize.value,
       groupId: null,
       replacing: null,
+      previous: null,
+      memoryKey: memKeyOf('head', null),
       bind: slotBind('head', { variant })
     }
     return
@@ -302,6 +328,9 @@ function startHead(groupId: ID | null) {
     size: headGenSize.value,
     groupId,
     replacing: cur?.headId ?? null,
+    // 结果铺这一组现在的组头：它可能不是底图（底图优先用基模头）
+    previous: prevOf(curHead),
+    memoryKey: memKeyOf('head', groupId),
     bind: slotBind('head', { groupId, replaceAssetId: cur?.headId })
   }
 }
@@ -345,6 +374,9 @@ function openViewGen(groupId: ID, replacing?: Asset) {
     size: viewGenSize.value,
     groupId,
     replacing: replacing?.id ?? null,
+    // 三视图重出：结果就是被替换的那一张（底图是组头，两者不是同一张）
+    previous: prevOf(replacing),
+    memoryKey: memKeyOf('view', groupId, replacing ? g.views.indexOf(replacing) : 'new'),
     bind: slotBind('view', { groupId, replaceAssetId: replacing?.id })
   }
 }
@@ -359,26 +391,60 @@ function viewPromptOf(groupId: ID): string {
 }
 
 /**
- * 让 AI 现写一句三视图出图提示词（英文）。
- * 基于这个主体的长相 / 服装 + 当前组的造型变体生成，落进弹窗的提示词框。
+ * 让 AI 现写一句出图提示词（英文）。
+ *
+ * 三个槽位画的东西不同，口径也分开：基模头只写脸（不写服装），组头写成
+ * 「只改造型、别换脸」的编辑指令，三视图才写全身与整套衣服。
+ * 落到弹窗的提示词框，用户还能再手改。
  */
-async function aiWriteViewPrompt(brief: string): Promise<string> {
+async function aiWriteSheetPrompt(brief: string): Promise<string> {
   const e = liveEntity.value
   if (!e) throw new Error('主体不存在')
+  const slot = gen.value?.slot ?? 'view'
   const g = gen.value?.groupId ? findGroup(sheet.value, gen.value.groupId) : null
   return pipeline.writeSheetPrompt({
     name: (e.nameEn ?? '').trim() || e.name,
     look: e.textDesc,
     costume: e.costumeDesc,
-    variant: g?.variant,
-    requirement: brief.trim() || undefined
+    // 基模头没有组，也就没有造型变体；组头 / 三视图才沿着这一组走
+    variant: slot === 'master' ? undefined : g?.variant,
+    requirement: brief.trim() || undefined,
+    slot
   })
 }
 
-/** 当前弹窗是否要挂「AI 写」按钮：三视图 / 组头编辑场景 */
-const modalAiWrite = computed(
-  () => (gen.value?.slot === 'view' || gen.value?.slot === 'head' ? aiWriteViewPrompt : undefined)
+/** 当前弹窗是否要挂「AI 写」按钮：基模头 / 组头 / 三视图三种出图都该有 */
+const modalAiWrite = computed(() =>
+  gen.value?.slot === 'view' || gen.value?.slot === 'head' || gen.value?.slot === 'master'
+    ? aiWriteSheetPrompt
+    : undefined
 )
+
+/** 「AI 写」那一层的文案：说清楚这一步到底在画什么，预设也别跨槽位乱给 */
+const modalAiWriteTitle = computed(() => {
+  const slot = gen.value?.slot
+  if (slot === 'master') return '生成基模头提示词'
+  if (slot === 'head') return '生成组头提示词'
+  return '生成三视图提示词'
+})
+
+const modalAiWriteHint = computed(() => {
+  const slot = gen.value?.slot
+  if (slot === 'master') {
+    return '这一步只画一张脸（头肩像），不设计服装。可以给一句要求（年龄感、发型、肤色），让 AI 按这个主体现写。'
+  }
+  if (slot === 'head') {
+    return '组头是拿基模头当底图编辑的：给一句造型要求（发型 / 胡须 / 妆 / 头饰），AI 只改头、不换脸。'
+  }
+  return '描述要重绘 / 重出的画面，或给一句要求让 AI 现写。'
+})
+
+const modalAiWritePresets = computed(() => {
+  const slot = gen.value?.slot
+  if (slot === 'master') return ['更年轻一点', '换个发型', '五官更硬朗']
+  if (slot === 'head') return ['换发型', '加胡须', '加一道疤']
+  return ['更暗一点', '加个标志性细节', '统一服装风格']
+})
 
 /**
  * 对已有三视图"改提示词重出"：打开弹窗预填当前提示词，
@@ -418,6 +484,8 @@ function startHeadEdit(groupId: ID) {
     size: headGenSize.value,
     groupId,
     replacing: g.head.id,
+    previous: prevOf(g.head),
+    memoryKey: memKeyOf('head', groupId),
     bind: slotBind('head', { groupId, replaceAssetId: g.head.id })
   }
 }
@@ -1712,7 +1780,12 @@ async function playCandidate(c: VoiceCandidate) {
       :hide-size-selector="true"
       :refs="gen.refs"
       :default-picked="gen.defaultPicked"
+      :previous="gen.previous ?? null"
+      :memory-key="gen.memoryKey"
       :ai-write="modalAiWrite"
+      :ai-write-title="modalAiWriteTitle"
+      :ai-write-hint="modalAiWriteHint"
+      :ai-write-presets="modalAiWritePresets"
       :task-bind="gen.bind"
       :task-label="gen.title"
       @done="onDone"

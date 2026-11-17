@@ -70,6 +70,7 @@ import type { Asset, Entity, FieldSchema, FieldSideBy, ID, ProjectSettings } fro
 import type { SegmentView } from '@/stores/assembly'
 import InfoTip from '@/components/common/InfoTip.vue'
 import AiWrite from '@/components/common/AiWrite.vue'
+import RunConfigDialog from '@/components/run/RunConfigDialog.vue'
 import NodeDialog from '@/components/workflow/NodeDialog.vue'
 import type { NodeSpec } from '@/domain/workflow'
 
@@ -84,6 +85,10 @@ const beats = useBeatStore()
 const registry = useRegistryStore()
 const assembly = useAssemblyStore()
 const pipeline = usePipelineStore()
+
+/** 运行配置通用弹窗（选 / 改 / 存三件事一个入口），从「统一运行参数」通栏打开 */
+const showRunConfig = ref(false)
+
 const provider = useProviderStore()
 const gate = useGateStore()
 const busy = useBusyStore()
@@ -490,14 +495,23 @@ async function changeAlignToNext(i: number, value: boolean) {
 }
 
 /**
- * 英文终稿已经就绪的段数（英文侧有任意内容就算翻过）。
+ * 英文终稿已经就绪的段数。
  *
- * 跑片提交的是英文（见 `domain/packInput` 的 promptFields），所以"还差几段"
- * 是交付页最该盯的数字 —— 缺的那几段会静默回退中文，跑出来和预期不一样。
+ * 判的是**模型字段**（summary / overall_soundscape / non_diegetic_music）翻完了没有 ——
+ * 派生字段（主体定义 / 留人分析 / 详细描述）永远由引擎按词条重拼，英文侧一定有内容，
+ * 拿它们当"翻过了"的证据，等于每一段都显示已完成，这个数字就没意义了。
  */
-const enReadyCount = computed(
-  () => views.value.filter((v) => Object.values(v.fieldsEn ?? {}).some((x) => (x ?? '').trim())).length
-)
+const enReadyCount = computed(() => {
+  const llmKeys = project.fieldSchema.filter((f) => f.source === 'llm').map((f) => f.key)
+  if (!llmKeys.length) return 0
+  return views.value.filter((v) => {
+    const en = v.fieldsEn ?? {}
+    // 这段本来就没中文底稿的字段不算缺口：③ 还没写，不是本地化漏了
+    const targets = llmKeys.filter((k) => (v.fields[k] ?? '').trim())
+    if (!targets.length) return false
+    return targets.every((k) => (en[k] ?? '').trim())
+  }).length
+})
 
 /** 模型字段基于旧内容生成、现在已不可信的段数 */
 const staleCount = computed(() => views.value.filter((v) => v.stale).length)
@@ -548,12 +562,17 @@ const unboundCount = computed(() => list.value.filter((b) => !isComposable(b)).l
  *
  * 只看英文侧，不看"当前工作语言是哪边"——双栏之后英文侧一直在屏上，
  * 它脏没脏跟语言开关无关；而中文侧本来就该是中文，不算问题。
+ *
+ * 只查模型字段：派生字段里的中文只有一个来源 —— 某个主体的英文词条没补，
+ * 拼出来的那一行退回中文。那种情况按**主体**报一次就够了（见 rules 的
+ * lang:glossary-missing），按段报就是几百条同样的噪音。
  */
 const cjkFields = computed(() => {
   const out: string[] = []
   for (const v of views.value) {
     const en = v.fieldsEn ?? {}
     for (const f of project.fieldSchema) {
+      if (f.source !== 'llm') continue
       if (hasCjkOutsideD(en[f.key])) out.push(`${f.key}@${v.group.id}`)
     }
   }
@@ -1941,6 +1960,10 @@ function moveSchema(idx: number, dir: -1 | 1) {
           <n-button size="tiny" @click="openSaveTemplate">另存为模板</n-button>
         </span>
         <span class="tag-chip pipe-chip" :class="{ ok: pipeReady }">{{ pipeSummary }}</span>
+        <!-- 选哪套 / 换一套 / 新建 / 改地址都在这里；展开区只管字段 -->
+        <n-button size="tiny" @click.stop="showRunConfig = true">
+          {{ runCfg ? `配置：${runCfg.name}` : '选择运行配置' }}
+        </n-button>
         <span class="muted pipe-hint">本集所有段共用一套 · 改完立即写回运行配置</span>
         <span class="pipe-toggle"></span>
       </summary>
@@ -3795,6 +3818,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
       :hint="previewHint"
       :prompt="previewAsset?.genPrompt ?? ''"
     />
+
+    <!-- 运行配置通用弹窗：选一套 / 改参数 / 保存，从「统一运行参数」通栏打开 -->
+    <RunConfigDialog v-model:show="showRunConfig" :default-id="runCfg?.id ?? null" />
   </div>
 </template>
 

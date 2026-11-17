@@ -21,6 +21,53 @@ export interface ComfyResult<T = unknown> {
   contentType: string
 }
 
+/* ---------------------------- 连不上时的熔断 ---------------------------- */
+
+/**
+ * 为什么需要熔断（这不是优化，是防「页面卡死」）。
+ *
+ * ComfyUI 没起 / 地址不可达时，一次转发要么立刻 502，要么在对面的连接超时里
+ * 挂 6 秒。功能上各自都有 catch，看起来"不影响"；但浏览器对**同一个 origin
+ * 只有 6 条并发连接**（这里全走 :8787），而页面上的探测点不止一个：服务清单
+ * 两台机器 = 4 条，交付页探三路状态 = 4 条，选卡的「重新读取」又来 2 条。
+ * 死机器不会立刻给结论，这 6 条连接就被占着 —— 之后所有 /api（包括普通的
+ * 项目列表、素材图）全部排队，用户看到的就是「没连上，页面直接卡死」。
+ *
+ * 所以：一次失败之后，这 10 秒内不再往那台打。真实探活（用户点「探活」、
+ * 服务清单自动探测）走 `force`，绕过熔断 —— 否则机器恢复了也永远探不出来。
+ */
+const BREAK_MS = 10_000
+const downUntil = new Map<string, number>()
+
+function breakerKey(base: string): string {
+  return (base || '').trim().replace(/\/+$/, '').toLowerCase()
+}
+
+/** 这台还在熔断窗口里吗（给 UI 判断要不要显示「连不上」用） */
+export function comfyBreakerOpen(base: string): boolean {
+  const key = breakerKey(base)
+  if (!key) return false
+  const until = downUntil.get(key) ?? 0
+  return Date.now() < until
+}
+
+/** 熔断还要多久（毫秒），0 表示没熔断 */
+export function comfyBreakerLeftMs(base: string): number {
+  const key = breakerKey(base)
+  if (!key) return 0
+  return Math.max(0, (downUntil.get(key) ?? 0) - Date.now())
+}
+
+function markDown(base: string): void {
+  const key = breakerKey(base)
+  if (key) downUntil.set(key, Date.now() + BREAK_MS)
+}
+
+function markUp(base: string): void {
+  const key = breakerKey(base)
+  if (key) downUntil.delete(key)
+}
+
 /** 后端 /api/comfy/proxy 的返回体 */
 interface ProxyResponse {
   status: number
@@ -90,18 +137,38 @@ export function proxyFrontTimeoutMs(timeoutSec?: number): number {
 }
 
 /** 通用转发：`proxy('http://127.0.0.1:8188', 'GET', '/system_stats')` */
-export function comfyProxy<T = unknown>(
+export async function comfyProxy<T = unknown>(
   base: string,
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
-  timeoutSec?: number
+  timeoutSec?: number,
+  opts: { force?: boolean } = {}
 ): Promise<ComfyResult<T>> {
-  return post<T>(
-    'comfy/proxy',
-    { base, method, path, body, timeout: timeoutSec },
-    proxyFrontTimeoutMs(timeoutSec)
-  )
+  /*
+   * 熔断窗口内直接给结论，不发请求 —— 见文件顶部 `BREAK_MS` 的注释：
+   * 死机器上每多挂一条请求，就多占一格浏览器的并发连接，最后整页都在排队。
+   * `force` 只给「用户点探活 / 服务清单自动探测」用。
+   */
+  const left = comfyBreakerLeftMs(base)
+  if (!opts.force && left > 0) {
+    throw new Error(
+      `连不上 ComfyUI（${base}）：刚才那次没通，${Math.ceil(left / 1000)} 秒后再试`
+    )
+  }
+  try {
+    const res = await post<T>(
+      'comfy/proxy',
+      { base, method, path, body, timeout: timeoutSec },
+      proxyFrontTimeoutMs(timeoutSec)
+    )
+    // 对面真的答了（哪怕是 500）就算活着：熔断只针对"根本没连上"
+    markUp(base)
+    return res
+  } catch (err) {
+    markDown(base)
+    throw err
+  }
 }
 
 export interface ComfyStats {
@@ -120,7 +187,11 @@ export async function comfyPing(base: string): Promise<{
   detail: string
 }> {
   try {
-    const res = await comfyProxy<ComfyStats>(base, 'GET', '/system_stats', undefined, 6)
+    // force：探活就是"现在到底通不通"，熔断窗口里也必须真打一次，
+    // 否则机器恢复了界面还停在「连不上」，只能等窗口过期
+    const res = await comfyProxy<ComfyStats>(base, 'GET', '/system_stats', undefined, 6, {
+      force: true
+    })
     if (!res.ok) return { ok: false, stats: null, detail: `ComfyUI 返回 HTTP ${res.status}` }
     return { ok: true, stats: res.json ?? null, detail: '' }
   } catch (err) {

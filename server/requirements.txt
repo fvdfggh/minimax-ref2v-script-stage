@@ -6,3 +6,9 @@
 #
 # 安装：  python -m pip install -r server/requirements.txt
 pillow>=10
+
+# 另有一件不是 pip 的事：试次卡上的动图预览，靠本机的 ffmpeg 把留档 mp4 压成
+# 一张 320 宽的 gif（见 server/preview.py）。找不到 ffmpeg 时不影响其它功能 ——
+# 卡片退回静帧封面，点开提示「预览压不出来」并给出「看原片」。
+# 指定路径：  set SCRIPTSTAGE_FFMPEG=D:\ffmpeg\bin\ffmpeg.exe
+# （ComfyUI 便携包自带的那个会被自动找到，不用配。）

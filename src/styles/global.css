@@ -1462,3 +1462,32 @@ button:focus-visible,
   font-size: var(--fs-xs);
   color: var(--muted);
 }
+
+/* ---------- 运行参数浮层（模板试拍台 / 批次看板共用） ---------- *
+ * 里面装的是 `RunParamForm`：一套运行配置的字段。
+ * 浮层自己滚 —— 参数有二十多项，撑高会被顶出屏幕，反而点不到。
+ */
+.pfp {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pfp-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pfp-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pfp-note {
+  font-size: 10.5px;
+  color: var(--muted-3);
+}
+.pfp-body {
+  max-height: min(62vh, 520px);
+  overflow-y: auto;
+  padding-right: 2px;
+}

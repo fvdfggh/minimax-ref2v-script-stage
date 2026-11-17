@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import medialib  # noqa: E402 - 同目录平铺模块，见 app.py 的 sys.path 设置
 from store import _atomic_write_json
 
 HttpCall = Callable[..., tuple[int, str, bytes]]
@@ -37,6 +38,11 @@ SYNC_TIMEOUT = 240.0
 #: 台账里最多留几份缓存目录（按最近同步时间淘汰）
 MAX_SCOPES = 80
 STATE_VERSION = 1
+
+#: 每轮同步最多**新排**几条片子给媒资库预取。整集 284 段 × 两遍 = 568 条，
+#: 每 4 秒排 12 条 ≈ 两分钟铺满 —— 边渲染边铺，和"一次把 1 GB 全搬一遍"是
+#: 两件事。已经收过的不会再排（`warm` 幂等），所以这个数只影响"多久铺满"。
+PREFETCH_PER_SYNC = 12
 
 STATUS_PATH = "/minimax/director_opt/segment_export_status"
 SAMPLE_PATH = "/minimax/director_opt/second_sample_status"
@@ -58,18 +64,32 @@ def _json(payload: bytes) -> Any:
     return json.loads(payload.decode("utf-8", "replace") or "{}")
 
 
-def _pass(row: dict[str, Any]) -> dict[str, bool]:
-    """节点那一行里前端需要的四个布尔，字段名对齐 SegmentExportRow。"""
+def _pass(row: dict[str, Any]) -> dict[str, Any]:
+    """节点那一行里前端需要的几个布尔，字段名对齐 SegmentExportRow。
+
+    ``clipSize`` / ``clipMtime`` 是这一份片段的身份（导演台的目录快照里现成的，
+    多透两个字段不多花一次 syscall）。剧本台拿它跟自己存的那份比 —— "重渲染
+    过没有"这件事因此由台账回答，播放时不必再回头问节点一句。
+    """
     return {
         "hasClip": bool(row.get("hasClip")),
         "hasFrames": bool(row.get("hasFrames")),
         "hasLatent": bool(row.get("hasLatent")),
         "stale": bool(row.get("stale")),
+        "clipSize": int(row.get("clipSize") or 0),
+        "clipMtime": int(row.get("clipMtime") or 0),
     }
 
 
-def _empty_pass() -> dict[str, bool]:
-    return {"hasClip": False, "hasFrames": False, "hasLatent": False, "stale": False}
+def _empty_pass() -> dict[str, Any]:
+    return {
+        "hasClip": False,
+        "hasFrames": False,
+        "hasLatent": False,
+        "stale": False,
+        "clipSize": 0,
+        "clipMtime": 0,
+    }
 
 
 def _has_anything(rows: list[dict[str, Any]]) -> bool:
@@ -618,6 +638,57 @@ class ProductsHub:
         if changed:
             scope["revision"] = int(scope.get("revision") or 0) + 1
             scope["changedAt"] = scope["syncedAt"]
+        # 预取每轮都问一遍，不只在新片出现时：整集几百段，一次同步排不完，
+        # 且收失败的那些要靠下一轮补。`warm` 幂等 —— 本地有、签名又没变，
+        # 一次 ``is_file`` 就返回，问几百段的代价是几十毫秒的后台线程时间。
+        self._warm_media(used, scope, first_rows, second_rows)
+
+    def _warm_media(
+        self,
+        base: str,
+        scope: dict[str, Any],
+        first_rows: list[dict[str, Any]],
+        second_rows: list[dict[str, Any]],
+    ) -> None:
+        """把这一集已经出片的段排进媒资库（后台单线程收，不和渲染抢）。
+
+        每轮同步都走一遍，但绝大多数段的快路只是一次 ``is_file``：真正决定
+        "要不要再收一份"的是**签名**（``clipSize`` / ``clipMtime``，导演台的
+        目录快照里现成的）。签名变了 = 这一段重渲染过 ⇒ 重收；没变 ⇒ 一份都
+        不动。播放路径因此完全不必自己判断新旧（它手上没有台账）。
+        """
+        node_id = str(scope.get("nodeId") or "")
+        if not node_id or not base:
+            return
+        workflow = str(scope.get("workflowName") or "")
+        episode = str(scope.get("episodeId") or "")
+        budget = PREFETCH_PER_SYNC
+        for rows, variant in ((first_rows, "1st"), (second_rows, "2nd")):
+            for row in rows:
+                if budget <= 0:
+                    return
+                if not row.get("hasClip"):
+                    continue
+                try:
+                    index = int(row.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                ident = medialib.clip_ident(base, node_id, workflow, index, variant, episode)
+                sig = {
+                    "size": int(row.get("clipSize") or 0),
+                    "mtime": int(row.get("clipMtime") or 0),
+                }
+                try:
+                    if medialib.warm(
+                        "clip",
+                        ident,
+                        medialib.clip_url(base, ident),
+                        ext=".mp4",
+                        src=sig if sig["size"] > 0 else None,
+                    ):
+                        budget -= 1
+                except Exception:  # noqa: BLE001 —— 预取是锦上添花，不能拖垮同步
+                    return
 
 
 # ------------------------------ 单例接线 ------------------------------

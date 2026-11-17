@@ -487,6 +487,16 @@ const genTaskBind = computed<HubBind | null>(() =>
   genTarget.value ? { one: { to: 'entityImage', entityId: genTarget.value.id } } : null
 )
 
+/**
+ * 「上一次那一跑」的样子：重出参考图时，提示词 / 参考图 / 结果都按现在这张
+ * 图的来处铺回来（素材上记着 genPrompt 与 refAssetIds）。
+ */
+const genPrev = computed(() => {
+  const a = curAsset.value
+  if (!a) return null
+  return { prompt: a.genPrompt, refIds: a.refAssetIds, resultUrl: curImageUrl.value }
+})
+
 async function onGenerated(blob: Blob, _prompt?: string, _refs?: ID[], queued = false) {
   const e = genTarget.value
   genTarget.value = null
@@ -2233,6 +2243,8 @@ const usageOfCur = computed(() => {
       title="主体参考图"
       :default-prompt="images.subjectPrompt(genTarget)"
       :base-image-url="curImageUrl"
+      :previous="genPrev"
+      :memory-key="`entity:${genTarget.id}`"
       default-size="1280x720"
       :task-bind="genTaskBind"
       task-label="主体参考图"

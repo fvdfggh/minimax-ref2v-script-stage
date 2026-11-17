@@ -25,6 +25,7 @@ import {
 import { buildMannequin, buildAnimal, applyPose, setMannequinColor } from './mannequin';
 import { findPose } from './poses';
 import { handleWorldPosition, sampleMotionPath } from './pathCurve';
+import { clipCanvasSize, pickRecorderMime } from '@/core/refClip';
 
 /**
  * 元素快照。
@@ -55,6 +56,13 @@ function disposeActorLabel(object: THREE.Object3D): void {
 
 function attachActorLabel(object: THREE.Object3D, name: string, color: string, height: number): void {
   disposeActorLabel(object);
+  /*
+   * 空名字不挂标签。
+   *
+   * 群组里的"人群"是同一类元素，逐个挂「人群 8 / 人群 11」不但没信息，十几块黑底
+   * 标签还会把画面糊住（模板页的多人档就是十几个）。具名主体仍然照挂。
+   */
+  if (!name.trim()) return;
   const canvas = document.createElement('canvas');
   canvas.width = 512;
   canvas.height = 128;
@@ -124,6 +132,10 @@ export class DirectorEngine {
   private gizmoHelper: THREE.Object3D;
   private transformControlsVisible = true;
   private cameraHelpersVisible = false;
+  /** 视锥线（CameraHelper）单独一档：机位白模与轨迹要有，几十条黄线不要 */
+  private frustumVisible = true;
+  /** 注视点小球同样单独一档：摆走位时它常被当成穿模的异物 */
+  private targetMarkerVisible = true;
   private transformDragging = false;
   private transformDirty = false;
   private pointerDownWasTransform = false;
@@ -704,6 +716,17 @@ export class DirectorEngine {
     this.shotPath.computeLineDistances();
   }
 
+  /** 只隐藏视锥线，保留机位白模、注视点与运动轨迹（模板页要的正是这三样） */
+  setFrustumVisible(visible: boolean): void {
+    this.frustumVisible = visible;
+    this.shotCameraHelper.visible = visible && this.cameraHelpersVisible;
+  }
+
+  setShotTargetVisible(visible: boolean): void {
+    this.targetMarkerVisible = visible;
+    this.shotTargetMarker.visible = visible;
+  }
+
   setCameraHelpersVisible(visible: boolean): void {
     this.cameraHelpersVisible = visible;
     this.shotCameraBody.visible = visible;
@@ -789,8 +812,8 @@ export class DirectorEngine {
 
   private setShotHelpersVisible(visible: boolean, actorLabelsVisible = visible): void {
     this.shotCameraBody.visible = visible && this.cameraHelpersVisible;
-    this.shotCameraHelper.visible = visible && this.cameraHelpersVisible;
-    this.shotTargetMarker.visible = visible && this.cameraHelpersVisible;
+    this.shotCameraHelper.visible = visible && this.cameraHelpersVisible && this.frustumVisible;
+    this.shotTargetMarker.visible = visible && this.cameraHelpersVisible && this.targetMarkerVisible;
     this.shotPath.visible = visible && this.cameraHelpersVisible;
     this.actionPathGroup.visible = visible;
     for (const object of this.objects.values()) object.traverse((child) => { if (child.userData.isDirectorActorLabel) child.visible = actorLabelsVisible; });
@@ -898,7 +921,142 @@ export class DirectorEngine {
     }
   }
 
-  // ── 全景背景 ────────────────────────────────────────────────────────────────
+  // ── 录制（白模预演录像）────────────────────────────────────────────────────
+
+  /**
+   * 把这一镜按时间轴录成一段视频 —— 白模预演录像。
+   *
+   * 为什么不是「连拍几十张 PNG 再拼」：拼接要 ffmpeg，浏览器里没有；而且
+   * 抽帧是逐张 `toDataURL`，几十张就是几十 MB base64，传一遍比自己编码还慢。
+   * 这里只借浏览器的 MediaRecorder：一块离屏 canvas、一个独立 renderer，
+   * 每帧渲一次 `requestFrame` 就交出去了。
+   *
+   * 为什么是**实时**录：MediaRecorder 按墙钟给帧打时间戳，帧渲得再快，
+   * 同一秒里的几十张也会被压成一瞬间。所以按 `1/fps` 走，整段耗时 ≈ 时长
+   * （模板就 3–6 秒，能接受）；反过来，用户看到"录了多久"，就是这段视频多长。
+   *
+   * 为什么另开 renderer 而不是复用主画面那块：录制期间要固定成「成片视角」、
+   * 按输出尺寸渲染，而主画面是自由视角、尺寸跟着面板走。把主画面改小再改回来
+   * 会让用户眼前那块画面在几秒里变形闪烁 —— 自己渲一块最干净。
+   *
+   * 调用方负责摆姿态（`apply`）：时间轴在页面上，引擎只管"按给定时刻成像"。
+   */
+  async recordShotClip(options: {
+    aspect: AspectId;
+    /** 输出宽度，高度按画幅算；会取偶数（部分编码器要求） */
+    width?: number;
+    fps?: number;
+    /** 录多久：通常就是这一镜的时长 */
+    seconds: number;
+    /** 把姿态摆到 t 秒处 */
+    apply: (t: number) => void;
+    /** 已录到第几秒（给按钮上的进度用） */
+    onProgress?: (elapsedSec: number) => void;
+  }): Promise<{ blob: Blob; ext: 'mp4' | 'webm' }> {
+    if (typeof MediaRecorder === 'undefined' || typeof document === 'undefined') {
+      throw new Error('当前浏览器不支持 MediaRecorder，录不了白模预演（建议换 Chrome / Edge）');
+    }
+    const format = pickRecorderMime();
+    if (!format) throw new Error('当前浏览器没有可用的视频录制格式（建议换 Chrome / Edge）');
+
+    const fps = options.fps ?? 24;
+    const ratio = ASPECT_RATIOS[options.aspect];
+    const width = options.width ?? 960;
+    const [w, h] = clipCanvasSize(width, width / ratio, width);
+    const seconds = Math.max(0.5, options.seconds);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setPixelRatio(1);
+    renderer.setSize(w, h, false);
+
+    const gridWas = this.grid.visible;
+    const helperWas = this.gizmoHelper.visible;
+    const prevAspect = this.shotCamera.aspect;
+    const stream = canvas.captureStream(fps);
+    const chunks: BlobPart[] = [];
+    const recorder = new MediaRecorder(stream, {
+      mimeType: format.mime,
+      videoBitsPerSecond: 4_000_000,
+    });
+    const stopped = new Promise<Blob>((resolve, reject) => {
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size) chunks.push(e.data);
+      };
+      recorder.onstop = () => resolve(new Blob(chunks, { type: format.mime }));
+      recorder.onerror = () => reject(new Error('录制白模预演时出错'));
+    });
+
+    try {
+      /*
+       * 与截图同一条规矩：网格、gizmo、机位白模、人物标签都不进画面。
+       *
+       * 必须在**每一帧渲染前**再藏一次，不能只在开头藏一次：引擎自己那条
+       * rAF 循环每帧都会为了给成片小窗渲一帧而 `setShotHelpersVisible(false, true)`
+       * 再 `setShotHelpersVisible(true)` —— 它把机位白模和名字标签又打开了。
+       * 开头藏一次、后面直接渲染，录出来就是"镜头怼在机位灰盒子里"的画面，
+       * 顶上一个悬浮的名字标签（它的 depthTest 是 false，挡不住）。
+       */
+      this.shotCamera.aspect = ratio;
+      this.shotCamera.updateProjectionMatrix();
+
+      const shoot = (): void => {
+        this.grid.visible = false;
+        this.gizmoHelper.visible = false;
+        this.setShotHelpersVisible(false);
+        renderer.render(this.scene, this.shotCamera);
+      };
+
+      // 先把第 0 帧摆好再开录：否则开头那一瞬是上一处姿态
+      options.apply(0);
+      shoot();
+      recorder.start(120);
+
+      const t0 = performance.now();
+      const frames = Math.max(1, Math.round(seconds * fps));
+      for (let i = 1; i <= frames; i += 1) {
+        const t = Math.min(seconds, i / fps);
+        options.apply(t);
+        shoot();
+        options.onProgress?.(Math.min(seconds, (performance.now() - t0) / 1000));
+        // 实时节奏：按"第 i 帧应该在什么时刻"睡，别用固定 1/fps ——
+        // 渲染本身要几毫秒，固定睡会把整段越拖越长，视频就比镜长。
+        const wait = (i / fps) * 1000 - (performance.now() - t0);
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+      options.onProgress?.(seconds);
+      /*
+       * 收尾多按住最后一帧几格。
+       *
+       * MediaRecorder 的时间戳只认"真的采到的那几帧"：循环一结束就 stop，
+       * 最后一帧常常还没被打上时间戳，录出来的片长比镜长短一截，落点姿态
+       * 也跟着没了。留几格尾巴，让最后一帧稳稳进容器。
+       */
+      const tailFrames = 4;
+      for (let i = 0; i < tailFrames; i += 1) {
+        shoot();
+        await new Promise((resolve) => setTimeout(resolve, 1000 / fps));
+      }
+      recorder.stop();
+      const blob = await stopped;
+      if (!blob.size) throw new Error('没录到画面：浏览器可能不支持这种编码，换 Chrome / Edge 再试');
+      return { blob, ext: format.ext };
+    } finally {
+      if (recorder.state !== 'inactive') recorder.stop();
+      stream.getTracks().forEach((track) => track.stop());
+      renderer.dispose();
+      canvas.width = 0;
+      this.grid.visible = gridWas;
+      this.gizmoHelper.visible = helperWas;
+      this.setShotHelpersVisible(true);
+      this.shotCamera.aspect = prevAspect;
+      this.shotCamera.updateProjectionMatrix();
+    }
+  }
+
 
   setPanorama(imagePath: string | null): void {
     if (!imagePath) {

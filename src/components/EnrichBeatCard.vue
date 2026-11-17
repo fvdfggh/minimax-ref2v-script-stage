@@ -63,7 +63,16 @@ import {
   suggestPlacement
 } from '@/domain/references'
 import { AUTO_KINDS, isVoiceOnly } from '@/domain/types'
-import type { Asset, AssetActAs, Beat, Entity, ID, ProjectSettings, VoiceMode } from '@/domain/types'
+import type {
+  ApplyMode,
+  Asset,
+  AssetActAs,
+  Beat,
+  Entity,
+  ID,
+  ProjectSettings,
+  VoiceMode
+} from '@/domain/types'
 import {
   VOICE_MODES,
   VOICE_MODE_HINT,
@@ -85,10 +94,27 @@ import { keyframeDrift } from '@/domain/keyframeDrift'
 import { useImageStore } from '@/stores/images'
 import { useHubStore } from '@/stores/hub'
 import StrengthPopover from '@/components/common/StrengthPopover.vue'
-import CameraTemplatePicker from '@/components/common/CameraTemplatePicker.vue'
-import type { CameraTemplate } from '@/data/cameraTemplates'
-import ActionTemplatePicker from '@/components/common/ActionTemplatePicker.vue'
-import type { ActionTemplate } from '@/data/actionTemplates'
+import ShotTemplatePicker from '@/components/common/ShotTemplatePicker.vue'
+import { LANE_FIELD, LANE_LABEL, laneOf, type ShotTemplate, type TemplateLane } from '@/domain/shotTemplate'
+import { useShotTemplateStore } from '@/stores/shotTemplates'
+import { backendTemplateClipUrl } from '@/core/backend'
+import { langOf } from '@/domain/lang'
+import {
+  APPLY_LABEL,
+  TEMPLATE_VIDEO_STRENGTH,
+  VIDEO_LABEL_PREFIXES,
+  applyGateOf,
+  clipOfApply,
+  stripWhiteCaption,
+  trialOfApply,
+  useOf,
+  useStaleOf,
+  videoLabelOf,
+  videoRefNote,
+  whiteClipLabelOf,
+  whiteLabelOf,
+  whiteRefCaption
+} from '@/domain/templateApply'
 import PickTiles from '@/components/common/PickTiles.vue'
 import ImageGenModal from '@/components/ImageGenModal.vue'
 import SlotConfigDialog, { type SlotConfig } from '@/components/SlotConfigDialog.vue'
@@ -850,13 +876,45 @@ async function setSlotFrame(slot: Asset, v: number | null): Promise<void> {
  * 提示词取这一格自己写的那句；出完图草稿自己让位成真素材。
  */
 const kfList = computed(() => keyframesOf(registry.assets, b.value.id))
-const { genPlacement, genBaseUrl, genPrompt, genDefaultRefs, openGenForAsset, closeGen, genBind, onGenerated } =
-  useBeatKeyframeGen({
-    beatId: () => b.value.id,
-    keyframes: () => kfList.value,
-    lastFrame: () => Math.max(0, frames.value - 1),
-    onDone: () => emit('changed')
-  })
+const {
+  genPlacement,
+  genFrameIdx,
+  genAsset,
+  genBaseUrl,
+  genPrompt,
+  genDefaultRefs,
+  openGenForAsset,
+  closeGen,
+  genBind,
+  onGenerated
+} = useBeatKeyframeGen({
+  beatId: () => b.value.id,
+  keyframes: () => kfList.value,
+  lastFrame: () => Math.max(0, frames.value - 1),
+  onDone: () => emit('changed')
+})
+
+/**
+ * 「上一次那一跑」的样子：点开某一格的编辑时，提示词、参考图、结果都按
+ * 这条素材当时的样子铺回来 —— 而不是把模板重新拼一遍、结果区空着。
+ */
+const genPrev = computed(() => {
+  const a = genAsset.value
+  if (!a) return null
+  return {
+    // genPrompt 是真正发出去的那句（带 <imageN> 点名，弹窗会剥掉重拼）；
+    // 没有溯源的老素材退回它自己的正文，再没有就让弹窗用模板
+    prompt: a.genPrompt || (a.prompt ? images.materialPrompt(a) : undefined),
+    refIds: a.refAssetIds,
+    // 草稿本来就没图：铺一个 404 的地址只会在结果区显示一个破图标
+    resultUrl: a.draft ? null : registry.assetUrl(a)
+  }
+})
+
+/** 槽位标识：重出一张会换素材 id，但这一格（落点 + 帧位）没变 */
+const genMemoryKey = computed(() =>
+  genPlacement.value ? `keyframe:${b.value.id}:${genPlacement.value}:${genFrameIdx.value}` : ''
+)
 
 /** 占位格的显示文案：说清"等什么"，并带上配置的前半句，一眼知道写的是什么 */
 function slotTitle(a: Asset): string {
@@ -1319,31 +1377,223 @@ function touch() {
   timer = setTimeout(flush, 600)
 }
 
-/* -------------------- 两个模板库：摄像机管镜头，图片管动作 -------------------- */
-
-const showCameraTemplates = ref(false)
-const showActionTemplates = ref(false)
+/* ------------------- 镜头模板库：一个库，两条线，一个弹窗 ------------------- */
 
 /**
- * 选中的模板正文进镜头描述草稿，走同一套防抖落库（不直接写 store）。
- * 库里每条都是「只写景别 + 角度 + 运镜」的一句通用指令，不含具体人物、
- * 场景、动作或台词，所以填进去不需要再改，也不会覆盖这一段的剧情信息。
+ * 两颗图标开的是**同一个库、同一个弹窗**，只是默认停在不同那条线上：
+ * 摄像机 → 镜头线（运镜 / 景别 / 机位），图片 → 动作线（招式 / 攻防 / 特效）。
+ *
+ * 以前这里是两个独立弹窗、两份独立数据（`data/cameraTemplates` 与
+ * `data/actionTemplates`），同一句话在两处各存一份。现在数据只认模板库
+ * （`useShotTemplateStore`，与「镜头模板」台同一个库），这颗图标只是个入口。
  */
-function onPickCameraTemplate(t: CameraTemplate) {
-  dDirection.value = t.p
-  touch()
-  message.success(`已填入「${t.t}」，可继续编辑`, { duration: 2600 })
+const tplOpen = ref(false)
+const tplLane = ref<TemplateLane>('camera')
+/** 正在取产物的方式（取视频 / 取白模帧要下载几个文件，不是瞬时） */
+const tplApplying = ref<'' | ApplyMode>('')
+const templates = useShotTemplateStore()
+/*
+ * 卡片要靠库来解 `Beat.tpl.id` 是哪条模板。这里主动 load 一次：
+ * 只等弹窗打开才载入的话，胶囊上的模板名会先显示"已删除"再变回来 ——
+ * `load()` 是幂等的（内部认 loaded 标记），几十张卡各调一次也只读一遍。
+ */
+templates.load()
+
+function openTemplates(lane: TemplateLane) {
+  tplLane.value = lane
+  tplOpen.value = true
+}
+
+/** 后端产物（图片是完整 URL，视频是文件名）→ 一个能落库的 File */
+async function fetchAsFile(url: string, name: string, fallbackType: string): Promise<File> {
+  const resp = await fetch(url, { cache: 'no-store' })
+  if (!resp.ok) throw new Error(`取不到模板产物（HTTP ${resp.status}）：${name}`)
+  const blob = await resp.blob()
+  return new File([blob], name, { type: blob.type || fallbackType })
 }
 
 /**
- * 另一颗图标开的是**动作分镜库**，写的是画面里的人怎么动：招式、发力、
- * 接触、受击、收势。和镜头库是两份独立数据，互不覆盖 —— 一份填 direction，
- * 一份填 visualDesc，选中后都只是改本地草稿，由同一个 flush 落库。
+ * 记一笔「这一拍用了哪条模板、怎么用的」。
+ *
+ * 只记 id 与版本（`Beat.tpl`），不存正文：正文每次从库里现取，模板改完后
+ * 这里挂的不能是旧话。参考类方式的像素已经**复制**进素材库，所以这条记录
+ * 只是溯源 —— 模板以后再改，已落地的参考不会跟着变，界面靠 `ver` 提示过期。
  */
-function onPickActionTemplate(t: ActionTemplate) {
-  dVisual.value = t.p
-  touch()
-  message.success(`已填入「${t.t}」，可继续编辑`, { duration: 2600 })
+function markTemplateUsed(t: ShotTemplate, mode: ApplyMode, trialId?: ID) {
+  emit('patch', b.value.id, { tpl: useOf(t, mode, trialId) })
+  templates.markUsed(t.id)
+}
+
+/**
+ * 选用一条模板 —— 按**作用方式**分三条完全不同的路：
+ *
+ *   prompt —— 写进镜头 / 画面描述。落哪一栏由模板自己的 `lane` 决定，不由
+ *             点开它的那颗图标决定（从摄像机进来点了一条招式，那句话写的是
+ *             人身怎么动，塞进镜头栏就是错位的提示词）。
+ *   video  —— 把模板的**影像**当参考视频：`actAs: 'reference'` 让它只进
+ *             `refVideos`，不占时间轴、不抢帧位。影像有两种来源 —— 提示词模板
+ *             是试拍成片（AI 按这句跑出来的），白模模板是预演录像（灰模在台上
+ *             真走一遍）。两者都带灰底，所以提示里必须点明"场景仍需写实"。
+ *   white  —— 把白模首 / 中 / 尾帧当**参考图**：每张占一个 `<Picture N>`，
+ *             并且**同时**把编号写进正文。图进了槽、正文没点名，那张图
+ *             在成片里等于白给（打包时正文里的编号才是唯一凭据）。
+ *
+ * 参考类方式是**复制**不是链接：像素存进素材库，模板试次重跑、clips 被覆盖
+ * 都不会动到已经落地的这一拍。代价是模板后续改动不会自动同步，靠胶囊提示。
+ */
+async function onPickTemplate(t: ShotTemplate, mode: ApplyMode) {
+  const gate = applyGateOf(t, mode)
+  if (!gate.ok) {
+    // 按钮本来就该是禁用的；走到这儿说明状态刚变（产物被删 / 模板刚改）
+    message.warning(gate.reason, { duration: 4200 })
+    return
+  }
+
+  if (mode === 'prompt') {
+    const lane = laneOf(t)
+    if (LANE_FIELD[lane] === 'visualDesc') dVisual.value = t.line
+    else dDirection.value = t.line
+    touch()
+    markTemplateUsed(t, mode)
+    const where = LANE_FIELD[lane] === 'visualDesc' ? '画面描述' : '镜头描述'
+    message.success(`已把「${t.name}」填进${where} · ${LANE_LABEL[lane]}指令，可继续编辑`, {
+      duration: 2600
+    })
+    return
+  }
+
+  const trial = trialOfApply(t, mode)
+  const pid = project.currentId
+  if (!trial || !pid) return
+  if (tplApplying.value) return
+
+  tplApplying.value = mode
+  try {
+    if (mode === 'video') {
+      const clip = clipOfApply(trial)
+      if (!clip) throw new Error('这条模板没有可用的影像：回模板台出片或录一段再来')
+      /*
+       * 影像有两种形态，取法不同：预演录像在模板资产里（完整 URL，直接取），
+       * 试拍成片留档在 clips 里（只有文件名，得拼成产物地址）。扩展名跟着真实
+       * 文件走 —— 录出来可能是 webm，别一律写成 mp4，下游按后缀认容器。
+       */
+      const ext = (clip.ref.split('.').pop() ?? '').toLowerCase() === 'webm' ? 'webm' : 'mp4'
+      const file = await fetchAsFile(
+        clip.previs ? clip.ref : backendTemplateClipUrl(clip.ref),
+        `tpl_${t.id}.${ext}`,
+        `video/${ext}`
+      )
+      // 同一条模板重取：先摘掉上一次落的影像（成片 / 预演录像都算），别堆两段
+      await dropTemplateClips(t.name)
+      await registry.addBeatAsset(pid, b.value.id, file, {
+        kind: 'material',
+        media: 'video',
+        actAs: 'reference',
+        strength: TEMPLATE_VIDEO_STRENGTH,
+        label: clip.previs ? whiteClipLabelOf(t.name) : videoLabelOf(t.name)
+      })
+      message.success(videoRefNote(t, langOf(props.settings), clip.previs), { duration: 5600 })
+    } else {
+      const frames = trial.frames ?? []
+      const pics: Array<{ pictureN: number; frame: number }> = []
+      // 先删旧的再落新的：重取会重新分配 <Picture N>，留着旧的等于两套编号
+      await dropTemplateAssets(null, t.name)
+      for (const [i, url] of frames.entries()) {
+        const file = await fetchAsFile(url, `tpl_${t.id}_${i}.png`, 'image/png')
+        const asset = await registry.addBeatAsset(pid, b.value.id, file, {
+          kind: 'keyframe',
+          actAs: 'reference',
+          label: whiteLabelOf(t.name, i)
+        })
+        pics.push({ pictureN: asset.pictureN, frame: i })
+      }
+      const caption = whiteRefCaption(t, pics, langOf(props.settings))
+      if (caption) {
+        const kept = stripWhiteCaption(dVisual.value)
+        dVisual.value = [kept, caption].filter(Boolean).join('\n')
+        touch()
+      }
+      message.success(
+        `已放进 ${pics.length} 张白模参考图（${pics.map((p) => `<Picture ${p.pictureN}>`).join(' ')}），正文已点名`,
+        { duration: 5600 }
+      )
+    }
+    markTemplateUsed(t, mode, trial.id)
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 5200 })
+  } finally {
+    tplApplying.value = ''
+  }
+}
+
+/**
+ * 摘掉本拍上一次用同一条模板落的素材。
+ *
+ * 重取是"换成新的一份"，不是"再要一份"：留着旧的会让素材带上出现两套白模帧，
+ * 而正文只点名了新编号 —— 旧的那几张进了槽却没人引用，纯占 Picture 槽。
+ */
+async function dropTemplateAssets(exactLabel: string | null, templateName = '') {
+  const olds = registry.assets.filter((a) => {
+    if (a.refId !== b.value.id) return false
+    const label = a.label ?? ''
+    if (exactLabel) return label === exactLabel
+    return label.startsWith('模板白模·') && label.endsWith(`·${templateName}`)
+  })
+  for (const o of olds) await registry.removeAsset(o.id)
+}
+
+/**
+ * 摘掉本拍上一次落的**参考视频**。
+ *
+ * 两种标签一起认：「模板参考·」是试拍成片，「模板白模录像·」是白模预演。
+ * 只按当前这一种摘，用户换了一种影像再取，素材带上就会并排躺着两段视频，
+ * 模型只看得到其中一段，而人以为两段都在起作用。
+ */
+async function dropTemplateClips(templateName: string) {
+  const olds = registry.assets.filter((a) => {
+    if (a.refId !== b.value.id) return false
+    const label = a.label ?? ''
+    return (
+      VIDEO_LABEL_PREFIXES.some((p) => label.startsWith(p)) && label.endsWith(`·${templateName}`)
+    )
+  })
+  for (const o of olds) await registry.removeAsset(o.id)
+}
+
+/** 这一拍记的模板（可能已被删 / 已改版），胶囊上要能看出这两种情况 */
+const tplUse = computed(() => b.value.tpl ?? null)
+const tplUsedTemplate = computed(() =>
+  tplUse.value ? templates.items.find((x) => x.id === tplUse.value?.id) ?? null : null
+)
+const tplStale = computed(() => useStaleOf(tplUsedTemplate.value, tplUse.value))
+const tplModeLabel = computed(() => (tplUse.value ? APPLY_LABEL[tplUse.value.mode] : ''))
+
+const tplTip = computed(() => {
+  const use = tplUse.value
+  if (!use) return ''
+  const t = tplUsedTemplate.value
+  if (!t) {
+    return `这条模板已经从库里删了（用的时候是第 ${use.ver} 版）。记录留着只是为了解释这一拍的来历；已经落的文字与素材不受影响`
+  }
+  const base =
+    use.mode === 'prompt'
+      ? `「${t.name}」· 写进${LANE_FIELD[laneOf(t)] === 'visualDesc' ? '画面描述' : '镜头描述'}`
+      : use.mode === 'video'
+        ? // 同一个方式两种产物：说清这一拍借的是灰模预演还是 AI 成片，
+          // 否则回头对片时会把"模型听懂了"和"模板本身怎么走"混成一件事
+          clipOfApply(t.trials.find((x) => x.id === use.trialId) ?? null)?.previs
+          ? `「${t.name}」· 白模预演录像当参考视频（不占时间轴）`
+          : `「${t.name}」· 试拍成片当参考视频（不占时间轴）`
+        : `「${t.name}」· 白模帧当参考图（占 <Picture N>）`
+  return tplStale.value
+    ? `${base}；用的时候是第 ${use.ver} 版，现在已改到第 ${t.ver} 版 —— 已经落的不会自动更新，需要的话重新选用一次`
+    : `${base}；用的是第 ${use.ver} 版`
+})
+
+/** 摘记录不摘产物：素材和文字是这一拍自己的东西，删不删由素材带 / 输入框决定 */
+function clearTplUse() {
+  emit('patch', b.value.id, { tpl: undefined })
+  message.success('已摘掉模板记录（文字与素材都还在）', { duration: 2400 })
 }
 
 /* ------------------------------ 单点 AI ------------------------------ */
@@ -1627,6 +1877,33 @@ function setEnriched(v: boolean) {
         配音长 {{ voiceFit.frames - voiceFit.current }}f
       </button>
       <span class="ebc-state" :class="stateClass">{{ stateLabel }}</span>
+      <!-- 取产物的那一两秒：弹窗已经关了，得在这里接住 -->
+      <span v-if="tplApplying" class="ebc-tpl loading">
+        正在取{{ tplApplying === 'video' ? '试拍成片' : '白模帧' }}…
+      </span>
+      <!--
+        这一拍用过哪条模板、怎么用的。只显示不重放：
+        文字方式落的是字段本身，参考方式落的是素材库里的副本 ——
+        摘掉这条记录**不会**删掉已经落地的素材或文字。
+      -->
+      <span
+        v-if="tplUse"
+        class="ebc-tpl"
+        :class="{ stale: tplStale, gone: !tplUsedTemplate }"
+        :title="tplTip"
+      >
+        <span class="ebc-tpl-k">模板</span>{{ tplModeLabel }}
+        <em v-if="tplStale">已改版</em>
+        <em v-else-if="!tplUsedTemplate">已删除</em>
+        <button
+          type="button"
+          class="ebc-tpl-x"
+          title="只摘掉这条记录：已经落的文字与素材不会删"
+          @click.stop="clearTplUse"
+        >
+          ×
+        </button>
+      </span>
       <n-button
         v-if="variant === 'compact'"
         size="tiny"
@@ -1814,9 +2091,9 @@ function setEnriched(v: boolean) {
               <button
                 type="button"
                 class="ebc-in-ico ebc-in-ico-btn"
-                title="打开镜头模板库（通用运镜 · 可模糊搜索）"
+                title="打开镜头模板库（运镜 / 景别 / 机位，默认镜头线，可模糊搜索）"
                 aria-label="打开镜头模板库"
-                @click.stop="showCameraTemplates = true"
+                @click.stop="openTemplates('camera')"
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="m22 8-6 4 6 4V8Z" />
@@ -1856,9 +2133,9 @@ function setEnriched(v: boolean) {
               <button
                 type="button"
                 class="ebc-in-ico ebc-in-ico-btn"
-                title="打开动作分镜模板库（通用招式 · 可模糊搜索）"
-                aria-label="打开动作分镜模板库"
-                @click.stop="showActionTemplates = true"
+                title="打开动作分镜库（招式 / 攻防 / 特效，默认动作线，可模糊搜索）"
+                aria-label="打开动作分镜库"
+                @click.stop="openTemplates('action')"
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
@@ -2359,6 +2636,8 @@ function setEnriched(v: boolean) {
       :base-image-url="genBaseUrl"
       :refs="images.refCandidatesFor(beat.id)"
       :default-picked="genDefaultRefs"
+      :previous="genPrev"
+      :memory-key="genMemoryKey"
       default-size="1280x720"
       :task-bind="genBind"
       task-label="关键帧"
@@ -2378,17 +2657,13 @@ function setEnriched(v: boolean) {
       @submit="onSlotSubmit"
     />
 
-    <!-- 镜头模板库：由卡片里的摄像机小图标唤起，选中后回填镜头描述 -->
-    <CameraTemplatePicker
-      v-model:show="showCameraTemplates"
-      title="挑一句运镜 / 一个机位"
-      @pick="onPickCameraTemplate"
-    />
-    <!-- 动作分镜模板库：由画面描述前那颗图片图标唤起，选中后回填画面描述 -->
-    <ActionTemplatePicker
-      v-model:show="showActionTemplates"
-      title="挑一拍招式 / 一个动作"
-      @pick="onPickActionTemplate"
+    <!-- 镜头模板库：一个库、两条线。摄像机图标从镜头线起，图片图标从动作线起，
+         落哪一栏仍由模板自己的归属决定（见 onPickTemplate） -->
+    <ShotTemplatePicker
+      v-model:show="tplOpen"
+      :initial-lane="tplLane"
+      :title="tplLane === 'action' ? '挑一拍招式 / 一个动作' : '挑一句运镜 / 一个机位'"
+      @pick="onPickTemplate"
     />
   </article>
 </template>
@@ -2580,6 +2855,54 @@ function setEnriched(v: boolean) {
   padding: 0 8px;
   border-radius: 999px;
   white-space: nowrap;
+}
+/* 模板溯源胶囊：只解释"这拍怎么来的"，改不改由字段和素材带决定 */
+.ebc-tpl {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.ebc-tpl.stale {
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.ebc-tpl.gone {
+  background: var(--panel-3);
+  color: var(--muted);
+}
+.ebc-tpl.loading {
+  background: var(--panel-3);
+  color: var(--muted);
+}
+.ebc-tpl-k {
+  opacity: 0.6;
+}
+.ebc-tpl em {
+  font-style: normal;
+  opacity: 0.8;
+}
+.ebc-tpl-x {
+  font-family: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  margin-left: 1px;
+  font-size: 12px;
+  line-height: 1;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+}
+.ebc-tpl-x:hover {
+  opacity: 1;
 }
 .ebc-state.is-err {
   background: var(--err-soft);

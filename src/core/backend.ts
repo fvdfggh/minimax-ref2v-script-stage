@@ -237,6 +237,111 @@ export async function backendUploadAsset(
   return res.fileName
 }
 
+/* ------------------------------------------------------------------ *
+ * 模板资产
+ *
+ * 镜头模板是跨项目的知识：测试班子的参考图、试拍产物都不能挂进某一集，
+ * 否则那一集被删掉，班子就空了。所以后端单开 `<数据目录>/templates/assets/`，
+ * 前端只记文件名，URL 由 base 现拼。
+ * ------------------------------------------------------------------ */
+
+export function backendTemplateAssetUrl(fileName: string): string {
+  return `${base}/api/templates/assets/${encodeURIComponent(fileName)}`
+}
+
+export async function backendListTemplateAssets(): Promise<string[]> {
+  const res = await api<{ files: string[] }>('templates/assets')
+  return res.files ?? []
+}
+
+export async function backendUploadTemplateAsset(fileName: string, blob: Blob): Promise<string> {
+  const res = await api<{ fileName: string }>(
+    `templates/assets?filename=${encodeURIComponent(fileName)}`,
+    { method: 'POST', body: blob }
+  )
+  return res.fileName
+}
+
+export async function backendDeleteTemplateAsset(fileName: string): Promise<void> {
+  await api(`templates/assets/${encodeURIComponent(fileName)}`, { method: 'DELETE' })
+}
+
+/* ------------------------- 模板试拍产物留档 ------------------------- */
+
+/**
+ * 试拍产物：后端从 ComfyUI 收一份进 `<数据目录>/templates/clips/`。
+ *
+ * 为什么不是「记一个 ComfyUI 坐标」：那一段在 ComfyUI 的缓存/output 里，
+ * 清一次缓存、换一版工作流、换台机器打开项目，试次就只剩 404。试次是
+ * 实验记录，它指向的必须是**剧本台自己磁盘上的文件**。
+ *
+ * 为什么不让前端下载再上传：这段虽然只有几秒，但也是几 MB 到几十 MB，
+ * 在浏览器里转一手等于多搬一遍、还要占内存。后端流式收，先写 `.part`
+ * 再改名，收完还验一下是不是真 mp4。
+ *
+ * `id` 是试次 id，后端据此定文件名 —— 前端不给路径。同一条试次重收即
+ * 覆盖；出处没变且文件还在时后端直接跳过（进页面重扫靠这条不重复搬）。
+ */
+export interface TemplateClipSource {
+  /** 试次 id：产物与试次一对一的身份 */
+  id: string
+  base: string
+  nodeId: string
+  workflowName: string
+  index?: number | string
+  /** `1st` / `2nd` */
+  variant?: string
+  episodeId?: string
+}
+
+export async function backendArchiveTemplateClips(
+  items: TemplateClipSource[],
+  force = false
+): Promise<{
+  /** `id` 是试次 id 原样带回：文件名经过清洗，前端反推不可靠 */
+  saved: Array<{ id: string; fileName: string; bytes: number; at: number }>
+  failed: Array<{ id: string; key: string; reason: string }>
+  /**
+   * 后端判定「这份已经收过」而跳过的。**也要带 id + 文件名**：
+   * 前端那边可能刚好丢了 `video`（换浏览器、清了 localStorage），
+   * 只回一串文件名的话，这条试次会永远停在「还没收」。
+   */
+  unchanged: Array<{ id: string; fileName: string }>
+}> {
+  if (!items.length) return { saved: [], failed: [], unchanged: [] }
+  return await api(
+    'templates/clips',
+    jsonInit('POST', { items, force }),
+    600000
+  )
+}
+
+export function backendTemplateClipUrl(fileName: string): string {
+  return `${base}/api/templates/clips/${encodeURIComponent(fileName)}`
+}
+
+/**
+ * 卡片预览用的动图：同一条留档的 `.gif` 版本。
+ *
+ * 后端按需从 mp4 现压一张（同名、落在 mp4 旁边），所以前端不需要知道
+ * 「有没有压过」——直接把 `<img src>` 指过来，第一次慢一点，之后走缓存。
+ * 这条路是给卡片看的；要点开看全片仍然走 `backendTemplateClipUrl`。
+ */
+export function backendTemplateGifUrl(fileName: string): string {
+  const stem = fileName.replace(/\.mp4$/i, '')
+  return `${base}/api/templates/clips/${encodeURIComponent(`${stem}.gif`)}`
+}
+
+export async function backendListTemplateClips(): Promise<string[]> {
+  const res = await api<{ files: string[] }>('templates/clips')
+  return res.files ?? []
+}
+
+export async function backendDeleteTemplateClip(fileName: string): Promise<void> {
+  await api(`templates/clips/${encodeURIComponent(fileName)}`, { method: 'DELETE' })
+}
+
+
 /**
  * 设定图拼接：组头 + 一张三视图 → 指定版式的 PNG。
  *

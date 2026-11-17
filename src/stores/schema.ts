@@ -59,25 +59,53 @@ export const useSchemaStore = defineStore('schema', () => {
   /* ------------------------------ 在线 ------------------------------ */
 
   /**
+   * 失败后的冷却窗口。
+   *
+   * `/object_info` 归一化前有几 MB，而「这一台的节点表在不在位」是进页、
+   * 换集、换服务都会问一次的：没缓存时 `online` 永远是空的，于是每次问都会
+   * 回源。ComfyUI 没起的时候，这就变成每隔一两秒往死机器上再挂一条长请求 ——
+   * 浏览器每 origin 只给 6 条连接，普通接口跟着一起排队，页面看起来就卡死了。
+   *
+   * 30 秒内同一台不再自动回源；用户显式点「刷新」走 force，不受这条限制。
+   */
+  const FAIL_COOL_MS = 30_000
+  let failKey = ''
+  let failAt = 0
+
+  function inFailWindow(key: string): boolean {
+    return key === failKey && Date.now() - failAt < FAIL_COOL_MS
+  }
+
+  /**
    * 拉 /object_info。响应经常好几 MB，所以存的是**归一化之后**的精简结构，
    * 不是原始响应 —— 原始响应塞进 kv 会把后端目录撑大且毫无用处。
    */
-  async function fetchOnline(base: string, opts: { cache?: boolean } = {}) {
+  async function fetchOnline(base: string, opts: { cache?: boolean; force?: boolean } = {}) {
     const key = normalizeBaseUrl(base)
     if (!key) return
+    if (!opts.force && inFailWindow(key)) {
+      error.value = `连不上 ${key}：30 秒内不再自动重拉节点表（可点「刷新」重试）`
+      return
+    }
     loading.value = true
     error.value = ''
     try {
       const res = await comfyProxy<unknown>(key, 'GET', '/object_info', undefined, 60)
       if (!res.ok) {
         error.value = `ComfyUI 返回 HTTP ${res.status}`
+        failKey = key
+        failAt = Date.now()
         return
       }
       const list = normalizeObjectInfo(res.json)
       if (!list.length) {
         error.value = '/object_info 里没有可用节点'
+        failKey = key
+        failAt = Date.now()
         return
       }
+      failKey = ''
+      failAt = 0
       online.value = list
       onlineAt.value = Date.now()
       onlineBase.value = key
@@ -87,6 +115,8 @@ export const useSchemaStore = defineStore('schema', () => {
       }
     } catch (err) {
       error.value = err instanceof Error ? err.message : String(err)
+      failKey = key
+      failAt = Date.now()
     } finally {
       loading.value = false
     }
@@ -155,10 +185,10 @@ export const useSchemaStore = defineStore('schema', () => {
     }
   }
 
-  /** 一键两条都来：先在线，失败就退回离线。 */
+  /** 一键两条都来：先在线，失败就退回离线。用户显式点的「刷新」走这里，跳过冷却 */
   async function refresh(base = DEFAULT_COMFY_URL) {
     const local = useLocalStore()
-    await fetchOnline(base)
+    await fetchOnline(base, { force: true })
     if (!online.value.length) await scanOffline(local.root)
   }
 

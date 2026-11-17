@@ -21,7 +21,12 @@ import {
   resolveRefPrev,
   sumPaddedFrames
 } from '@/domain/frames'
-import { deriveFields, makeSeeders, composeSegmentText } from '@/domain/derive'
+import {
+  SUBJECT_DEFINITIONS_KEY,
+  composeSegmentText,
+  deriveFields,
+  makeSeeders
+} from '@/domain/derive'
 import {
   FINGERPRINT_VERSION,
   legacySegmentSourceHashes,
@@ -1016,21 +1021,49 @@ export const useAssemblyStore = defineStore('assembly', () => {
       const frames = sumPaddedFrames(material.beats, settings, pad)
 
       /*
+       * 主体定义不归段落所有 —— 它整段都是从主体自己的词条拼出来的
+       * （名字 / 长相 / 服装 / 音色 + 本段谁真开口）。
+       *
+       * 所以两侧都按**当前**主体词条重拼，不认段里存的那一份：
+       *   · 改完主体英文，各段的英文定义立刻跟着变，不用回去逐段重译；
+       *   · ④ 本地化只需要翻主体那四个词条，不必每段再翻同一句话几百遍。
+       * 人手动改过这一侧（by === 'user'）的段除外 —— 那是显式覆盖。
+       */
+      const pairBag = fieldPairs.value[x.group.id] ?? {}
+      const userEditedKeys = (lang: 'zh' | 'en'): string[] =>
+        Object.entries(pairBag)
+          .filter(([, pair]) => pair?.[lang]?.by === 'user')
+          .map(([key]) => key)
+      const FIXED = [SUBJECT_DEFINITIONS_KEY]
+
+      /*
        * 派生字段要按语言各算一遍：主体名、留人分析里的称呼都取词条，
        * 中英两份不可能是同一串字。两份都从同一段内容算出，所以天然同步。
        */
-      const derivedZh = deriveFields(schema, material.beats, bagZh, {
-        settings: { ...settings, workLanguage: 'zh' },
-        entityById,
-        seeder: seederZh,
-        pad
-      })
-      const derivedEn = deriveFields(schema, material.beats, bagEn, {
-        settings: { ...settings, workLanguage: 'en' },
-        entityById,
-        seeder: seederEn,
-        pad
-      })
+      const derivedZh = deriveFields(
+        schema,
+        material.beats,
+        bagZh,
+        {
+          settings: { ...settings, workLanguage: 'zh' },
+          entityById,
+          seeder: seederZh,
+          pad
+        },
+        { force: FIXED, keep: userEditedKeys('zh') }
+      )
+      const derivedEn = deriveFields(
+        schema,
+        material.beats,
+        bagEn,
+        {
+          settings: { ...settings, workLanguage: 'en' },
+          entityById,
+          seeder: seederEn,
+          pad
+        },
+        { force: FIXED, keep: userEditedKeys('en') }
+      )
 
       // 交付口径：逐字段「英文优先、缺则补中文」，不再跟 workLanguage 开关。
       // 本地化之前的阶段产中文底稿；本地化之后英文侧有内容就优先用英文，
@@ -1096,7 +1129,6 @@ export const useAssemblyStore = defineStore('assembly', () => {
         ? derivedEn
         : derivedZh
       // 每个字段两侧谁落后：④ 用它把"英文待重译"标红
-      const pairBag = fieldPairs.value[x.group.id] ?? {}
       const fieldSync: Record<string, FieldSync> = {}
       for (const f of schema) {
         const pair = pairBag[f.key]

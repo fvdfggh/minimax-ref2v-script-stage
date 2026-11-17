@@ -655,8 +655,11 @@ export function validateGlobal(input: GlobalValidateInput, ctx: ValidateContext)
     }
   }
 
-  // 英文终稿：出场的实体必须有英文名，否则引擎回退中文名字，
-  // 派生字段（subject_definitions 等）会变中英混排 —— 这是模型字段检查覆盖不到的盲区
+  // 英文终稿：出场的实体必须自带英文词条。
+  //
+  // 主体定义（subject_definitions）是**从主体自己的词条拼出来的**，段落里不存副本：
+  // 名字 / 长相 / 服装 / 音色 哪一个没有英文，拼出来的那一行就退回中文，
+  // 英文终稿里出现中英混排。模型字段检查覆盖不到这块，所以在这里拦。
   if (!isZh(contextLang(ctx))) {
     const usedEntityIds = new Set<ID>()
     for (const seg of input.segments) {
@@ -664,13 +667,17 @@ export function validateGlobal(input: GlobalValidateInput, ctx: ValidateContext)
     }
     for (const e of input.entities) {
       if (!usedEntityIds.has(e.id)) continue
-      if (!e.nameEn?.trim()) {
-        issues.push({
-          ruleId: 'lang:glossary-missing',
-          level: 'error',
-          message: `实体「${e.name}」缺少英文名（nameEn），英文终稿会回退中文名字，导致提示词中英混排`
-        })
-      }
+      const missing: string[] = []
+      if (e.name.trim() && !e.nameEn?.trim()) missing.push('名字')
+      if ((e.textDesc ?? '').trim() && !e.textDescEn?.trim()) missing.push('长相')
+      if ((e.costumeDesc ?? '').trim() && !e.costumeDescEn?.trim()) missing.push('服装')
+      if (e.kind === 'speaking' && (e.voiceDesc ?? '').trim() && !e.voiceDescEn?.trim()) missing.push('音色')
+      if (!missing.length) continue
+      issues.push({
+        ruleId: 'lang:glossary-missing',
+        level: 'error',
+        message: `实体「${e.name}」缺英文${missing.join(' / ')}：主体定义由主体词条拼装，缺了会在英文终稿里回退中文`
+      })
     }
   }
 

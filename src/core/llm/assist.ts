@@ -314,15 +314,24 @@ ${e.textDesc ? `【已有长相】${e.textDesc}\n` : ''}${
 }
 
 /* ------------------------------------------------------------------ *
- * 设定图 · 三视图提示词
+ * 设定图 · 出图提示词（基模头 / 组头 / 三视图）
  *
- * 三视图那一步要喂给图像模型的是一句**英文出图提示词**（模型吃英文最稳）。
+ * 设定图那几步要喂给图像模型的都是一句**英文出图提示词**（模型吃英文最稳）。
  * 界面上默认给的是模板拼出来的那句；用户嫌模板死板、想按这个主体的具体
  * 长相 / 服装 / 造型变体让模型现写一句，就走这里。
  *
- * 输入只带这一组的上下文：主体名字 + 长相 + 服装 + 造型变体。输出直接落进
- * 出图弹窗的提示词框，用户还能再手改 —— 所以要求它"只输出一句提示词正文"。
+ * 三个槽位画的东西完全不同，提示词不能共用一套口径：
+ *
+ *   master —— 基模头：只有一张脸的头肩像，**不设计服装**（塞不下整套衣服，
+ *             硬写会把构图撑成半身）；
+ *   head   —— 组头：拿基模头当底图**编辑**，重点是"什么不许变"，只改造型；
+ *   view   —— 三视图：全身转身图，也是唯一要写清服装的一步。
+ *
+ * 输出直接落进出图弹窗的提示词框，用户还能再手改 —— 所以要求它
+ * "只输出一句提示词正文"。
  * ------------------------------------------------------------------ */
+
+export type SheetPromptSlot = 'master' | 'head' | 'view'
 
 export interface SheetPromptInput {
   name: string
@@ -334,16 +343,34 @@ export interface SheetPromptInput {
   variant?: string
   /** 用户补的一句要求（可空） */
   requirement?: string
+  /** 画的是哪一步，默认三视图（老调用方不用改） */
+  slot?: SheetPromptSlot
 }
 
-export function buildSheetPromptMessages(input: SheetPromptInput): ChatMessage[] {
-  const e = input
-  return [
-    {
-      role: 'system',
-      content: `${BASE_SYSTEM}
+const SHEET_SYSTEM: Record<SheetPromptSlot, string> = {
+  master: `现在是【为一个人物的"基模头"（头部参考图）写一句出图提示词】。
+下游把这句直接喂给图像生成模型，画的是**头肩像：只有一张脸，正面平视**。
 
-现在是【为一个人物的"三视图设定图"写一句出图提示词】。
+硬性要求：
+1. **只输出这一句提示词正文**：不要标题、不要引号、不要 Markdown、不要解释。
+2. 用**英文**写，一到三句话，具体到脸型、五官、肤色、发型发色、发际线、年龄感。
+3. **只写头面**：脸型骨相、眼睛鼻子嘴、眉毛、肤色、发型与发色、发际线、胡须。
+4. **绝对不写衣服**：这一步不设计服装，领口只当不存在。写了外套/配饰，模型就会把构图撑成半身。
+5. 构图按头肩像写：头与整段脖颈进画、肩膀入镜、头顶留白；不要特写、不要裁头顶。
+6. 不许写动作、表情、剧情、镜头语言；不许引入第二个人物或道具。
+7. 有【长相】以原文为准；没写的按名字和身份合理设定，要"能画"，别写空话。`,
+  head: `现在是【为一个人物的"组头"写一句出图提示词】。
+下游拿**基模头当底图做编辑**，画的是同一个人、只换头部造型。
+
+硬性要求：
+1. **只输出这一句提示词正文**：不要标题、不要引号、不要 Markdown、不要解释。
+2. 用**英文**写，一到三句话，写成**编辑指令**（Edit the reference portrait, keep the exact same person）。
+3. 先写死"不许变"：脸型骨相、眼睛鼻子嘴、眉毛、肤色、发际线、年龄感、性别、族裔 —— 换脸就白做了。
+4. 有【造型变体】时，只把这个变体落到**头部**（发型 / 胡须 / 妆 / 头饰 / 领口），其余照抄。
+5. 版式与底图一致：头肩像、正面平视、头与脖颈完整、肩膀入镜。
+6. 不许写整套服装、不许写动作表情、不许引入第二个人物或道具。
+7. 已有信息的以原文为准；没写的按名字和身份合理设定。`,
+  view: `现在是【为一个人物的"三视图设定图"写一句出图提示词】。
 下游把这句直接喂给图像生成模型，画的是**同一张脸的全身转身图：正 / 侧 / 背三个视角并排**。
 
 硬性要求：
@@ -355,14 +382,28 @@ export function buildSheetPromptMessages(input: SheetPromptInput): ChatMessage[]
 5. 不许写动作、表情、剧情、镜头语言；不许引入第二个人物或道具。
 6. 有【造型变体】时，把变体落到**头部造型**（发型 / 胡须 / 妆 / 头饰）上，身体服装不变。
 7. 已有信息的以原文为准；没写的按名字和身份合理设定，要"能画"，别写空话。`
-    },
+}
+
+const SHEET_ASK: Record<SheetPromptSlot, string> = {
+  master: '请直接输出这句基模头出图提示词（英文）。',
+  head: '请直接输出这句组头出图提示词（英文）。',
+  view: '请直接输出这句三视图出图提示词（英文）。'
+}
+
+export function buildSheetPromptMessages(input: SheetPromptInput): ChatMessage[] {
+  const e = input
+  const slot: SheetPromptSlot = e.slot ?? 'view'
+  // 头部两步不写服装：喂了服装，模型就会把"这一件"画进头肩像里
+  const costume = slot === 'view' ? e.costume : null
+  return [
+    { role: 'system', content: `${BASE_SYSTEM}\n\n${SHEET_SYSTEM[slot]}` },
     {
       role: 'user',
       content: `【主体】${e.name}
-${e.look ? `【长相】${e.look}\n` : ''}${e.costume ? `【服装与身形】${e.costume}\n` : ''}${
+${e.look ? `【长相】${e.look}\n` : ''}${costume ? `【服装与身形】${costume}\n` : ''}${
         e.variant ? `\n【造型变体】${e.variant}\n` : ''
       }${input.requirement ? `\n【我的要求】${input.requirement}\n` : ''}
-请直接输出这句三视图出图提示词（英文）。`
+${SHEET_ASK[slot]}`
     }
   ]
 }

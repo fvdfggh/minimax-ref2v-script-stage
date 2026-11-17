@@ -108,6 +108,43 @@ describe('英文终稿词条缺失校验（lang:glossary-missing）', () => {
     const issue = glossaryIssues('en')[0]
     expect(issueScope(issue)).toBe('registry')
   })
+
+  /*
+   * 主体定义（subject_definitions）是从主体词条拼出来的：名字之外，
+   * 长相 / 服装 / 音色缺英文，拼出来的那一行同样会退回中文。
+   * 所以这四项都要在交付前拦住，而且在同一条问题上说清缺哪一项。
+   */
+  it('长相 / 服装 / 音色缺英文也报，且合并成一条说清缺什么', () => {
+    const withZh = {
+      ...hero,
+      nameEn: 'Chuci',
+      textDesc: '瘦高，短发',
+      costumeDesc: '灰棉袄，旧牛仔裤',
+      kind: 'speaking' as const,
+      voiceDesc: '青年女声，语速偏慢'
+    }
+    const issues = glossaryIssues('en', { entities: [withZh], beats: [usedBeat], segments })
+    expect(issues).toHaveLength(1)
+    expect(issues[0].message).toContain('长相')
+    expect(issues[0].message).toContain('服装')
+    expect(issues[0].message).toContain('音色')
+    expect(issues[0].message).not.toContain('名字')
+  })
+
+  it('四项英文补齐后不再报', () => {
+    const fixed = {
+      ...hero,
+      nameEn: 'Chuci',
+      textDesc: '瘦高，短发',
+      textDescEn: 'tall and lean, short hair',
+      costumeDesc: '灰棉袄',
+      costumeDescEn: 'grey padded coat',
+      kind: 'speaking' as const,
+      voiceDesc: '青年女声',
+      voiceDescEn: 'a young female voice'
+    }
+    expect(glossaryIssues('en', { entities: [fixed], beats: [usedBeat], segments })).toEqual([])
+  })
 })
 
 /**

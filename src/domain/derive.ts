@@ -150,22 +150,51 @@ export const DERIVERS: Record<string, (beats: Beat[], ctx: DeriveContext) => str
 }
 
 /**
+ * 主体定义：这段文字**完全**由主体词条拼成，段落里不该再存一份。
+ *
+ * 它是「主体自己的翻译」唯一的落点 —— 英文只在主体的 nameEn / textDescEn /
+ * costumeDescEn / voiceDescEn 上维护一次，各段的英文定义都从这里拼出来。
+ * ④ 本地化因此不需要、也不应该再逐段翻它（见 deriveFields 的 force 选项）。
+ */
+export const SUBJECT_DEFINITIONS_KEY = 'subject_definitions'
+
+export interface DeriveOptions {
+  /**
+   * 这些派生字段**每次都用当前素材重拼**，不认存稿。
+   *
+   * 只给「内容本来就整段来自主体词条」的字段用（目前只有 subject_definitions）。
+   * 它一旦存一份就成了主体的副本：改完主体英文，段里挂的还是上一版，
+   * ④ 本地化只好再逐段翻一遍 —— 同一句话翻几百次，还各翻各的。
+   */
+  force?: readonly string[]
+  /**
+   * 这一侧被人手改过的字段。即便在 `force` 里也保留：
+   * 显式覆盖比"自动重拼"优先，否则人在交付页改的那一行会自己变回去。
+   */
+  keep?: readonly string[]
+}
+
+/**
  * 只派生 source === 'derived' 的字段。
  * `existing` 里存在的 key 视为「有存稿」（手改或 AI 写），不再自动覆盖
- * （在交付页点「恢复自动」清掉存稿后即可恢复自动派生）。
+ * （在交付页点「恢复自动」清掉存稿后即可恢复自动派生），`force` 里的除外。
  */
 export function deriveFields(
   schema: FieldSchema[],
   beats: Beat[],
   existing: Record<string, string>,
-  ctx: DeriveContext
+  ctx: DeriveContext,
+  opts: DeriveOptions = {}
 ): Record<string, string> {
   const out: Record<string, string> = { ...existing }
+  const force = new Set(opts.force ?? [])
+  const keep = new Set(opts.keep ?? [])
   for (const f of schema) {
     if (f.source !== 'derived' || !f.deriveKey) continue
-    if (Object.prototype.hasOwnProperty.call(existing, f.key)) continue
     const fn = DERIVERS[f.deriveKey]
     if (!fn) continue
+    const stored = Object.prototype.hasOwnProperty.call(existing, f.key)
+    if (stored && !(force.has(f.key) && !keep.has(f.key))) continue
     out[f.key] = fn(beats, ctx)
   }
   return out

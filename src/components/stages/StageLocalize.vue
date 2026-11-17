@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onDeactivated, onMounted, ref } from 'vue'
+import { computed, nextTick, onDeactivated, onMounted, ref } from 'vue'
 import { NAlert, NButton, NInput, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
 import { useProjectStore } from '@/stores/project'
 import { useBeatStore } from '@/stores/beats'
@@ -313,6 +313,18 @@ function entityNeeds(e: Entity): boolean {
 
 const pendingBeats = computed(() => beats.ordered.filter(beatNeeds))
 const pendingEntities = computed(() => registry.entities.filter(entityNeeds))
+
+/**
+ * 主体定义（subject_definitions）在交付时是**由上面的主体词条拼出来的**，
+ * 段落里不再存一份副本，所以这一页不为它逐段翻 —— 它只有一个落点：
+ * ① 词条 · 实体。这里只负责把「还有几个主体缺英文」指出来。
+ */
+const subjectDefPending = computed(() => registry.sortedEntities.filter((e) => !e.voiceOnly && entityNeeds(e)).length)
+
+function jumpToEntities(): void {
+  showGlossary.value = true
+  void nextTick(() => document.getElementById('lo-g-ents')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+}
 
 /* --------------------------- 分批翻译 --------------------------- */
 
@@ -736,7 +748,11 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
           <div id="lo-g-ents">
             <div class="muted row" style="font-size: 12px; margin-bottom: 6px; gap: 0; align-items: center">
               实体名 / 音色 / 外观
-              <InfoTip size="sm" :width="280" text="音色描述必须跨段逐字一致，这里定稿后全片复用。" />
+              <InfoTip
+                size="sm"
+                :width="300"
+                text="主体自己的英文只在这里定一次：名字 / 音色 / 长相 / 服装。&#10;各段的 subject_definitions 直接由它拼装 —— 改完即全片生效，不用回段里逐段重译。&#10;音色描述必须跨段逐字一致。"
+              />
             </div>
             <div class="lo-rows">
               <div
@@ -899,7 +915,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
             <InfoTip
               size="sm"
               :width="340"
-              text="③ 缝合后按整段补出来的中文底稿，这里只补英文、不改中文。&#10;先翻上面的词条：段里的主体名按词条的英文名替换。&#10;已经是英文的字段不会重发，手改过的译文不会被洗掉。"
+              text="③ 缝合后按整段补出来的中文底稿，这里只补英文、不改中文。&#10;主体定义（subject_definitions）不在这一栏：它整段由主体词条拼装，只在上面的 ① 里翻一次。&#10;已经是英文的字段不会重发，手改过的译文不会被洗掉。"
             />
             <n-tag v-if="segTodoFields" size="small" type="warning" :bordered="false">
               待翻译 {{ segTodoFields }} 项
@@ -928,6 +944,22 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
         <div class="lo-glossary-body">
           <div v-if="!segWithZh" class="muted" style="font-size: 12.5px">
             还没有可本地化的段字段：先去「③ 组合与缝合」把每段的字段补全。
+          </div>
+
+          <!--
+            主体定义不在这一栏翻：它整段由 ① 的四个词条拼出来。
+            这里只说清"去哪儿补"，别让一栏空着让人以为漏了。
+          -->
+          <div class="lo-fixed-note" :class="{ warn: subjectDefPending > 0 }">
+            <span class="lo-k mono">subject_definitions</span>
+            <span class="lo-fixed-text">
+              由 ① 的主体词条拼装（名字 / 长相 / 服装 / 音色），改主体英文即全片生效 ——
+              这一栏不逐段翻。
+            </span>
+            <n-button v-if="subjectDefPending" size="tiny" quaternary type="warning" @click="jumpToEntities">
+              还有 {{ subjectDefPending }} 个主体缺英文 →
+            </n-button>
+            <span v-else class="muted" style="font-size: 12px">词条齐了</span>
           </div>
 
           <div
@@ -1159,6 +1191,32 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
 }
 .lo-item + .lo-item {
   margin-top: 0;
+}
+
+/*
+ * 「这一项不在这儿翻」的说明条。
+ *
+ * 段字段那一栏看着空一块，人第一反应是"漏翻了"；把去哪儿补写明白，
+ * 再给一个能跳过去的出口，比在别处多翻几百遍划算。
+ */
+.lo-fixed-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+}
+.lo-fixed-note.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+}
+.lo-fixed-text {
+  font-size: 12.5px;
+  color: var(--text-2);
 }
 
 /*

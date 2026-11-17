@@ -30,6 +30,33 @@ const router = createRouter({
       props: true
     },
     /**
+     * 镜头模板：与剧本台平级的工作面。
+     *
+     * 页内只有一个模块「模板」，所以不拆子路由 —— 试拍台走 ?t=<id>，人数档走 ?c=<n>。
+     * 库里是**两类**模板：白模模板（站位+机位，不依赖模型）与提示词模板（一句话，
+     * 交给模型执行，含库内 284 条）。两者不可互相折算，见 domain/shotTemplate 顶部。
+     * KeepAlive 的 key 只认路由名（见 composables/keepAliveView），换 query 不重建
+     * 实例，白模引擎、播放头、正在改的草稿都留着；代价是地址栏的 t 要自己跟着
+     * 激活态对齐（见 TemplatesView）。
+     */
+    {
+      path: '/templates',
+      name: 'templates',
+      component: () => import('@/views/TemplatesView.vue')
+    },
+    /**
+     * 角色预演台：与「镜头模板」分开的独立台子 —— 台上**只有角色，没有场景**。
+     *
+     * 模板台的白模舞台摆的是模板班子（固定替身），换不到本段真人；剧本台的
+     * 白模预演又必须带环境（它回答"这一拍在什么空间里发生"）。把模板机位套到
+     * 本段主体上、抽干净的参考白模帧，需要这个中间工作面。
+     */
+    {
+      path: '/previs',
+      name: 'previs',
+      component: () => import('@/views/PrevisView.vue')
+    },
+    /**
      * 运行台：ComfyUI 运行 / 聚合模型运行 两个并列任务列表，
      * 用 ?view= 指定当前块（见 views/StudioView.vue 顶部说明）。
      */

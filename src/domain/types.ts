@@ -601,6 +601,36 @@ export const AUTO_KINDS: BeatKind[] = ['preshoot', 'tail_cut', 'black']
  */
 export type VoiceMode = 'spoken' | 'voiceover' | 'inner'
 
+/**
+ * 一条镜头模板对这一拍的**作用方式**。
+ *
+ * 三种方式落到三个完全不同的地方，不是同一次写入的三个选项：
+ *   prompt —— 写一句文字进镜头 / 画面描述，不产生素材；
+ *   video  —— 把这条模板试拍的成片当**参考视频**（`refVideos`，不占时间轴）；
+ *   white  —— 把试次的白模抽帧当**参考图**（`refImages`，占 `<Picture N>` 槽）。
+ *
+ * 所以它必须落到字段上，不能只在弹窗里记一下：参考类方式一旦把像素搬进
+ * 素材库就不再跟着模板变，后面要靠这个标记解释"这一拍的视频是哪儿来的"。
+ */
+export type ApplyMode = 'prompt' | 'video' | 'white'
+
+/**
+ * 这一拍用过哪条模板、以什么方式作用。
+ *
+ * 只存 id 与方式，**不存正文**：正文每次从库里现取。存一份正文就成了副本，
+ * 模板改完后这一段挂的还是旧话 —— 和主体定义（`SUBJECT_DEFINITIONS_KEY`）
+ * 是同一条教训。
+ */
+export interface BeatTemplateUse {
+  id: ID
+  mode: ApplyMode
+  /** 用的时候模板是第几版：`ver` 变了就说明「模板已经改过」，让人自己决定要不要重取 */
+  ver: number
+  /** 参考类方式用的是哪条试次的产物（重取时要认回同一条） */
+  trialId?: ID
+  at?: number
+}
+
 export interface Beat {
   id: ID
   projectId: ID
@@ -640,6 +670,14 @@ export interface Beat {
   direction?: string
   /** 阶段二填充：画面细节描述 */
   visualDesc?: string
+  /**
+   * 这一拍用过哪条镜头模板、以什么方式作用（见 `BeatTemplateUse`）。
+   *
+   * 只是**溯源**，不是真相源：文字方式落的是 direction / visualDesc 本身，
+   * 参考方式落的是素材库里的 `Asset`。删掉素材、改掉字段之后这里可能过时，
+   * 所以界面读它只为显示「这拍怎么来的」，绝不拿它重放一次。
+   */
+  tpl?: BeatTemplateUse
   /** 阶段⑤本地化产物：英文标题 */
   titleEn?: string
   /** 阶段⑤本地化产物：英文镜头描述 */

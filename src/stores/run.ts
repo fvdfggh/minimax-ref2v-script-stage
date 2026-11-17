@@ -253,17 +253,45 @@ export const useRunStore = defineStore('run', () => {
     }
   }
 
-  async function flush() {
-    saving.value = true
-    try {
-      await kvSet(KV_CONFIGS, configs.value)
-      await kvSet(KV_ACTIVE, activeId.value)
-      await kvSet(KV_EPISODE_BIND, episodeBind.value)
-      await kvSet(KV_SERVERS, servers.value)
-      await kvSet(KV_TARGET_SERVER, targetServerId.value)
-    } finally {
-      saving.value = false
+  /**
+   * 落盘。
+   *
+   * 两条硬规矩，都是踩过的坑：
+   *
+   * 1. **并发只排一次**。原来每调一次就串着写 5 个 key，5 个请求排成一列；
+   *    弹窗里改个配置名（旧实现逐字符 flush）就是「每个字符 5 条请求」，
+   *    一卡车的写请求堆在浏览器那 6 条连接上，界面看着就是死了。现在同一时刻
+   *    只写一轮，期间来的调用只记一个「脏」标记，这轮写完再补一轮。
+   * 2. **5 个 key 并行写**。它们互不依赖，串行只是把往返时间乘以 5；
+   *    并行之后一次往返就能收工，`saving` 也不会挂几十秒。
+   */
+  let flushing: Promise<void> | null = null
+  let flushDirty = false
+
+  async function flush(): Promise<void> {
+    if (flushing) {
+      flushDirty = true
+      return flushing
     }
+    saving.value = true
+    flushing = (async () => {
+      try {
+        do {
+          flushDirty = false
+          await Promise.all([
+            kvSet(KV_CONFIGS, configs.value),
+            kvSet(KV_ACTIVE, activeId.value),
+            kvSet(KV_EPISODE_BIND, episodeBind.value),
+            kvSet(KV_SERVERS, servers.value),
+            kvSet(KV_TARGET_SERVER, targetServerId.value)
+          ])
+        } while (flushDirty)
+      } finally {
+        flushing = null
+        saving.value = false
+      }
+    })()
+    return flushing
   }
 
   function scheduleSave() {
@@ -324,12 +352,17 @@ export const useRunStore = defineStore('run', () => {
     void flush()
   }
 
+  /**
+   * 改名是**逐字符**进来的（弹窗里的输入框），所以只排一次延迟写。
+   * 原来这里直接 flush：打 8 个字就是 8 轮 × 5 个 key 的写请求，
+   * 后端一慢，输入框自己先卡住。
+   */
   function rename(id: string, name: string) {
     const c = configs.value.find((x) => x.id === id)
     if (!c) return
     c.name = name || c.name
     c.updatedAt = now()
-    void flush()
+    scheduleSave()
   }
 
   /** 整理存量重名（历史遗留的六个「e2e 双卡」就是靠它收拾），返回改了几个 */
@@ -505,34 +538,49 @@ export const useRunStore = defineStore('run', () => {
    *
    * 三个请求各自的失败互不牵连 —— 队列读不出来不该让「在线」变成「离线」，
    * 那两件事完全不同（一个说明机器活着但接口老，一个是根本连不上）。
+   *
+   * **同一台只探一次**：进一次页面可能有三处同时要状态（服务清单、选卡的
+   * 「重新读取」、弹窗里那行提示）。机器是死的时候，这几处各打两条请求就等于
+   * 六格连接全被占住 —— 浏览器对同一个 origin 只给 6 条并发，普通接口会跟着
+   * 一起排队，看起来就是「没连上，整页卡死」。in-flight 复用把它们并成一次。
    */
-  async function probeServer(base: string): Promise<ServerLive> {
+  const probeInflight = new Map<string, Promise<ServerLive>>()
+
+  function probeServer(base: string): Promise<ServerLive> {
     const key = normalizeServerUrl(base)
-    if (!key) return emptyLive()
-    const [ping, queue] = await Promise.all([
-      comfyPing(key),
-      comfyQueueCounts(key).catch(() => null)
-    ])
-    const devs = (ping.stats as ComfyStats | null)?.devices
-    const gpuNames = Array.isArray(devs) ? devs.map((d) => d.name) : []
-    const vramTotal = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_total || 0), 0) : 0
-    const vramFree = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_free || 0), 0) : 0
-    const cards = Array.isArray(devs) && devs.length ? devs.length : null
-    const snapshot: ServerLive = {
-      ok: ping.ok,
-      at: Date.now(),
-      detail: ping.detail || (queue ? '' : '队列读不到（节点可能不是标准 ComfyUI）'),
-      cards,
-      gpuNames,
-      vramFree,
-      vramTotal,
-      queueRunning: queue?.running ?? 0,
-      queuePending: queue?.pending ?? 0
-    }
-    live.value = { ...live.value, [key]: snapshot }
-    cardsByBase.value = { ...cardsByBase.value, [key]: cards }
-    statsByBase.value = { ...statsByBase.value, [key]: ping.stats ?? null }
-    return snapshot
+    if (!key) return Promise.resolve(emptyLive())
+    const running = probeInflight.get(key)
+    if (running) return running
+    const task = (async (): Promise<ServerLive> => {
+      const [ping, queue] = await Promise.all([
+        comfyPing(key),
+        comfyQueueCounts(key).catch(() => null)
+      ])
+      const devs = (ping.stats as ComfyStats | null)?.devices
+      const gpuNames = Array.isArray(devs) ? devs.map((d) => d.name) : []
+      const vramTotal = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_total || 0), 0) : 0
+      const vramFree = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_free || 0), 0) : 0
+      const cards = Array.isArray(devs) && devs.length ? devs.length : null
+      const snapshot: ServerLive = {
+        ok: ping.ok,
+        at: Date.now(),
+        detail: ping.detail || (queue ? '' : '队列读不到（节点可能不是标准 ComfyUI）'),
+        cards,
+        gpuNames,
+        vramFree,
+        vramTotal,
+        queueRunning: queue?.running ?? 0,
+        queuePending: queue?.pending ?? 0
+      }
+      live.value = { ...live.value, [key]: snapshot }
+      cardsByBase.value = { ...cardsByBase.value, [key]: cards }
+      statsByBase.value = { ...statsByBase.value, [key]: ping.stats ?? null }
+      return snapshot
+    })()
+    probeInflight.set(key, task)
+    return task.finally(() => {
+      probeInflight.delete(key)
+    })
   }
 
   /** 探一台，并把配置页那盏灯切到它上面 */
@@ -549,12 +597,26 @@ export const useRunStore = defineStore('run', () => {
     }
   }
 
-  /** 全员探活：并发，谁也不等谁 */
+  /**
+   * 全员探活：并发，谁也不等谁 —— 但**最多三台同时**。
+   *
+   * 五台机器一起上就是十条挂着的请求，浏览器每 origin 只有 6 条连接，普通
+   * 接口会被挤到十几秒才回。三台一组跑完再下一组，总耗时差不多，界面不卡。
+   */
   async function probeAll(): Promise<void> {
     if (probingAll.value) return
     probingAll.value = true
     try {
-      await Promise.all(servers.value.map((s) => probeServer(s.baseUrl).catch(() => emptyLive())))
+      const queue = [...servers.value]
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const next = queue.shift()
+          if (!next) return
+          await probeServer(next.baseUrl).catch(() => emptyLive())
+        }
+      }
+      const lanes = Math.min(3, queue.length)
+      await Promise.all(Array.from({ length: lanes }, worker))
     } finally {
       probingAll.value = false
     }

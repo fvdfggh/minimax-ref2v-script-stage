@@ -496,6 +496,70 @@ class Workspace:
         if path.is_file():
             path.unlink()
 
+    # --------------------------- 模板资产 ---------------------------
+    #
+    # 镜头模板是**跨项目**的知识，它的参考图（测试班子成员）和试拍产物
+    # 不能挂进某一集：那一集被删掉，班子就瞎了。所以单开 `<数据目录>/templates/`。
+    # 与 `kv/` 同理，不进项目导出包 —— 模板是知识，不是某一集的交付物。
+
+    def templates_assets_dir(self) -> Path:
+        return self.root / "templates" / "assets"
+
+    def list_template_assets(self) -> list[str]:
+        d = self.templates_assets_dir()
+        if not d.is_dir():
+            return []
+        return sorted(p.name for p in d.iterdir() if p.is_file())
+
+    def template_asset_path(self, filename: str) -> Path:
+        return self.templates_assets_dir() / self._fname(filename)
+
+    def write_template_asset(self, filename: str, payload: bytes) -> str:
+        name = self._fname(filename)
+        target = self.templates_assets_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        (target / name).write_bytes(payload)
+        return name
+
+    def delete_template_asset(self, filename: str) -> None:
+        path = self.template_asset_path(filename)
+        if path.is_file():
+            path.unlink()
+
+    # ------------------------- 模板试拍产物 -------------------------
+    #
+    # 和成片留档同一件事，只是没有「集」：模板试拍不绑任何一集的缓存目录
+    # （`episodeId: ''`），产物落到 `<数据目录>/templates/clips/`。
+    #
+    # 为什么不复用 medialib：那一层是「按来源签名缓存」，键是来源的哈希，
+    # 用来让播放快一点 —— 清缓存、换机器、来源变一次，文件就换名字了，
+    # 没有任何东西能证明「这份片属于那条试次」。试次是实验记录，它指向的
+    # 必须是**一份能长期躺着的文件**，所以这里按试次 id 命名、覆盖语义。
+
+    def templates_clips_dir(self) -> Path:
+        return self.root / "templates" / "clips"
+
+    def list_template_clips(self) -> list[str]:
+        d = self.templates_clips_dir()
+        if not d.is_dir():
+            return []
+        # 同目录还躺着两种派生物，都不是「一条留档」：
+        #   `<试次>.json` 记出处，`<试次>.gif` 是卡片预览（由 mp4 现压，删了也能再生）
+        return sorted(p.name for p in d.iterdir() if p.is_file() and p.suffix.lower() == ".mp4")
+
+    def template_clip_path(self, filename: str) -> Path:
+        return self.templates_clips_dir() / self._fname(filename)
+
+    def delete_template_clip(self, filename: str) -> None:
+        path = self.template_clip_path(filename)
+        if path.is_file():
+            path.unlink()
+        # 预览图和出处跟着走：留着它们只会让下次重收时误以为「这张图是新的」
+        for suffix in (".gif", ".json"):
+            extra = path.with_suffix(suffix)
+            if extra.is_file():
+                extra.unlink()
+
     # --------------------------- 成片留档 ---------------------------
 
     def clips_path(self, project_id: str) -> Path:

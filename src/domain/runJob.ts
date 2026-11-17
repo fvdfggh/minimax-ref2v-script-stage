@@ -93,6 +93,21 @@ export interface RunJob {
   templateSource?: string
 }
 
+/**
+ * 这一跑是不是「镜头模板」生成的（试拍台 / 批次看板）。
+ *
+ * 判定不靠新字段，靠提交时留下的两个痕迹：
+ *   · `episodeId` 为空 —— 模板试拍刻意不绑任何一集的缓存目录（见 TemplateDesk /
+ *     useTemplateBatch 里的注释），正片任务永远有 episodeId；
+ *   · `episodeName` 以「模板」开头 —— 命名是 `模板试拍_xxx` / `模板批量_xxx`。
+ *
+ * 两条都满足才算模板：光看名字会被用户手改的集名骗到，光看空 episodeId 又太宽
+ * （将来若有别的「不绑集」的任务会误判）。运行台队列靠它打「模板」徽标，和正片分开。
+ */
+export function isTemplateJob(job: Pick<RunJob, 'episodeId' | 'episodeName'>): boolean {
+  return !job.episodeId && /^模板/.test(job.episodeName || '')
+}
+
 export function emptyProgress(): RunProgress {
   return {
     value: 0,

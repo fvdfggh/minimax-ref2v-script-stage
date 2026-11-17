@@ -48,6 +48,16 @@ function sceneImageUrl(): string | null {
   return a ? registry.assetUrl(a) : null
 }
 
+/**
+ * 「上一次那一跑」的样子：再点「重新生成 / 编辑」时，提示词、参考图、结果
+ * 都按当时那份铺回来 —— 而不是按现在的段字段重拼一句、结果区空着。
+ */
+const scenePrev = computed(() => {
+  const a = registry.sceneImageFor(beat.value.id)
+  if (!a) return null
+  return { prompt: a.genPrompt, refIds: a.refAssetIds, resultUrl: registry.assetUrl(a) }
+})
+
 /* 场景图出图尺寸：从项目级单一来源（registry.compose）推导，随版式设置变化。 */
 const sceneGenSize = computed(() => sceneGenSizeOf(registry.compose))
 
@@ -375,6 +385,8 @@ function resetFrames() {
       title="场景图"
       :default-prompt="images.scenePrompt(beat.id)"
       :base-image-url="sceneImageUrl()"
+      :previous="scenePrev"
+      :memory-key="`scene:${beat.id}`"
       :default-size="sceneGenSize"
       :hide-size-selector="true"
       :task-bind="sceneTaskBind"

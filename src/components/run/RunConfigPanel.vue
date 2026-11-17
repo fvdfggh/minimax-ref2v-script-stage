@@ -24,26 +24,19 @@ import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
 import { useDirectorStore } from '@/stores/director'
 import InfoTip from '@/components/common/InfoTip.vue'
+import RunParamForm from '@/components/run/RunParamForm.vue'
 import { comfyGpus, type GpuInfo, type GpuSnapshot } from '@/core/comfy'
 import { OWNED_DIRECTOR_KEYS } from '@/domain/director'
 import type { DirectorInputSpec } from '@/domain/director'
 import {
   CARD_OFF,
-  RUN_MODEL_CHOICES,
-  SAMPLERS,
-  SCHEDULERS,
   applyRunConfigToApi,
   defaultRunConfig,
   directorNodeId,
   formatCardList,
   parseCardList,
-  SECOND_SAMPLER_FOLLOW,
-  SECOND_SEED_FIXED,
-  SECOND_STAGE_OPTIONS,
-  secondStageOf,
   validateRunConfig,
-  type RunConfig,
-  type SecondStage
+  type RunConfig
 } from '@/domain/run'
 import { resolveConfigBase } from '@/domain/comfyServer'
 
@@ -55,16 +48,9 @@ const showRenaming = ref(false)
 const renameTo = ref('')
 
 /**
- * 两个折叠开关，刻意分开。
- *
- * 以前二采和「导演台其余参数」共用一个 `advancedOpen`：点开二采，导演台那
- * 二十多个旋钮也跟着铺开；收起来又一起收，两边互相牵连。
- *
- * ★ 2026-11-06：二采默认**展开**。它虽然叫"高级"，但「跑不跑二采 / 跑到哪一档」
- *   是每次出片都要确认的决策，藏在折叠里等于没有 —— 用户反馈"运行 tab 没有
- *   二采参数"就是找不到它。导演台其余参数仍默认折叠（那才是真的多数跑不动）。
+ * 采样 / 画布 / 二采三块拆去了 `RunParamForm`（模板试拍台也用它，改一处两边都变）。
+ * 这里的折叠只剩「导演台其余参数」—— 那二十多个旋钮才是真的多数跑不动。
  */
-const secondOpen = ref(true)
 const directorOpen = ref(false)
 
 /** 左栏搜索 —— 十几条同名配置时唯一的定位手段 */
@@ -98,16 +84,7 @@ const hasUpscale = computed(() =>
   Object.values(api.value ?? {}).some((n) => n?.class_type === 'MiniMaxH3LatentUpscaleModelOpt')
 )
 
-/** 任务类型：优先用工作流里的真实选项，没有就用当前值单选 */
-const taskTypeOptions = computed(() => {
-  const id = directorNodeId(api.value)
-  const raw = id ? (api.value?.[id]?.inputs?.task_type as unknown) : undefined
-  if (Array.isArray(raw) && raw.length) {
-    return raw.map((v) => ({ label: String(v), value: String(v) }))
-  }
-  const cur = cfg.value?.taskType ?? ''
-  return cur ? [{ label: cur, value: cur }] : []
-})
+/* 任务类型的候选与二采档位都在 `RunParamForm` 里算；这里只留自检要用的两个判断 */
 
 function set(key: keyof RunConfig, value: unknown) {
   if (!cfg.value) return
@@ -116,25 +93,6 @@ function set(key: keyof RunConfig, value: unknown) {
 
 /** 这条配置实际会打到哪台：清单优先，老配置按自己的 baseUrl */
 const effectiveBase = computed(() => resolveConfigBase(cfg.value, run.servers))
-
-/** 二采三态：改档位时把两个老布尔一起写一致（老配置里可能只有它们） */
-/** 二采采样器候选：第一个固定是「跟随一采」（空串 = 交给节点自己决定） */
-const secondSamplerOptions = [
-  { label: SECOND_SAMPLER_FOLLOW, value: '' },
-  ...SAMPLERS.map((s) => ({ label: s, value: s }))
-]
-
-const stageValue = computed(() => secondStageOf(cfg.value))
-/** 档位是「多候选取一个」的选项，统一走下拉选择器（原来是并排按钮组） */
-const stageOptions = SECOND_STAGE_OPTIONS.map((o) => ({ label: o.label, value: o.value }))
-function patchStage(stage: SecondStage) {
-  if (!cfg.value) return
-  run.patch(cfg.value.id, {
-    secondStage: stage,
-    secondEnabled: stage !== 'off',
-    secondOnly: stage === 'pair'
-  })
-}
 
 /* ------------------------------ 探活 ------------------------------ */
 
@@ -481,257 +439,14 @@ function isOverridden(spec: DirectorInputSpec): boolean {
 
       <template v-else>
         <!--
-          常用区：每次跑都可能动的东西（采样 / 画布 / 选卡）。
-          「ComfyUI 连接」「缓存分集」「提交方式」已移到顶栏的设置抽屉 ——
-          它们配一次就不动，摆在第一屏只会把常用项挤下去。
+          采样 / 画布 / 二采：跟模板试拍台共用同一个组件（`RunParamForm`）。
+          这三块原来是这里手写的，模板页想调参数只能切回运行台 ——
+          抽成组件后两处改的是同一份配置，不会各存一套。
+
+          「ComfyUI 连接」「缓存分集」「提交方式」在顶栏的设置抽屉（SettingsDrawer）：
+          配一次就不动的东西摆第一屏只会把常用项挤下去。
         -->
-        <!-- 采样 -->
-        <section class="panel">
-          <div class="panel-head">
-            <span>采样（一采）</span>
-            <span class="muted" style="font-size: 12px">Director 节点</span>
-          </div>
-          <div class="panel-body form">
-            <label class="f">
-              <span class="f-label">任务类型</span>
-              <n-select
-                :value="cfg.taskType"
-                :options="taskTypeOptions"
-                size="small"
-                @update:value="(v: string) => set('taskType', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">CFG</span>
-              <n-input-number
-                :value="cfg.cfg"
-                size="small"
-                :min="0"
-                :max="30"
-                :step="0.05"
-                @update:value="(v: number | null) => set('cfg', v ?? 1)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">步数</span>
-              <n-input-number
-                :value="cfg.steps"
-                size="small"
-                :min="1"
-                :max="200"
-                :step="1"
-                @update:value="(v: number | null) => set('steps', v ?? 25)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">采样器</span>
-              <n-select
-                :value="cfg.sampler"
-                :options="SAMPLERS.map((s) => ({ label: s, value: s }))"
-                size="small"
-                filterable
-                @update:value="(v: string) => set('sampler', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">调度器</span>
-              <n-select
-                :value="cfg.scheduler"
-                :options="SCHEDULERS.map((s) => ({ label: s, value: s }))"
-                size="small"
-                filterable
-                @update:value="(v: string) => set('scheduler', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">种子</span>
-              <n-input-number
-                :value="cfg.seed"
-                size="small"
-                :min="0"
-                :step="1"
-                :disabled="cfg.randomSeed"
-                @update:value="(v: number | null) => set('seed', v ?? 0)"
-              />
-            </label>
-            <label class="f f-switch">
-              <span class="f-label">每次随机种子</span>
-              <n-switch :value="cfg.randomSeed" @update:value="(v: boolean) => set('randomSeed', v)" />
-            </label>
-            <label class="f">
-              <span class="f-label">shift (video)</span>
-              <n-input-number
-                :value="cfg.shiftVideo"
-                size="small"
-                :min="0.01"
-                :max="100"
-                :step="0.5"
-                @update:value="(v: number | null) => set('shiftVideo', v ?? 12)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">shift (audio)</span>
-              <n-input-number
-                :value="cfg.shiftAudio"
-                size="small"
-                :min="0.01"
-                :max="100"
-                :step="0.5"
-                @update:value="(v: number | null) => set('shiftAudio', v ?? 3)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">用 sigmas</span>
-              <n-switch :value="cfg.useSigmas" @update:value="(v: boolean) => set('useSigmas', v)" />
-            </label>
-            <label class="f">
-              <span class="f-label">模型口</span>
-              <n-select
-                :value="cfg.runModel"
-                :options="RUN_MODEL_CHOICES.map((s) => ({ label: s, value: s }))"
-                size="small"
-                @update:value="(v: string) => set('runModel', v)"
-              />
-            </label>
-          </div>
-        </section>
-
-        <!-- 画布 -->
-        <section class="panel">
-          <div class="panel-head"><span>画布与时长</span></div>
-          <div class="panel-body form">
-            <label class="f">
-              <span class="f-label">宽</span>
-              <n-input-number
-                :value="cfg.width"
-                size="small"
-                :min="32"
-                :max="8192"
-                :step="32"
-                @update:value="(v: number | null) => set('width', v ?? 864)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">高</span>
-              <n-input-number
-                :value="cfg.height"
-                size="small"
-                :min="32"
-                :max="8192"
-                :step="32"
-                @update:value="(v: number | null) => set('height', v ?? 480)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">参考图上限</span>
-              <n-input-number
-                :value="cfg.refMaxSize"
-                size="small"
-                :min="32"
-                :max="8192"
-                :step="32"
-                @update:value="(v: number | null) => set('refMaxSize', v ?? 1024)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">帧率</span>
-              <n-input-number
-                :value="cfg.frameRate"
-                size="small"
-                :min="1"
-                :max="240"
-                :step="1"
-                @update:value="(v: number | null) => set('frameRate', v ?? 24)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">总帧数</span>
-              <n-input-number
-                :value="cfg.totalFrames"
-                size="small"
-                :min="0"
-                :step="1"
-                @update:value="(v: number | null) => set('totalFrames', v ?? 0)"
-              />
-            </label>
-            <div class="f-hint" style="display: flex; align-items: center; gap: 4px">
-              填 0 = 跟随时间线的实际总帧数
-              <InfoTip size="sm" :width="280" text="宽高必须是 32 的倍数（r2v 后端强校验）。" />
-            </div>
-          </div>
-        </section>
-
-        <!-- 二采（默认展开：跑不跑二采是每次出片都要确认的决策） -->
-        <section class="panel">
-          <div class="fold-head adv" :class="{ open: secondOpen }" @click="secondOpen = !secondOpen">
-            <div class="row" style="gap: 8px; min-width: 0">
-              <span class="fold-caret" :class="{ open: secondOpen }">▶</span>
-              <span>二级采样</span>
-              <span class="adv-tag">高级</span>
-            </div>
-            <span class="disclosure-tail">
-              <span class="fold-summary">
-                {{ hasUpscale ? '图中已接放大节点' : '图中没有放大节点' }}
-              </span>
-              <span class="disclosure-hint">{{ secondOpen ? '收起' : '展开' }}</span>
-            </span>
-          </div>
-          <div v-if="secondOpen" class="panel-body form">
-            <div class="f">
-              <span class="f-label">跑到哪一档</span>
-              <n-select
-                :value="stageValue"
-                :options="stageOptions"
-                size="small"
-                @update:value="(v: SecondStage) => patchStage(v)"
-              />
-            </div>
-            <label class="f">
-              <span class="f-label">二采模型口</span>
-              <n-select
-                :value="cfg.secondRunModel"
-                :options="RUN_MODEL_CHOICES.map((s) => ({ label: s, value: s }))"
-                size="small"
-                @update:value="(v: string) => set('secondRunModel', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">二采种子</span>
-              <n-input-number
-                :value="cfg.secondSeed"
-                size="small"
-                :min="0"
-                :step="1"
-                @update:value="(v: number | null) => set('secondSeed', v ?? SECOND_SEED_FIXED)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">二采采样器</span>
-              <n-select
-                :value="cfg.secondSampler"
-                :options="secondSamplerOptions"
-                size="small"
-                @update:value="(v: string) => set('secondSampler', v)"
-              />
-            </label>
-            <label class="f">
-              <span class="f-label">二采 sigmas</span>
-              <n-input
-                :value="cfg.secondSigmas"
-                size="small"
-                placeholder="留空 = 用图上接线；例：0.85, 0.5"
-                @update:value="(v: string) => set('secondSigmas', v)"
-              />
-            </label>
-            <div class="f-hint" style="display: flex; align-items: center; gap: 4px">
-              三档 = 节点上三条不同的路径
-              <InfoTip
-                :width="420"
-                text="「仅一采」不碰二采；「一采+二采」同一次里连着跑，一采只采样不解码、二采拿它的 latent 出片（节点侧 second_only）；「仅二采」不跑一采，直接把磁盘上已有的一采缓存 latent 放大重采样（节点侧靠时间线的 secondSample）。&#10;二采的分辨率与 sigmas 在交付页那一组里改。"
-              />
-            </div>
-          </div>
-        </section>
+        <RunParamForm :config="cfg" :api="api" :sections="['sample', 'canvas', 'second']" />
 
         <!-- 多卡 -->
         <section class="panel">

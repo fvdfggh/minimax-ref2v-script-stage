@@ -3,6 +3,7 @@ import {
   buildBeatSplitMessages,
   buildBeatWriteMessages,
   buildEntityWriteMessages,
+  buildSheetPromptMessages,
   type BeatWriteInput,
   type EntityWriteInput
 } from './assist'
@@ -158,5 +159,47 @@ describe('单点助手：主体的描述字段', () => {
     expect(t).toContain('陈默推门进来，外套湿透。')
     expect(t).toContain('林晚')
     expect(t).toContain('【当前写法】三十岁上下，脸瘦，下颌线明显')
+  })
+})
+
+describe('buildSheetPromptMessages：三个槽位各写各的', () => {
+  const base = {
+    name: 'Lin Wan',
+    look: '短发，眼下有一颗痣',
+    costume: '藏青针织衫，个子偏瘦',
+    variant: '染了亚麻色头发'
+  }
+
+  const system = (slot: 'master' | 'head' | 'view') =>
+    buildSheetPromptMessages({ ...base, slot }).find((m) => m.role === 'system')!.content
+  const user = (slot: 'master' | 'head' | 'view') =>
+    buildSheetPromptMessages({ ...base, slot }).find((m) => m.role === 'user')!.content
+
+  it('基模头只写脸，明确禁止设计服装，也不把服装喂进去', () => {
+    expect(system('master')).toContain('基模头')
+    expect(system('master')).toContain('绝对不写衣服')
+    expect(user('master')).toContain('【长相】')
+    // 喂了服装模型就会画进头肩像里 —— 这一步必须剪掉
+    expect(user('master')).not.toContain('【服装与身形】')
+    expect(user('master')).toContain('请直接输出这句基模头出图提示词')
+  })
+
+  it('组头是编辑指令：先写死别换脸，只改造型', () => {
+    expect(system('head')).toContain('组头')
+    expect(system('head')).toContain('keep the exact same person')
+    expect(user('head')).toContain('【造型变体】染了亚麻色头发')
+    expect(user('head')).not.toContain('【服装与身形】')
+  })
+
+  it('三视图才带服装，并要求全身正侧背', () => {
+    expect(system('view')).toContain('三视图')
+    expect(user('view')).toContain('【服装与身形】藏青针织衫')
+    expect(user('view')).toContain('请直接输出这句三视图出图提示词')
+  })
+
+  it('不传 slot 时退回三视图（老调用方不受影响）', () => {
+    const legacy = buildSheetPromptMessages(base)
+    const view = buildSheetPromptMessages({ ...base, slot: 'view' })
+    expect(legacy).toEqual(view)
   })
 })

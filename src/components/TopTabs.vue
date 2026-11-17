@@ -47,6 +47,20 @@ function active(path: string): boolean {
       lastScriptPath 只被剧本台侧的导航更新，所以从运行台点回来落点稳定。
     -->
     <router-link :to="lastScriptPath" class="tt-item" :class="{ on: active('/') }">剧本台</router-link>
+    <!--
+      「镜头模板」夹在剧本台与运行台之间：它管的是"怎么拍"的知识 —— 白模模板
+      与提示词模板两类，和剧本台（故事内容）、运行台（跑任务）是三个不同的工作面。
+    -->
+    <router-link to="/templates" class="tt-item" :class="{ on: active('/templates') }">
+      镜头模板
+    </router-link>
+    <!--
+      角色预演台：独立于模板 tab。台上只有角色、没有场景 —— 摆站位、套机位、
+      抽干净的参考白模帧。它不属于"库"，所以不塞进 /templates 的页内视图。
+    -->
+    <router-link to="/previs" class="tt-item" :class="{ on: active('/previs') }">
+      角色预演
+    </router-link>
     <router-link to="/studio" class="tt-item" :class="{ on: active('/studio') }">
       运行台
       <span v-if="comfyRunning" class="tt-live" :title="`ComfyUI 在跑 ${comfyRunning} 条`">
