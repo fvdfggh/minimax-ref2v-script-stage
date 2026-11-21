@@ -311,7 +311,7 @@ function openEpisode(job: HubJob) {
 .jv-note {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -343,13 +343,16 @@ function openEpisode(job: HubJob) {
   cursor: pointer;
   margin-bottom: 4px;
   background: var(--panel);
+  transition: border-color 0.12s, background 0.12s;
 }
 .jv-row:hover {
-  border-color: var(--line);
+  border-color: var(--click-line);
+  background: var(--click-bg);
 }
 .jv-row.on {
   border-color: var(--accent);
   background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .jv-row-l1,
 .jv-row-l2 {
@@ -359,7 +362,7 @@ function openEpisode(job: HubJob) {
 }
 .jv-row-l2 {
   margin-top: 4px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   justify-content: space-between;
 }
 .jv-dot {
@@ -381,7 +384,7 @@ function openEpisode(job: HubJob) {
   font-size: 13px;
 }
 .jv-state {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   flex: 0 0 auto;
 }
@@ -390,7 +393,7 @@ function openEpisode(job: HubJob) {
   flex-direction: column;
   gap: 4px;
   padding: 10px 4px;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .jv-detail-head {
   display: flex;
@@ -405,7 +408,7 @@ function openEpisode(job: HubJob) {
   font-weight: 600;
 }
 .jv-detail-head .mono {
-  font-size: 11px;
+  font-size: var(--fs-base);
   margin-top: 3px;
 }
 .jv-kv {
@@ -418,12 +421,12 @@ function openEpisode(job: HubJob) {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   min-width: 0;
 }
 .jv-kv span {
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .jv-kv b {
   font-weight: 500;
@@ -444,7 +447,7 @@ function openEpisode(job: HubJob) {
 }
 .jv-skip,
 .jv-text {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   word-break: break-all;
   white-space: pre-wrap;
@@ -454,19 +457,19 @@ function openEpisode(job: HubJob) {
   align-items: baseline;
   gap: 8px;
   padding: 4px 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   word-break: break-all;
 }
 .jv-voice-desc {
   margin-top: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.7;
 }
 .jv-log[data-level='error'] {
   color: var(--warn);
 }
 .jv-log .mono {
-  font-size: 11px;
+  font-size: var(--fs-base);
   flex: 0 0 auto;
 }
 .jv-acts {

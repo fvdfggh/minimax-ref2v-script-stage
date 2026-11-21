@@ -30,7 +30,7 @@ import {
   STATUS_LABEL,
   catLabel,
   checksFor,
-  composePrompt,
+  composeBrief,
   defaultFrame,
   kindMeta,
   laneOf,
@@ -63,8 +63,19 @@ import { useWorkflowStore } from '@/stores/workflow'
 import { useProviderStore } from '@/stores/provider'
 import { useTemplatePromptEn } from '@/composables/useTemplatePromptEn'
 import {
+  applyTemplateStagePatch,
+  buildTemplateStageMessages,
+  type TemplateStagePatch
+} from '@/core/llm/templateStage'
+import { buildVideoStageMessages } from '@/core/llm/templateVideo'
+import { buildTemplateWriteMessages, cleanTemplateText, type TemplateWriteField } from '@/core/llm/templateWrite'
+import { buildTemplateJudgeMessages, parseJudgeReply, type TemplateJudgeReply } from '@/core/llm/templateJudge'
+import AiWrite from '@/components/common/AiWrite.vue'
+import { MAX_VIDEO_BYTES, assetKindOf, videoToFrames } from '@/core/storyMedia'
+import {
   backendArchiveTemplateClips,
   backendTemplateAssetUrl,
+  backendTemplateClipUrl,
   backendUploadTemplateAsset
 } from '@/core/backend'
 import type { ImageRef } from '@/stores/images'
@@ -128,7 +139,7 @@ const members = computed<TemplateCastMember[]>(() => (cast.items.length ? cast.i
  * 只挂一个，换个入口就静默不执行 —— 而这里的失败是「产物没进剧本台」，不报错、看不见。
  */
 function boot(): void {
-  templates.load()
+  void templates.load()
   void cast.load()
   void run.load().catch(() => undefined)
   void workflow.load().catch(() => undefined)
@@ -205,8 +216,65 @@ function onCastLocked(): void {
 }
 
 function resetFrame(): void {
-  tpl.value.frame = defaultFrame(tpl.value.cast)
+  tpl.value.frame = defaultFrame(tpl.value.cast, tpl.value.stage.group?.n)
   commit()
+}
+
+/* ── 提示词模板：AI 写指令 / 画面描述 ────────────────────────────── */
+
+/*
+ * 和剧本台那两颗 ✨ 同一条路：一次只写一个字段，写进原输入框。
+ *
+ * 两条都不让人名、地点、光混进来 —— 模板要跨项目复用，写死「苏禾在雨里」
+ * 这条模板就只能在那一集用了。提示词正文若已被手改（locked），这里改了
+ * 也不会进提交，所以写完要明确提醒一次，而不是让人以为已经生效。
+ */
+const aiTextBusy = ref<'' | TemplateWriteField>('')
+
+const AI_TEXT_PRESETS: Record<TemplateWriteField, string[]> = {
+  line: ['固定机位，不要运动', '只给一种运镜：缓推近', '写人的动作，不写机位'],
+  frame: ['只改站位与景别，不写光', '让主体彼此不遮挡', '按当前人数档重写']
+}
+
+async function aiWriteText(field: TemplateWriteField, brief: string): Promise<void> {
+  const t = tpl.value
+  if (t.kind !== 'prompt' || readonly.value || aiTextBusy.value) return
+  if (!provider.ready) {
+    message.warning('AI 写模板要先在「设置 → 模型」里配一个供应商')
+    return
+  }
+  aiTextBusy.value = field
+  try {
+    const [system, user] = buildTemplateWriteMessages({
+      field,
+      lane: laneOf(t),
+      name: t.name,
+      cast: t.cast,
+      groupN: t.stage.group?.n,
+      line: t.line,
+      current: field === 'line' ? t.line : t.frame || defaultFrame(t.cast, t.stage.group?.n),
+      requirement: brief.trim() || undefined
+    })
+    const raw = await provider.callText([system, user], {
+      temperature: 0.6,
+      label: `写模板${field === 'line' ? '指令' : '画面描述'} · ${t.name}`
+    })
+    const text = cleanTemplateText(raw)
+    if (!text) throw new Error('模型没写出内容，换一句要求再试一次')
+    if (field === 'line') t.line = text
+    else t.frame = text
+    commit()
+    message.success(field === 'line' ? '指令已写入' : '画面描述已写入')
+    if (t.prompt.locked) {
+      message.warning('提示词正文是手改的，这里改了它不会跟着变；要同步就点提示词卡里的「还原」', {
+        duration: 9000
+      })
+    }
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 9000 })
+  } finally {
+    aiTextBusy.value = ''
+  }
 }
 
 /* ── 白模模板：槽位 / 机位 ────────────────────────────────────────── */
@@ -272,8 +340,17 @@ function setFov(value: number): void {
 }
 
 function setGroupCount(value: number): void {
-  if (!tpl.value.stage.group) return
-  tpl.value.stage.group.n = value
+  const group = tpl.value.stage.group
+  if (!group) return
+  /*
+   * 默认画面描述里写着人数（「背景约 6 人」）。还是默认句时跟着改，
+   * 否则白模里 6 个人、提示词里说 8 个 —— 这种不一致模型不会报错，只会照错的演。
+   */
+  const wasDefault = tpl.value.frame.trim() === defaultFrame(tpl.value.cast, group.n).trim()
+  group.n = value
+  if (wasDefault || !tpl.value.frame.trim()) {
+    tpl.value.frame = defaultFrame(tpl.value.cast, value)
+  }
   commit()
 }
 
@@ -281,6 +358,173 @@ function setGroupSpread(value: number): void {
   if (!tpl.value.stage.group) return
   tpl.value.stage.group.spread = value
   commit()
+}
+
+/* ── 白模搭景：一句话让 AI 改站位 / 动作 / 机位 / 时长 ────────────── */
+
+const stageAsk = ref('')
+const stageBusy = ref(false)
+/** 上一轮 AI 改动的快照：一次只留一轮，够用来反悔 */
+const stageUndo = ref<{ tplId: string; snapshot: string } | null>(null)
+
+watch(
+  () => tpl.value.id,
+  () => {
+    stageAsk.value = ''
+    stageUndo.value = null
+  }
+)
+
+function snapshotStage(t: ShotTemplate): string {
+  return JSON.stringify({ cast: t.cast, stage: t.stage, camera: t.camera, frame: t.frame, prompt: t.prompt })
+}
+
+async function askStage(): Promise<void> {
+  const t = tpl.value
+  const ask = stageAsk.value.trim()
+  if (t.kind !== 'white') return
+  if (!ask) {
+    message.info('先说一句要怎么改：比如「让苏禾退到后景、转向画面右侧；机位改成缓缓推近，时长 6 秒」')
+    return
+  }
+  if (!provider.ready) {
+    message.warning('AI 改白模要先在「设置 → 模型」里配一个供应商')
+    return
+  }
+  stageBusy.value = true
+  try {
+    const [system, user] = buildTemplateStageMessages(t, members.value, ask)
+    const patch = await provider.callJson<TemplateStagePatch>([system, user], {
+      temperature: 0.2,
+      label: `白模搭景 · ${t.name}`
+    })
+    const snapshot = snapshotStage(t)
+    const result = applyTemplateStagePatch(t, patch, members.value)
+    if (!result.changes.length) {
+      message.warning(
+        [patch.summary, ...result.warnings, result.notes].filter(Boolean).join('；') ||
+          'AI 没给出可执行的改动，换个说法再试一次',
+        { duration: 9000 }
+      )
+      return
+    }
+    stageUndo.value = { tplId: t.id, snapshot }
+    templates.save(t)
+    const warn = result.warnings.length ? `（跳过 ${result.warnings.length} 处：${result.warnings.join('；')}）` : ''
+    message.success(`AI 已改：${result.changes.join('；')}${warn}`, { duration: 8000 })
+    if (result.notes) message.info(result.notes, { duration: 9000 })
+    if (t.prompt.locked) {
+      message.warning('提示词正文是手改的，白模改了它不会跟着变；要同步就点提示词卡里的「还原」', {
+        duration: 9000
+      })
+    }
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 12000 })
+  } finally {
+    stageBusy.value = false
+  }
+}
+
+/* ── 视频转白模：传一段参考视频，按画面还原站位 / 动作 / 机位 ────── */
+
+const videoInput = ref<HTMLInputElement | null>(null)
+const videoBusy = ref(false)
+const videoStatus = ref('')
+
+function pickVideo(): void {
+  if (videoBusy.value || stageBusy.value) return
+  videoInput.value?.click()
+}
+
+async function onVideoPicked(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0] ?? null
+  // 清空 value：连续选同一个文件也要再触发一次 change
+  input.value = ''
+  if (file) await convertVideo(file)
+}
+
+/**
+ * 抽帧 → 视觉模型还原 → 落成与「一句改白模」同一份补丁。
+ *
+ * 不是逐帧动作捕捉：白模只有离散词表，能还原的是人数、相对站位、朝向、
+ * 这一段最主要的动作与运镜。原视频不上传，帧在本地抽完直接发给模型。
+ */
+async function convertVideo(file: File): Promise<void> {
+  const t = tpl.value
+  if (t.kind !== 'white' || readonly.value) return
+  if (!provider.ready) {
+    message.warning('视频转白模要先在「设置 → 模型」里配一个供应商')
+    return
+  }
+  if (assetKindOf(file) !== 'video') {
+    message.warning('只收视频：mp4 / webm / mov / m4v')
+    return
+  }
+  if (file.size > MAX_VIDEO_BYTES) {
+    message.warning(`视频超过 ${Math.round(MAX_VIDEO_BYTES / 1048576)} MB，先压一下再传`)
+    return
+  }
+  videoBusy.value = true
+  videoStatus.value = '读视频、抽帧…'
+  try {
+    const { frames, duration, times } = await videoToFrames(file, 6)
+    if (!frames.length) throw new Error('这个视频抽不出画面，换一个 mp4(H.264) 再试')
+    videoStatus.value = `已抽 ${frames.length} 帧 · AI 还原站位与机位…`
+    const [system, user] = buildVideoStageMessages(t, members.value, { frames, duration, times })
+    const patch = await provider.callJson<TemplateStagePatch>([system, user], {
+      temperature: 0.2,
+      label: `视频转白模 · ${t.name}`
+    })
+    const snapshot = snapshotStage(t)
+    const result = applyTemplateStagePatch(t, patch, members.value)
+    if (!result.changes.length) {
+      message.warning(
+        [patch.summary, ...result.warnings, result.notes].filter(Boolean).join('；') ||
+          '没从视频里还原出可执行的改动，换一段动作更清楚的视频再试',
+        { duration: 9000 }
+      )
+      return
+    }
+    stageUndo.value = { tplId: t.id, snapshot }
+    templates.save(t)
+    const warn = result.warnings.length ? `（跳过 ${result.warnings.length} 处：${result.warnings.join('；')}）` : ''
+    message.success(`已按视频还原：${result.changes.join('；')}${warn}`, { duration: 9000 })
+    if (result.notes) message.info(result.notes, { duration: 9000 })
+    if (t.prompt.locked) {
+      message.warning('提示词正文是手改的，白模改了它不会跟着变；要同步就点提示词卡里的「还原」', {
+        duration: 9000
+      })
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    // 纯文本模型收到 image_url 的报错措辞各家不同，统一翻成「换个能看图的模型」
+    if (/image|vision|video|multimodal|视觉|图片|unsupported.*content|content.*type/i.test(msg)) {
+      message.error(
+        `当前模型「${provider.current?.model ?? ''}」可能不支持读图：${msg}。到「设置 → 模型」换成支持视觉输入的模型再试。`,
+        { duration: 12000 }
+      )
+    } else {
+      message.error(msg, { duration: 12000 })
+    }
+  } finally {
+    videoBusy.value = false
+    videoStatus.value = ''
+  }
+}
+
+function undoStage(): void {
+  const u = stageUndo.value
+  if (!u || u.tplId !== tpl.value.id) return
+  const snap = JSON.parse(u.snapshot) as Pick<ShotTemplate, 'cast' | 'stage' | 'camera' | 'frame' | 'prompt'>
+  tpl.value.cast = snap.cast
+  tpl.value.stage = snap.stage
+  tpl.value.camera = snap.camera
+  tpl.value.frame = snap.frame
+  tpl.value.prompt = snap.prompt
+  stageUndo.value = null
+  templates.save(tpl.value)
+  message.success('已撤回上次 AI 改动')
 }
 
 /* ── 提交 prompt ──────────────────────────────────────────────────── */
@@ -295,8 +539,6 @@ function setGroupSpread(value: number): void {
  * 那一两个词条，固定段落永远现拼 —— 界面显示的永远和要交的一致。
  */
 const promptText = computed(() => promptOf(tpl.value, members.value))
-/** 默认展开：这一块是出片交的东西，收成两行摘要等于让人闭着眼跑 */
-const showPrompt = ref(true)
 const promptView = ref<'zh' | 'en'>('zh')
 
 const pe = useTemplatePromptEn()
@@ -319,14 +561,19 @@ function onPrompt(value: string): void {
 
 function resetPrompt(): void {
   tpl.value.prompt.locked = false
-  tpl.value.prompt.text = composePrompt(tpl.value, members.value)
+  tpl.value.prompt.text = composeBrief(tpl.value, members.value)
   commit()
 }
 
 async function translatePrompt(force = false): Promise<void> {
   try {
     await pe.translate(tpl.value, { force })
-    message.success(force ? '已重译：出片交的是这一份' : '已补齐英文词条：出片交的是这一份')
+    message.success(
+      force
+        ? '已重译：出片交的是这一份（主体英文是班子里共用的，这一下也会一并刷新）'
+        : '已补齐英文词条：出片交的是这一份',
+      { duration: force ? 6000 : 3000 }
+    )
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e), { duration: 12000 })
   }
@@ -348,7 +595,8 @@ function toggleCheck(key: CheckKey, value: boolean): void {
 }
 
 function listTemplate(): void {
-  tpl.value.prompt.text = promptOf(tpl.value)
+  // 用当前班子拼：不传的话会掉回内置班子，收录的那一刻正文就和人看到的不一样了
+  tpl.value.prompt.text = promptOf(tpl.value, members.value)
   templates.setListed(tpl.value.id, true)
   message.success('已加入「模板」：这条之后只读，要改请复制新版本')
 }
@@ -365,9 +613,10 @@ function makeCopy(): void {
   emit('open', copy.id)
 }
 
-function remove(): void {
-  templates.remove(tpl.value.id)
-  message.success('模板已删除')
+async function remove(): Promise<void> {
+  const name = tpl.value.name
+  await templates.remove(tpl.value.id)
+  message.success(`已删除「${name}」，名下产物一并清掉`)
 }
 
 /* ── 产物落盘 ─────────────────────────────────────────────────────── */
@@ -494,11 +743,23 @@ async function recordWhite(): Promise<void> {
       out.blob
     )
     const url = backendTemplateAssetUrl(fileName)
+    /*
+     * 顺手留一张首帧静图。录像在卡片上直接播；某些浏览器不给自动播，
+     * 或者文件被清掉了，封面还能退回到这一帧，不至于整张卡变空白。
+     */
+    let coverUrl = ''
+    try {
+      const still = shot.captureAt([0], 960)[0]
+      if (still) coverUrl = await uploadArtifact(still, `white_previs_${t.id}_${stamp}_f0`)
+    } catch {
+      /* 静帧拿不到不影响录像：卡片有录制态就播，没有就退回标题占位 */
+    }
     const base = trialBase(pe.textOf(t) || promptText.value)
     if (base) {
       templates.addTrial(t.id, {
         ...base,
         whiteClip: url,
+        cover: coverUrl || undefined,
         verdict: 'unknown',
         faults: [],
         note: `白模预演录像 · ${t.stage.durationSec.toFixed(1)}s 整镜`
@@ -562,7 +823,7 @@ const cfg = computed(() => run.configs.find((c) => c.id === props.cfgId) ?? null
 
 const videoBlockers = computed(() => {
   const out: string[] = []
-  if (!wf.value?.api) out.push('没有可用的工作流：运行台 → 工作流里导入 API JSON')
+  if (!wf.value) out.push('没有选工作流：运行台顶部先选一份（只用来给这一跑起名）')
   if (!cfg.value) out.push('没有运行配置：运行台 → 配置里新建一套（地址 + 显卡）')
   /*
    * 交的是英文终稿。没译过就得现译，而现译要模型供应商 —— 缺它的时候
@@ -579,7 +840,7 @@ async function submitVideo(): Promise<void> {
   const t = tpl.value
   const w = wf.value
   const c = cfg.value
-  if (!w?.api || !c || videoBlockers.value.length) return
+  if (!w || !c || videoBlockers.value.length) return
   busy.value = 'video'
   try {
     /*
@@ -597,11 +858,8 @@ async function submitVideo(): Promise<void> {
       episodeId: '',
       episodeName: `模板试拍_${t.id}`,
       templateName: w.name,
-      api: w.api,
-      values: w.values as Record<string, string | number | boolean>,
       timeline: built.timeline,
-      packBlob: c.usePackImport ? built.blob : null,
-      packFilename: built.filename,
+      packBlob: built.blob,
       config: c
     })
     const base = trialBase(prompt)
@@ -666,16 +924,108 @@ watch([() => tpl.value.id, () => templates.items.length], () => {
 
 /* ── 判定 ─────────────────────────────────────────────────────────── */
 
+/* 判定与失败原因不是内容编辑：走 setTrialVerdict，不刷 updatedAt（卡片不跳位置） */
 function setVerdict(trial: TemplateTrial, verdict: TemplateTrial['verdict']): void {
-  trial.verdict = verdict
-  templates.save(tpl.value)
+  templates.setTrialVerdict(tpl.value.id, trial.id, { verdict })
 }
 
 function toggleFault(trial: TemplateTrial, fault: string): void {
-  trial.faults = trial.faults.includes(fault)
+  const faults = trial.faults.includes(fault)
     ? trial.faults.filter((f) => f !== fault)
     : [...trial.faults, fault]
-  templates.save(tpl.value)
+  templates.setTrialVerdict(tpl.value.id, trial.id, { faults })
+}
+
+/* ── 试次：AI 判片（抽帧 → 视觉模型粗判） ─────────────────────────── */
+
+/*
+ * 判的是「这条模板被演出来没有」，不是片子好不好看。和「传视频转白模」
+ * 同一条取帧路：片子在本机读、帧在本地抽，只把几帧发给模型。
+ *
+ * 结果只写判档与故障点 —— 这两项在界面上本来就由人填、也随时能改；
+ * 理由只当提示弹一次，不覆盖试次的 note（那是这一跑做了什么，不是评价）。
+ * 没有可读画面（只有 ComfyUI 缓存坐标、还没收）时不出现这颗按钮。
+ */
+const judgingTrial = ref('')
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('读图失败'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+async function urlToDataUrl(url: string): Promise<string> {
+  if (url.startsWith('data:')) return url
+  const resp = await fetch(url, { cache: 'no-store' })
+  if (!resp.ok) throw new Error(`读不到这张图（HTTP ${resp.status}）`)
+  return blobToDataUrl(await resp.blob())
+}
+
+/** 片子按时间抽 6 帧；白模录像与 AI 成片走同一条 —— 判的都是"动作连起来对不对" */
+async function clipFrames(url: string): Promise<string[]> {
+  const resp = await fetch(url, { cache: 'no-store' })
+  if (!resp.ok) throw new Error(`读不到这条片子（HTTP ${resp.status}）`)
+  const { frames } = await videoToFrames(await resp.blob(), 6)
+  return frames
+}
+
+async function framesForTrial(trial: TemplateTrial): Promise<string[]> {
+  if (trial.video) {
+    const frames = await clipFrames(backendTemplateClipUrl(trial.video))
+    if (frames.length) return frames
+  }
+  if (trial.whiteClip) {
+    const frames = await clipFrames(trial.whiteClip)
+    if (frames.length) return frames
+  }
+  const urls = [...(trial.frames ?? []), trial.cover ?? ''].filter(Boolean).slice(0, 6)
+  return Promise.all(urls.map(urlToDataUrl))
+}
+
+const JUDGE_LABEL: Record<TemplateJudgeReply['verdict'], string> = {
+  pass: '过',
+  usable: '可用',
+  fail: '挂'
+}
+
+async function judgeTrial(trial: TemplateTrial): Promise<void> {
+  const t = tpl.value
+  if (judgingTrial.value) return
+  if (!provider.ready) {
+    message.warning('AI 判片要先在「设置 → 模型」里配一个供应商')
+    return
+  }
+  judgingTrial.value = trial.id
+  try {
+    const frames = await framesForTrial(trial)
+    if (!frames.length) throw new Error('这一条没有可读的画面：先收片子，或抽 3 帧')
+    const [system, user] = buildTemplateJudgeMessages(t, frames)
+    const raw = await provider.callJson<unknown>([system, user], {
+      temperature: 0.2,
+      label: `AI 判片 · ${t.name}`
+    })
+    const result = parseJudgeReply(raw)
+    templates.setTrialVerdict(t.id, trial.id, { verdict: result.verdict, faults: result.faults })
+    const faults = result.faults.length ? ` · ${result.faults.join('、')}` : ''
+    message.success(`AI 判：${JUDGE_LABEL[result.verdict]}${faults}（可以再手改）`, { duration: 7000 })
+    if (result.reason) message.info(`AI：${result.reason}`, { duration: 12000 })
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    // 和「传视频转白模」同一类报错：模型可能读不了图，别让人以为是片子坏了
+    if (/image|vision|video|multimodal|视觉|图片|unsupported.*content|content.*type/i.test(msg)) {
+      message.error(
+        `当前模型「${provider.current?.model ?? ''}」可能不支持读图：${msg}。到「设置 → 模型」换成支持视觉输入的模型再试。`,
+        { duration: 12000 }
+      )
+    } else {
+      message.error(msg, { duration: 12000 })
+    }
+  } finally {
+    judgingTrial.value = ''
+  }
 }
 
 </script>
@@ -748,7 +1098,8 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
           <template #trigger>
             <n-button size="small" quaternary>删除</n-button>
           </template>
-          删掉这条模板？已经用到它的片子不受影响。
+          删掉这条模板？名下试次与产物文件会一并清掉。已经用到它的片子不受影响（像素早就复制进素材库），
+          但那 {{ tpl.uses }} 处选用记录会显示「已删除」。
         </n-popconfirm>
         <n-popconfirm v-if="!checksReady" @positive-click="listTemplate">
           <template #trigger>
@@ -776,6 +1127,25 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
             <h4>画面</h4>
             <span class="sec-badge" :class="`k-${tpl.kind}`">{{ kMeta.mode }}</span>
             <span class="sec-hint">{{ kMeta.canvas }}</span>
+            <!-- 指令是提示词模板的本体：给它一颗 AI，写出来的是能跨项目复用的一句，不是这一集的剧情 -->
+            <AiWrite
+              v-if="isPrompt"
+              variant="chip"
+              label="AI 写指令"
+              :title="`AI 写${LANE_LABEL[laneOf(tpl)]}指令`"
+              hint="只写这一句：不写人名、场景、光；要能换项目复用。"
+              :presets="AI_TEXT_PRESETS.line"
+              :busy="aiTextBusy === 'line'"
+              :disabled="readonly || !provider.ready || !!aiTextBusy"
+              :disabled-reason="
+                readonly
+                  ? '已加入「模板」，只读；要改请复制新版本'
+                  : provider.ready
+                    ? '另一项正在生成'
+                    : '还没配置文本模型'
+              "
+              @run="(b: string) => aiWriteText('line', b)"
+            />
             <span v-if="isPrompt" class="card-meta" :class="{ over: lineCount > 60 }">{{ lineCount }} 字</span>
             <span v-else class="card-meta">{{ CAST_LABEL[String(tpl.cast)] }} · {{ tpl.stage.slots.length }} 槽位</span>
           </div>
@@ -812,6 +1182,23 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
                 class="frame-inline"
                 @update:value="onFrame"
               />
+              <AiWrite
+                variant="icon"
+                class="frame-ai"
+                title="画面描述"
+                hint="只写谁在画内、占多大、在哪；按人数档用 <Subject N> 指代。"
+                :presets="AI_TEXT_PRESETS.frame"
+                :busy="aiTextBusy === 'frame'"
+                :disabled="readonly || !provider.ready || !!aiTextBusy"
+                :disabled-reason="
+                  readonly
+                    ? '已加入「模板」，只读；要改请复制新版本'
+                    : provider.ready
+                      ? '另一项正在生成'
+                      : '还没配置文本模型'
+                "
+                @run="(b: string) => aiWriteText('frame', b)"
+              />
               <button
                 v-if="!readonly"
                 class="link frame-reset"
@@ -821,9 +1208,61 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
             </div>
           </div>
 
-          <!-- 摆出来：站位 + 动作 + 机位，白模里直接看 -->
+          <!-- 摆出来：站位 + 动作 + 机位，白模里直接看；想改就说一句，让 AI 落到槽位上 -->
           <div v-else class="stage-wrap">
             <WhiteStage ref="stage" :template="tpl" :cast="members" />
+            <div v-if="!readonly" class="ai-stage">
+              <div class="ai-stage-head">
+                <b>让 AI 改白模</b>
+                <span>说一句：站位 / 动作 / 机位 / 时长</span>
+                <button
+                  v-if="stageUndo && stageUndo.tplId === tpl.id"
+                  class="link ai-undo"
+                  :disabled="stageBusy"
+                  @click="undoStage"
+                >撤回上次 AI 改动</button>
+              </div>
+              <div class="ai-stage-row">
+                <n-input
+                  :value="stageAsk"
+                  size="small"
+                  :disabled="stageBusy || videoBusy"
+                  placeholder="例：苏禾退到后景、转向画面右侧；机位缓缓推近，时长 6 秒"
+                  @update:value="(v: string) => (stageAsk = v)"
+                />
+                <n-button
+                  size="small"
+                  type="primary"
+                  :loading="stageBusy"
+                  :disabled="!stageAsk.trim() || videoBusy"
+                  @click="askStage"
+                >让 AI 改</n-button>
+              </div>
+              <div class="ai-stage-row ai-video">
+                <n-button
+                  size="small"
+                  :loading="videoBusy"
+                  :disabled="stageBusy"
+                  @click="pickVideo"
+                >传视频 · 转白模</n-button>
+                <span class="ai-video-hint">
+                  {{
+                    videoStatus ||
+                    '按参考视频还原站位、动作与机位；帧在本地抽，原视频不上传'
+                  }}
+                </span>
+                <input
+                  ref="videoInput"
+                  class="ai-video-file"
+                  type="file"
+                  accept="video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
+                  @change="onVideoPicked"
+                />
+              </div>
+              <p v-if="!provider.ready" class="ai-stage-note">
+                还没配模型供应商：去「设置 → 模型」配一个，这里就能用了。
+              </p>
+            </div>
           </div>
         </section>
 
@@ -879,27 +1318,29 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
         </div>
 
         <!--
-          提交 prompt：分「看」和「交」两层。
-          中文那份是给人读改的，出片时交的是英文终稿（和剧本台同一条规矩：
-          中文只用于看，模型收英文）。以前把中文直接当段正文交上去，
-          等于把「看的那一份」当成了实验结果。
+          提示词正文 —— 模板不接导演台，界面上只摊开「这一镜真正要人写的一段」。
+          六段式的其余段落（主体定义 / 摘要 / 保持 / 声音 / 参考图）由提交时按
+          测试条件固定拼装，不摊开给人改，也不在这里显示。
+          中文是看与改的那一份；英文终稿只读，中文改过要重译。
         -->
         <div class="card">
           <div class="card-head">
-            <h4>提交 prompt</h4>
-            <span class="card-hint" :class="{ edited: promptView === 'zh' && tpl.prompt.locked, warn: promptView === 'en' && enState !== 'ok' }">
+            <h4>提示词正文</h4>
+            <span
+              class="card-hint"
+              :class="{ edited: promptView === 'zh' && tpl.prompt.locked, warn: promptView === 'en' && enState !== 'ok' }"
+            >
               {{
                 promptView === 'zh'
                   ? tpl.prompt.locked
-                    ? '中文 · 已手改（只用于看）'
+                    ? '已手改 · 出片就按这一段'
                     : isPrompt
-                      ? '中文 · 模板 + 测试条件拼成'
-                      : '中文 · 由槽位自动生成'
+                      ? '按上面的指令与画面描述拼成 · 可直接改'
+                      : '按槽位自动生成 · 可直接改'
                   : enHint
               }}
             </span>
             <button v-if="promptView === 'zh' && tpl.prompt.locked && !readonly" class="link" @click="resetPrompt">还原</button>
-            <button class="link" @click="showPrompt = !showPrompt">{{ showPrompt ? '收起' : '展开' }}</button>
           </div>
 
           <!-- 两层各一份，不是「语言开关」：中文永远在，英文是另存的一份 -->
@@ -923,40 +1364,38 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 
           <template v-if="promptView === 'zh'">
             <n-input
-              v-if="showPrompt"
               type="textarea"
               size="small"
               :value="promptText"
               :readonly="readonly"
-              :autosize="{ minRows: 10, maxRows: 14 }"
+              :autosize="{ minRows: 6, maxRows: 12 }"
               class="prompt-box"
               @update:value="onPrompt"
             />
-            <p v-else class="prompt-peek">{{ promptText }}</p>
+            <p class="prompt-foot">
+              只写这一镜怎么演、怎么拍。主体定义、摘要、保持、声音、参考图这些段落提交时自动拼好，不用写。
+            </p>
           </template>
 
           <template v-else>
-            <!-- 英文是拼出来的：只读。要改措辞就改中文/主体外观，或点「重译」 -->
+            <!-- 英文是拼出来的：只读。要改措辞就改中文，或点「重译」 -->
             <p v-if="enMissing.length" class="pv-warn">
               还缺 {{ enMissing.length }} 个英文词条：{{ enMissing.slice(0, 4).join('、') }}{{ enMissing.length > 4 ? ' …' : '' }}
               —— 固定段落不用译，只有这几处要补
             </p>
             <n-input
-              v-if="showPrompt"
               type="textarea"
               size="small"
               :value="enText"
               :readonly="true"
-              :autosize="{ minRows: 10, maxRows: 14 }"
+              :autosize="{ minRows: 8, maxRows: 14 }"
               class="prompt-box en"
             />
-            <p v-else class="prompt-peek en" :class="{ empty: !enText }">
-              {{ enText || '还没拼出英文 —— 提交前必须先补齐词条（模型不收中文）' }}
-            </p>
             <p v-if="enLeftovers.length" class="pv-warn">
               译文里还残留中文：{{ enLeftovers.slice(0, 6).join('、') }}{{ enLeftovers.length > 6 ? ' …' : '' }}
               （<span class="mono">&lt;d&gt;</span> 里的台词不算）
             </p>
+            <p class="prompt-foot">英文是拼出来的：固定段落取常量，只有你写的中文需要译。</p>
           </template>
         </div>
 
@@ -1157,10 +1596,13 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
             <TrialList
               :trials="tpl.trials"
               :busy="archiving"
+              :judging="judgingTrial"
+              :judge-off="provider.ready ? '' : '还没配置文本模型：到「设置 → 模型」配一个能读图的模型'"
               :errors="clipError"
               :empty="isPrompt ? '跑一次才知道模型听没听懂 —— 别人说稳不代表你能用。' : '白模里站得对，出片未必对；跑一次再判。'"
               @verdict="setVerdict"
               @fault="toggleFault"
+              @judge="judgeTrial"
               @archive="(trial) => archiveTrials([trial])"
             />
           </div>
@@ -1220,9 +1662,11 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   background: var(--panel);
 }
 .pill {
-  padding: 1px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--fs-md);
+  line-height: 18px;
+  font-weight: 500;
   background: var(--panel-3);
   color: var(--label);
   white-space: nowrap;
@@ -1232,15 +1676,16 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 .pill.lane {
   border: 0;
   font-family: inherit;
-  font-weight: 400;
+  font-weight: 600;
   line-height: inherit;
   cursor: pointer;
   background: transparent;
-  box-shadow: inset 0 0 0 1px var(--line);
-  color: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--click-line);
+  color: var(--click-ink);
 }
 .pill.lane:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--click-bg);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 .pill.lane.ro {
@@ -1274,7 +1719,8 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   color: var(--warn-ink);
 }
 .d-issue {
-  font-size: 11px;
+  font-size: var(--fs-md);
+  font-weight: 600;
   color: var(--err);
 }
 /* 验收 + 删除/加入模板：单独一组，换行时整组靠右，不会散成左对齐的第二行 */
@@ -1288,22 +1734,26 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 /* 验收：现在是个可点的按钮（点开才是那两项勾选），所以先抹掉按钮的壳 */
 .d-progress {
-  border: 1px solid transparent;
-  background: transparent;
-  border-radius: 6px;
-  padding: 1px 6px;
-  font-size: 11px;
-  color: var(--muted);
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  border-radius: 7px;
+  padding: 3px 9px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  color: var(--click-ink);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .d-progress:hover {
-  border-color: var(--line);
-  background: var(--hover);
-  color: var(--text-2);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
+  color: var(--accent-ink);
 }
 .d-progress.full {
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
   color: var(--ok-ink);
 }
 /* 勾选气泡：n-popover raw，自己画框 */
@@ -1320,7 +1770,7 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .vp-line {
   margin: 0 0 2px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--warn-ink);
 }
@@ -1349,21 +1799,23 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   align-items: baseline;
   gap: 7px;
   padding: 0 2px;
+  flex-wrap: wrap;
 }
 .sec-head h4 {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: var(--fs-lg);
+  font-weight: 600;
   color: var(--text);
 }
 /* 表达方式徽标：「摆出来 / 写出来」—— 两条模板的差别全在这一处 */
 .sec-badge {
-  font-size: 9.5px;
-  line-height: 15px;
-  padding: 0 6px;
+  font-size: var(--fs-xs);
+  line-height: 17px;
+  font-weight: 600;
+  padding: 0 7px;
   border-radius: 999px;
   background: var(--panel-3);
-  color: var(--muted);
+  color: var(--label);
 }
 .sec-badge.k-white {
   background: var(--warn-soft);
@@ -1374,8 +1826,8 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   color: var(--accent-ink);
 }
 .sec-hint {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
 }
 .canvas {
   display: flex;
@@ -1384,9 +1836,9 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .canvas-foot {
   margin: 0;
-  font-size: 10px;
+  font-size: var(--fs-xs);
   line-height: 1.6;
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 /*
  * 画面描述：一句话的条件投影，折成一行挂在指令下面。
@@ -1405,8 +1857,9 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 .frame-label {
   flex: none;
   padding-top: 3px;
-  font-size: 11px;
-  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--label);
   white-space: nowrap;
   cursor: help;
 }
@@ -1429,13 +1882,18 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   padding: 0;
 }
 .frame-inline :deep(textarea) {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   padding: 2px 4px;
   color: var(--text-2);
 }
 .frame-reset {
   padding-top: 2px;
+  flex: none;
+}
+/* 小号 ✨ 与「还原」同高对齐：它也是这一行的一个动作 */
+.frame-ai {
+  margin-top: 3px;
   flex: none;
 }
 /*
@@ -1492,8 +1950,9 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   gap: 6px;
 }
 .pf-title {
-  font-size: 11px;
-  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--label);
   letter-spacing: 0.02em;
 }
 /* 每块取证是一个可点的胶囊：收起时它就是全部内容 */
@@ -1501,27 +1960,32 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--click-line);
   background: var(--panel);
-  color: var(--muted);
+  color: var(--click-ink);
   border-radius: 999px;
-  padding: 1px 9px;
-  line-height: 18px;
-  font-size: 10.5px;
+  padding: 2px 10px;
+  line-height: 20px;
+  font-size: var(--fs-md);
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .pf-chip:hover {
-  border-color: var(--accent-line);
-  color: var(--text-2);
+  border-color: var(--accent);
+  background: var(--click-bg);
+  color: var(--accent-ink);
 }
 .pf-chip.on {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-ink);
+  font-weight: 600;
 }
 .pf-chip .pf-warn {
   font-style: normal;
+  font-weight: 600;
   color: var(--warn-ink);
 }
 .pf-space {
@@ -1549,7 +2013,7 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .pf-blockers {
   margin: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--warn-ink);
 }
@@ -1586,13 +2050,13 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .card-head h4 {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: var(--fs-lg);
+  font-weight: 600;
   color: var(--text);
 }
 .card-hint {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
 }
 .card-hint.edited {
   color: var(--warn-ink);
@@ -1602,8 +2066,9 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .card-meta {
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--label);
   font-variant-numeric: tabular-nums;
 }
 .card-meta.over {
@@ -1624,6 +2089,56 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   background: var(--panel);
   padding: 6px;
 }
+/* 让 AI 改白模：贴着白模底下，改完立刻在画面里看到 */
+.ai-stage {
+  margin: 6px 2px 2px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: var(--panel-inset);
+}
+.ai-stage-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ai-stage-head b {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+.ai-stage-head span {
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
+}
+.ai-stage-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-stage-row :deep(.n-input) {
+  flex: 1 1 auto;
+}
+.ai-stage-note {
+  margin: 5px 0 0;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--warn-ink);
+}
+/* 第二行：传视频转白模。状态文字常驻，抽帧与模型推理都要等几秒，得看得见在动 */
+.ai-video {
+  margin-top: 6px;
+}
+.ai-video-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--muted-2);
+}
+.ai-video-file {
+  display: none;
+}
 .knobs {
   display: flex;
   flex-direction: column;
@@ -1640,18 +2155,19 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 10.5px;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--label);
   min-width: 0;
 }
 .knob b {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
 /* 派生值：灰底占住同一个位置，写明「由指令决定」而不是留白 */
 .knob.der {
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .der-value {
   display: flex;
@@ -1660,17 +2176,23 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   padding: 0 9px;
   border-radius: 6px;
   background: var(--panel-inset);
-  font-size: 11px;
-  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  color: var(--muted-2);
 }
 .prompt-box :deep(textarea) {
   font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: var(--fs-base);
+  line-height: 1.6;
 }
 /* 英文是提交稿：颜色压一档，和「看的中文」区分开，别让人以为改错了地方 */
 .prompt-box.en :deep(textarea) {
   color: var(--text-2);
+}
+.prompt-foot {
+  margin: 6px 0 0;
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  color: var(--muted-2);
 }
 
 /* 看 / 交：两颗胶囊 + 右侧动作，贴着卡片头下沿 */
@@ -1684,24 +2206,26 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted-2);
-  font-size: 10.5px;
+  color: var(--label);
+  font-size: var(--fs-md);
+  font-weight: 500;
   line-height: 1;
-  padding: 4px 8px;
+  padding: 5px 10px;
   border-radius: 999px;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 .pv-tab:hover {
-  background: var(--hover);
-  color: var(--text-2);
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 .pv-tab.on {
   background: var(--accent-soft);
+  border-color: var(--accent-line);
   color: var(--accent-ink);
-  font-weight: 500;
+  font-weight: 600;
 }
 /* 英文没译 / 过期时那颗点：不拦着看，但一眼能看出「这份还不能交」 */
 .pv-tab.lack .pv-dot {
@@ -1719,44 +2243,36 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .pv-warn {
   margin: 5px 0 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--warn-ink);
 }
-.prompt-peek {
-  margin: 0;
-  padding: 7px 9px;
-  border-radius: 6px;
-  background: var(--panel-inset);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: var(--muted);
-  max-height: 62px;
-  overflow: hidden;
-  word-break: break-all;
-}
-.prompt-peek.en {
-  color: var(--text-2);
-}
-/* 还没译：不能让它长得像"一段空提示词"，要像"缺一件东西" */
-.prompt-peek.empty {
-  color: var(--warn-ink);
-  font-style: italic;
-}
+
 .blk-note {
   margin: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   line-height: 1.6;
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .link {
   margin-left: auto;
   background: transparent;
+  border: 0;
   color: var(--accent);
-  font-size: 11px;
+  font-size: var(--fs-md);
+  font-weight: 600;
   cursor: pointer;
   padding: 0;
+}
+.link:hover {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link:disabled {
+  color: var(--muted-2);
+  cursor: default;
+  text-decoration: none;
 }
 .seg {
   display: flex;
@@ -1767,18 +2283,27 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   background: var(--panel-3);
 }
 .seg-btn {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  padding: 3px 7px;
+  color: var(--label);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  padding: 4px 9px;
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.seg-btn:hover:not(.on):not(:disabled):not(.locked) {
+  background: var(--click-bg);
+  border-color: var(--click-line);
+  color: var(--click-ink);
 }
 .seg-btn.on {
   background: var(--panel);
-  color: var(--text);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  font-weight: 600;
   box-shadow: var(--shadow-1);
 }
 .seg-btn:disabled {
@@ -1806,8 +2331,8 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   margin-left: auto;
   align-self: center;
   padding-right: 5px;
-  font-size: 9.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
 }
 .cast-list {
   display: flex;
@@ -1818,7 +2343,7 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .cast-dot {
   width: 7px;
@@ -1828,13 +2353,15 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .cast-name {
   color: var(--text-2);
+  font-weight: 500;
   flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .cast-ref {
-  font-size: 10px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
   color: var(--ok-ink);
 }
 .cast-ref.warn {
@@ -1842,15 +2369,19 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .cast-manage {
   align-self: flex-start;
-  border: none;
-  background: transparent;
-  color: var(--muted-2);
-  font-size: 10.5px;
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  border-radius: 6px;
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 600;
   cursor: pointer;
-  padding: 0;
+  padding: 2px 9px;
 }
 .cast-manage:hover {
-  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
+  color: var(--accent-ink);
 }
 .slots {
   display: flex;
@@ -1879,7 +2410,7 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   line-height: 15px;
   text-align: center;
   border-radius: 50%;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   background: var(--accent-soft);
   color: var(--accent-ink);
   flex: 0 0 auto;
@@ -1890,17 +2421,23 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
 }
 .slot-speak {
   flex: 0 0 auto;
-  width: 24px;
-  height: 21px;
+  width: 28px;
+  height: 23px;
   border-radius: 5px;
   border: 1px solid var(--line);
   background: var(--panel);
-  color: var(--muted-2);
-  font-size: 10.5px;
+  color: var(--label);
+  font-size: var(--fs-xs);
+  font-weight: 600;
   cursor: pointer;
 }
+.slot-speak:hover {
+  border-color: var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
+}
 .slot-speak.on {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -1918,17 +2455,18 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   cursor: pointer;
 }
 .check-label {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: var(--text-2);
 }
 .check-hint {
-  font-size: 10px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
 }
 .issues {
   margin: 0;
   padding-left: 15px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--err);
   line-height: 1.6;
 }
@@ -1938,10 +2476,11 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   gap: 7px;
 }
 .ev-tag {
-  padding: 0 6px;
-  line-height: 17px;
+  padding: 0 7px;
+  line-height: 18px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
   background: var(--ok-soft);
   color: var(--ok-ink);
   white-space: nowrap;
@@ -1951,7 +2490,7 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   color: var(--warn-ink);
 }
 .ev-src {
-  font-size: 10px;
+  font-size: var(--fs-xs);
   color: var(--muted-2);
   font-family: var(--mono);
   overflow: hidden;
@@ -1963,7 +2502,7 @@ function toggleFault(trial: TemplateTrial, fault: string): void {
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--panel-inset);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.65;
   color: var(--text-2);
   max-height: 120px;

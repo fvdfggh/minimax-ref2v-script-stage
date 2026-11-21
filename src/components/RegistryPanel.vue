@@ -108,10 +108,10 @@ async function addImages(ev: Event) {
           />
           <div v-else style="height: 76px; background: var(--panel-3); border-radius: 6px" />
           <div class="row-between" style="margin-top: 6px; gap: 4px">
-            <span class="mono" style="font-size: 11.5px">P{{ a.pictureN }}</span>
+            <span class="mono" style="font-size: var(--fs-base)">P{{ a.pictureN }}</span>
             <span
               class="muted"
-              style="font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"
+              style="font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap"
             >
               {{ ownerOf(a)?.name ?? '未引用' }}
             </span>

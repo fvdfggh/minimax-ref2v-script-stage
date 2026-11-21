@@ -1,25 +1,25 @@
 /**
  * 分段产物（一采 / 二采）—— **只读剧本台后台的段产物台账**。
  *
- * 这里曾经是「前端直连 ComfyUI 的状态端点，按段扫盘」：进页面扫一次、切段扫一次、
- * 每次都拿 284 段的整份时间线去问对面。后来改成：后台（server/products.py）
- * 自己盯住多台 ComfyUI，有结果、或者对面队列/历史变了，就同步一次结果落盘；
- * 浏览器只做三件事 —— 登记「这一集问哪份时间线、哪几台机器」、读快照、
- * 按 revision 轮询变化。
+ * 这里曾经是「前端直连节点扫盘」：进页面扫一次、切段扫一次、每次都拿整份
+ * 时间线去问对面。后来改成：后台（server/products.py）自己盯着 h3svc 的任务表，
+ * 有结果就同步一次结果落盘；浏览器只做三件事 —— 登记「这一集问哪份时间线、
+ * 哪台机器」、读快照、按 revision 轮询变化。
  *
- * 于是：关掉浏览器结果也在、换台电脑打开也在、连着好几台 ComfyUI 也不会互相
- * 顶掉；页面永远不会因为「正在问对面」而把缓存说成「没渲染」。
+ * 于是：关掉浏览器结果也在、换台电脑打开也在；页面永远不会因为「正在问对面」
+ * 而把缓存说成「没渲染」。
  *
  * 索引对齐的规矩没变：缓存槽按 timeline 的 index 放，所以登记给后台的必须是
  * **和提交时同一份** timeline。时间线一改，后台会另开一份台账（key 里带哈希）。
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { comfySegmentClipUrl, comfySegmentExport } from '@/core/comfy'
 import {
   productsRegister,
   productsSnapshot,
   productsSync,
+  runExport,
+  type ProductPassState,
   type ProductScope
 } from '@/core/backend'
 import {
@@ -40,6 +40,15 @@ export interface PassOutput {
   hasLatent: boolean
   /** 这份缓存属于被顶掉的旧组 ⇒ 段内容改过了，画面是旧的 */
   stale: boolean
+  /** 取片地址（同源 /api/run/file）；没有片子时为空 */
+  url: string
+  /** h3svc 上的文件名 */
+  filename: string
+  bytes: number
+  /** 这一遍出自哪次任务（导出按任务分组、留档靠它定位） */
+  jobId: string
+  h3JobId: string
+  base: string
 }
 
 export interface SegmentProduct {
@@ -64,7 +73,7 @@ export interface ProductContext {
   /** 这一集（后台按集存台账） */
   episodeId?: string
   /**
-   * 首选的那台 ComfyUI。后台同步成功后会回填成真正给出结果的那台
+   * 首选的那台 h3svc。后台同步成功后会回填成真正给出结果的那台
    * （`servedBase`）—— 取片 / 导出都跟着它走。
    */
   baseUrl: string
@@ -72,8 +81,8 @@ export interface ProductContext {
   fallbacks?: string[]
   nodeId: string
   workflowName: string
-  /** 这份 timeline 从哪来：绑定的远程缓存 / 提交时的 history / 本地按当前段重算 */
-  timelineSource: 'binding' | 'job' | 'local'
+  /** 这份 timeline 从哪来：提交时绑定的那份 / 本地按当前段重算 */
+  timelineSource: 'binding' | 'local'
   /** 提交时那份 timeline（对象形式） */
   timeline: Record<string, unknown> | null
   fps: number
@@ -95,46 +104,31 @@ export interface LoadOptions {
   second?: boolean
 }
 
-/**
- * 在一组候选服务上跑同一个动作，第一台成功就返回。
- *
- * 只用于**动作**（导出）：读共享缓存 + 写共享 output，哪台执行都一样。
- * 状态探测不走这里 —— 那是后台的事。
- */
-async function tryOnServers<T>(
-  c: ProductContext,
-  fn: (base: string) => Promise<T>
-): Promise<{ base: string; value: T }> {
-  const candidates = [...new Set([c.baseUrl, ...(c.fallbacks ?? [])].filter(Boolean))]
-  const errors: string[] = []
-  for (const base of candidates) {
-    try {
-      return { base, value: await fn(base) }
-    } catch (err) {
-      errors.push(`${base}：${errText(err)}`)
-    }
+function emptyPass(): PassOutput {
+  return {
+    hasClip: false,
+    hasFrames: false,
+    hasLatent: false,
+    stale: false,
+    url: '',
+    filename: '',
+    bytes: 0,
+    jobId: '',
+    h3JobId: '',
+    base: ''
   }
-  throw new Error(errors.length ? errors.join('；') : '没有可用的 ComfyUI 地址')
 }
 
-function emptyPass(): PassOutput {
-  return { hasClip: false, hasFrames: false, hasLatent: false, stale: false }
+/** 台账里一遍的状态 → 本地行（缺的字段按空值补） */
+function passOf(raw: ProductPassState | undefined): PassOutput {
+  return {
+    ...emptyPass(),
+    ...(raw ?? {})
+  }
 }
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
-}
-
-/**
- * 状态同步的读超时（秒）。
- *
- * 前端已经不直接问节点了，这个预算留给**后台**也照着段数放大（老节点
- * 284 段 ≈60s）。留在这里是为了导出等动作转发时仍按同一口径给超时，
- * 以及别哪天又把「写死 30 秒」带回来。
- */
-export function probeTimeoutSec(segmentCount: number): number {
-  const n = Math.max(0, Math.round(segmentCount) || 0)
-  return Math.min(240, Math.max(30, Math.ceil(n * 0.45) + 20))
 }
 
 /** 两遍状态是否一模一样（用来判断能不能直接复用上一版的行对象） */
@@ -143,7 +137,13 @@ function samePass(a: PassOutput, b: PassOutput): boolean {
     a.hasClip === b.hasClip &&
     a.hasFrames === b.hasFrames &&
     a.hasLatent === b.hasLatent &&
-    a.stale === b.stale
+    a.stale === b.stale &&
+    a.url === b.url &&
+    a.filename === b.filename &&
+    a.bytes === b.bytes &&
+    a.jobId === b.jobId &&
+    a.h3JobId === b.h3JobId &&
+    a.base === b.base
   )
 }
 
@@ -197,24 +197,9 @@ export const useOutputsStore = defineStore('outputs', () => {
       refPrev: i > 0 && !!p.refPrev,
       first: emptyPass(),
       second: emptyPass(),
-      firstUrl: c.nodeId
-        ? comfySegmentClipUrl(c.baseUrl, {
-            nodeId: c.nodeId,
-            workflowName: c.workflowName,
-            index: i,
-            pass: 'first',
-            episodeId: c.episodeId
-          })
-        : '',
-      secondUrl: c.nodeId
-        ? comfySegmentClipUrl(c.baseUrl, {
-            nodeId: c.nodeId,
-            workflowName: c.workflowName,
-            index: i,
-            pass: 'second',
-            episodeId: c.episodeId
-          })
-        : '',
+      // 取片地址由台账给（每段出自哪次任务都可能不同），不能按段号拼
+      firstUrl: '',
+      secondUrl: '',
       canSecondSample: false
     }))
   }
@@ -254,14 +239,16 @@ export const useOutputsStore = defineStore('outputs', () => {
     const prev = new Map(rows.value.map((r) => [r.index, r]))
     rows.value = blank(plan, effective).map((row) => {
       const s = byIndex.get(row.index)
-      const f: PassOutput = { ...emptyPass(), ...(s?.first ?? {}) }
-      const second: PassOutput = { ...emptyPass(), ...(s?.second ?? {}) }
+      const f: PassOutput = passOf(s?.first)
+      const second: PassOutput = passOf(s?.second)
       const sample = s?.sample
       const secondFixed: PassOutput = {
         ...second,
         hasLatent: second.hasLatent || !!sample?.hasSecondLatent
       }
       const canSecond = canSecondSampleOf(f, sample)
+      const firstUrl = f.hasClip ? f.url : ''
+      const secondUrl = secondFixed.hasClip ? secondFixed.url : ''
       const old = prev.get(row.index)
       if (
         old &&
@@ -270,8 +257,8 @@ export const useOutputsStore = defineStore('outputs', () => {
         old.seconds === row.seconds &&
         old.beatCount === row.beatCount &&
         old.refPrev === row.refPrev &&
-        old.firstUrl === row.firstUrl &&
-        old.secondUrl === row.secondUrl &&
+        old.firstUrl === firstUrl &&
+        old.secondUrl === secondUrl &&
         old.canSecondSample === canSecond &&
         samePass(old.first, f) &&
         samePass(old.second, secondFixed)
@@ -282,6 +269,8 @@ export const useOutputsStore = defineStore('outputs', () => {
         ...row,
         first: f,
         second: secondFixed,
+        firstUrl,
+        secondUrl,
         canSecondSample: canSecond
       }
     })
@@ -300,7 +289,7 @@ export const useOutputsStore = defineStore('outputs', () => {
   /**
    * 登记这一集 + 读后台快照。
    *
-   * 不发任何 ComfyUI 状态请求：后台已有结果就直接显示，没有就由后台线程
+   * 不发任何节点状态请求：后台已有结果就直接显示，没有就由后台线程
    * 同步一次，页面按 `poll()` 拿到变化。
    */
   async function load(
@@ -321,11 +310,7 @@ export const useOutputsStore = defineStore('outputs', () => {
     lastPlan.value = plan
     if (!plan.length) return
     if (!c.baseUrl) {
-      error.value = '没有可用的 ComfyUI 地址：先到「运行」建一个运行配置。'
-      return
-    }
-    if (!c.nodeId) {
-      error.value = '当前工作流里没有导演节点（MiniMaxH3DirectorOpt），不知道产物该找谁要。'
+      error.value = '没有可用的 h3svc 地址：先到「运行」建一个运行配置。'
       return
     }
     if (!c.timeline) {
@@ -405,7 +390,7 @@ export const useOutputsStore = defineStore('outputs', () => {
   }
 
   /**
-   * 手动「重新探测」：把这份台账排进后台同步队列（HTTP 里不等 ComfyUI）。
+   * 手动「重新探测」：把这份台账排进后台同步队列（HTTP 里不等 h3svc）。
    * 结果由常驻轮询带回来。
    */
   async function reload(): Promise<void> {
@@ -425,36 +410,77 @@ export const useOutputsStore = defineStore('outputs', () => {
   /**
    * 分段导出。
    *
-   * 这是**动作**不是探测：直接打导演节点的 `segment_export`（纯磁盘操作），
-   * 仍走后端转发。段索引与时间线必须来自同一次登记（`ctx` 里那份）。
+   * 原生链路下导出是**按任务**做的：h3svc 只会拼「它自己那一跑」里的段。
+   * 台账里每段的一采 / 二采都记了出自哪次任务，所以按（选中的遍 → 任务 id）
+   * 分组，一组发一次 `/api/run/jobs/{id}/export`，再把文件汇总回来。
+   *
+   * 连段（continuous）要求相邻段来自同一次任务 —— 跨任务没有先后关系可拼，
+   * 硬拼出来是一条时间轴错乱的片子，不如直接拒绝并说清原因。
    */
   async function exportSegments(
     indices: number[],
     mode: ExportMode,
     source: ExportSource
   ): Promise<SegmentExportResult> {
-    const c = ctx.value
-    if (!c?.baseUrl) throw new Error('没有可用的 ComfyUI 地址')
-    if (!c.nodeId) throw new Error('当前工作流里没有导演节点')
-    if (!c.timeline) throw new Error('没有可用的时间线，先跑一次再导出')
     if (!indices.length) throw new Error('没勾选任何段')
+    const passLabel = source === 'second' ? '二采' : '一采'
+    const h3Source = source === 'second' ? '2nd' : '1st'
+    const picked = [...new Set(indices)].sort((a, b) => a - b)
+    const groups = new Map<
+      string,
+      { jobId: string; h3JobId: string; base: string; indices: number[] }
+    >()
+    const skipped: Array<{ index: number; reason: string }> = []
+    for (const index of picked) {
+      const row = rows.value.find((r) => r.index === index)
+      const pass = source === 'second' ? row?.second : row?.first
+      if (!row || !pass?.hasClip || !pass.jobId) {
+        skipped.push({ index, reason: `第 ${index + 1} 段没有${passLabel}成片` })
+        continue
+      }
+      const group = groups.get(pass.jobId) ?? {
+        jobId: pass.jobId,
+        h3JobId: pass.h3JobId,
+        base: pass.base,
+        indices: []
+      }
+      group.indices.push(index)
+      groups.set(pass.jobId, group)
+    }
+    if (mode === 'continuous' && groups.size > 1) {
+      throw new Error(
+        '连段只能拼同一次任务里的相邻段：当前勾选跨了多次运行。改成「逐段」，或只选同一次运行里的段。'
+      )
+    }
+
     exporting.value = true
     exportError.value = ''
     try {
-      const hit = await tryOnServers(c, (base) =>
-        comfySegmentExport(base, {
-          node_id: c.nodeId,
-          workflow_name: c.workflowName,
-          timeline_data: JSON.stringify(c.timeline),
-          episode_id: c.episodeId,
-          indices: [...indices].sort((a, b) => a - b),
+      const files: SegmentExportResult['files'] = []
+      const allSkipped = [...skipped]
+      let exportDir = ''
+      for (const group of groups.values()) {
+        const res = await runExport(group.jobId, {
           mode,
-          source: source === 'second' ? '2nd' : '1st'
+          source: h3Source,
+          indices: group.indices
         })
-      )
-      // 真正干活的那台记下来：播放/续作都该找它
-      if (hit.base !== c.baseUrl) ctx.value = { ...c, baseUrl: hit.base }
-      const result = parseExportResult(hit.value)
+        const parsed = parseExportResult(res, {
+          jobId: group.jobId,
+          h3JobId: group.h3JobId,
+          base: group.base
+        })
+        files.push(...parsed.files)
+        allSkipped.push(...parsed.skipped)
+        if (parsed.exportDir) exportDir = parsed.exportDir
+      }
+      const result: SegmentExportResult = {
+        files,
+        skipped: allSkipped,
+        exportDir,
+        mode,
+        source: h3Source
+      }
       exportResult.value = result
       return result
     } catch (err) {

@@ -10,8 +10,13 @@
  *      refPrev / weldSeams），批量之间也不共享任何帧；
  *   ② 人数档只在**这一次的副本**上生效（`cloneAtCast`），绝不改库里的模板；
  *   ③ 参考图按 `picturePlan` 的编号取，与提示词里的 <Picture N> 同源。
+ *
+ * 批次状态是**全局一份**并落后台（`templateBatch.v1`）：交完 20 条、去别处
+ * 转一圈再回来，看板还在，不会当成「还没提交」—— 提交本身已经发生，界面
+ * 忘掉只会让人重复交一遍。
  */
 import { computed, ref } from 'vue'
+import { kvGet, kvSet } from '@/db'
 import { buildDirectorPackZip } from '@/domain/pack'
 import {
   buildTemplatePack,
@@ -60,19 +65,59 @@ export interface BatchStartOptions {
   height?: number
 }
 
+const KV_BATCH = 'templateBatch.v1'
+
+interface StoredBatch {
+  batchId: string
+  rows: BatchRow[]
+  at: number
+}
+
+/* ── 全局一份：离开看板再回来，这一批还在 ─────────────────────────── */
+
+const rows = ref<BatchRow[]>([])
+const running = ref(false)
+const stopping = ref(false)
+const batchId = ref('')
+/** 正在跑第几条（-1 表示没在跑），界面拿它高亮 */
+const activeIndex = ref(-1)
+
+let saveTimer: ReturnType<typeof setTimeout> | null = null
+let lastError = ''
+
+function persistBatch(): void {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  if (!batchId.value) return
+  const payload: StoredBatch = {
+    batchId: batchId.value,
+    rows: JSON.parse(JSON.stringify(rows.value)) as BatchRow[],
+    at: Date.now()
+  }
+  void kvSet(KV_BATCH, payload).catch((e) => {
+    lastError = e instanceof Error ? e.message : String(e)
+  })
+}
+
+/** 状态是逐行连改的（打包 → 提交 → 排队），合并一下，别每改一格就写一遍 */
+function saveSoon(): void {
+  if (saveTimer) return
+  saveTimer = setTimeout(persistBatch, 200)
+}
+
+function setRow(row: BatchRow, next: Partial<BatchRow>): void {
+  Object.assign(row, next)
+  saveSoon()
+}
+
 export function useTemplateBatch() {
   const templates = useShotTemplateStore()
   const castStore = useTemplateCastStore()
   const run = useRunStore()
   /** 提交口径：英文终稿（中文那份只在界面上看） */
   const promptEn = useTemplatePromptEn()
-
-  const rows = ref<BatchRow[]>([])
-  const running = ref(false)
-  const stopping = ref(false)
-  const batchId = ref('')
-  /** 正在跑第几条（-1 表示没在跑），界面拿它高亮 */
-  const activeIndex = ref(-1)
 
   const members = (): TemplateCastMember[] => (castStore.items.length ? castStore.items : CAST_SEED)
 
@@ -83,6 +128,38 @@ export function useTemplateBatch() {
 
   function rowKey(tplId: string, cast: TemplateCastKind): string {
     return `${tplId}@${String(cast)}`
+  }
+
+  /**
+   * 回到看板时把上次这一批捡回来。
+   *
+   * 只在「选中的就是同一批」时恢复：`?r=` 里换了人选，说明要看的是另一批，
+   * 拿旧行铺上去只会让状态对不上号。正在跑的时候不碰 —— 那批就在内存里。
+   */
+  async function restore(ids: string[]): Promise<boolean> {
+    if (running.value) return rows.value.length > 0
+    if (rows.value.length) return true
+    const saved = await kvGet<StoredBatch | null>(KV_BATCH, null)
+    const savedRows = saved?.rows ?? []
+    if (!saved?.batchId || !savedRows.length) return false
+    const same =
+      savedRows.length === ids.length && savedRows.every((r) => ids.includes(r.tplId))
+    if (!same) {
+      rows.value = []
+      batchId.value = ''
+      return false
+    }
+    /*
+     * 页面关在提交途中：这条可能已经进了队列，也可能没有 —— 状态不能假装
+     * 成功，也不能假装从没点过。标成失败并写清原因，去运行台一眼就能确认。
+     */
+    rows.value = savedRows.map((r) =>
+      r.status === 'packing' || r.status === 'submitting'
+        ? { ...r, status: 'fail' as BatchStatus, error: r.error ?? '上次提交时页面关了：去运行台确认这条是否已进队列' }
+        : r
+    )
+    batchId.value = saved.batchId
+    return true
   }
 
   /** 选好要跑的组合，重置状态（不动库里任何东西） */
@@ -99,6 +176,7 @@ export function useTemplateBatch() {
     batchId.value = `bt_${Date.now().toString(36)}`
     activeIndex.value = -1
     stopping.value = false
+    persistBatch()
   }
 
   async function refsOf(tpl: ShotTemplate, cast: TemplateCastMember[]): Promise<TemplateRefBlob[]> {
@@ -121,8 +199,12 @@ export function useTemplateBatch() {
    */
   async function start(options: BatchStartOptions): Promise<void> {
     if (running.value || !rows.value.length) return
-    const api = options.wf.api
-    if (!api) throw new Error('选中的工作流没有 API JSON，先去运行台导入一份')
+    await templates.load()
+    if (!templates.loaded) {
+      throw new Error(
+        templates.error ? `模板库没载入：${templates.error}` : '模板库还在载入，稍后再试'
+      )
+    }
     running.value = true
     stopping.value = false
     const cast = members()
@@ -130,8 +212,7 @@ export function useTemplateBatch() {
       for (const [index, row] of rows.value.entries()) {
         if (stopping.value) break
         activeIndex.value = index
-        row.status = 'packing'
-        row.error = undefined
+        setRow(row, { status: 'packing', error: undefined })
         try {
           const tpl = templates.get(row.tplId)
           if (!tpl) throw new Error('这条模板已经不在库里了')
@@ -155,28 +236,23 @@ export function useTemplateBatch() {
             })
           )
 
-          row.status = 'submitting'
+          setRow(row, { status: 'submitting' })
           const job = await run.submit({
             // 空 episodeId：不绑任何一集的缓存目录，批量试拍绝不盖掉正片的段缓存
             episodeId: '',
             episodeName: `模板批量_${batchId.value}_${row.tplId}_${String(row.cast)}`,
             templateName: options.wf.name,
-            api,
-            values: options.wf.values as Record<string, string | number | boolean>,
             timeline: built.timeline,
-            packBlob: options.cfg.usePackImport ? built.blob : null,
-            packFilename: built.filename,
+            packBlob: built.blob,
             config: options.cfg
           })
 
-          row.runId = job.promptId
-          row.status = 'queued'
+          setRow(row, { runId: job.promptId, status: 'queued' })
           /*
-           * 成片按段取，不导出、不拼接：模板一镜一段，产物就是这次写进缓存的那
-           * 一格（index 0）。导演节点没认出来时（directorNodeId 空）就没有坐标，
-           * 试次里也不假装有片。
+           * 成片按段取，不导出、不拼接：模板一镜一段，产物就是这次写进任务
+           * 记录的第 0 段。任务 id 提交成功就已确定，收片时后端按它定位。
            */
-          const clip = job.directorNodeId ? clipOfJob(job, 0, '') : undefined
+          const clip = clipOfJob(job, 0, '')
           templates.addTrial(row.tplId, {
             ...trialSnapshot(at, row.cast, cast, prompt),
             batch: batchId.value,
@@ -185,18 +261,20 @@ export function useTemplateBatch() {
             verdict: 'unknown',
             faults: [],
             note:
-              `批量 ${index + 1}/${rows.value.length}：${options.wf.name} · ${job.promptId.slice(0, 8)}…` +
-              (clip ? '' : '（没认出导演节点，取不到成片）')
+              `批量 ${index + 1}/${rows.value.length}：${options.wf.name} · ${job.promptId.slice(0, 8)}…`
           })
         } catch (e) {
-          row.status = 'fail'
-          row.error = e instanceof Error ? e.message : String(e)
+          setRow(row, {
+            status: 'fail',
+            error: e instanceof Error ? e.message : String(e)
+          })
         }
       }
     } finally {
       running.value = false
       activeIndex.value = -1
       stopping.value = false
+      persistBatch()
     }
   }
 
@@ -217,6 +295,7 @@ export function useTemplateBatch() {
     saved: number
     failed: Array<{ id: string; reason: string }>
   }> {
+    await templates.load()
     const want: Array<{ tplId: string; trial: TemplateTrial }> = []
     for (const row of rows.value) {
       const tpl = templates.get(row.tplId)
@@ -254,6 +333,9 @@ export function useTemplateBatch() {
     queued,
     failed,
     totalSeconds,
+    /** 上次落库失败的原因（只用于排查，界面不拿它当结论） */
+    saveError: () => lastError,
+    restore,
     prepare,
     start,
     stop,

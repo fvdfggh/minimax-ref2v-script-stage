@@ -66,7 +66,7 @@ const props = withDefaults(
   margin-left: 4px;
   border: 1px solid var(--line-strong);
   border-radius: 50%;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   line-height: 1;
   color: var(--label);
@@ -79,7 +79,7 @@ const props = withDefaults(
   width: 13px;
   height: 13px;
   margin-left: 3px;
-  font-size: 9px;
+  font-size: var(--fs-xs);
 }
 .info-tip:hover,
 .info-tip:focus-visible {

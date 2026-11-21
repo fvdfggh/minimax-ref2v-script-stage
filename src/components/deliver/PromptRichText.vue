@@ -117,7 +117,7 @@ function initial(n: number): string {
   max-height: 56vh;
   overflow: auto;
   padding: 2px 2px 4px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.65;
   color: var(--text, #1f2329);
 }
@@ -156,14 +156,14 @@ function initial(n: number): string {
   border-radius: 3px;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   line-height: 16px;
   vertical-align: middle;
 }
 .prt-badge.is-subj {
   background: var(--panel-3);
-  color: var(--muted);
+  color: var(--text-2);
 }
 
 /* 说话人：头像钉在左边，台词是这一行的主角 */
@@ -222,7 +222,7 @@ function initial(n: number): string {
   flex-wrap: wrap;
 }
 .prt-dlg-head b {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 .prt-dlg-text {
@@ -231,7 +231,7 @@ function initial(n: number): string {
   word-break: break-word;
 }
 .prt-meta {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   white-space: pre-wrap;
 }

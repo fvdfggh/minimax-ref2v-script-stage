@@ -406,7 +406,7 @@ async function save(): Promise<void> {
 
 <style scoped>
 .rcd-sub {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
   font-weight: 400;
 }
@@ -433,7 +433,7 @@ async function save(): Promise<void> {
   min-width: 0;
 }
 .rcd-label {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 .rcd-server {
@@ -453,7 +453,7 @@ async function save(): Promise<void> {
   margin-bottom: 12px;
   padding: 5px 9px;
   border-radius: 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   background: var(--ok-soft);
   color: var(--ok-ink);
 }
@@ -506,7 +506,7 @@ async function save(): Promise<void> {
 }
 .rcd-empty {
   margin: 8px 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .rcd-foot {
@@ -517,7 +517,7 @@ async function save(): Promise<void> {
 }
 .rcd-save-state {
   flex: 1;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 .rcd-save-state.busy {

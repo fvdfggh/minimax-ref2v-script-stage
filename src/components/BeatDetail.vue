@@ -417,7 +417,7 @@ function resetFrames() {
   flex: 0 0 auto;
   padding: 0 8px;
   border-radius: var(--r-pill);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 19px;
   font-weight: 600;
   border: 1px solid transparent;
@@ -489,7 +489,7 @@ function resetFrames() {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
   letter-spacing: 0.4px;
   color: var(--mod-ink);
@@ -528,11 +528,11 @@ function resetFrames() {
   line-height: 1.3;
 }
 .bd-hint {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 .bd-req {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-style: normal;
   font-weight: 600;
   color: var(--err-ink);
@@ -580,7 +580,7 @@ function resetFrames() {
   display: block;
 }
 .bd-thumb-empty {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .bd-scene-body {

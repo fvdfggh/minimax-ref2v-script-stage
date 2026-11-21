@@ -669,12 +669,11 @@ const showBind = ref(false)
 /** 弹窗里可编辑的 ComfyUI 地址（不直接改运行配置，避免"只是看看"就把配置改了） */
 const bindBase = ref('')
 
-/** 段表是从哪来的：绑定 / 上次提交 / 本地现编 —— 决定"这个段位准不准" */
+/** 段表是从哪来的：绑定 / 本地现编 —— 决定"这个段位准不准" */
 const timelineSourceLabel = computed(
   () =>
     ({
       binding: '绑定的缓存目录',
-      job: '上次提交的时间线',
       local: '本地按当前段现编'
     })[timelineSource.value] ?? '本地现编'
 )
@@ -2499,9 +2498,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
             :checked="allPicked"
             @update:checked="(val: boolean) => (val ? pickAll() : clearPick())"
           >
-            <span style="font-size: 12px">全选</span>
+            <span style="font-size: var(--fs-base)">全选</span>
           </n-checkbox>
-          <span class="muted" style="font-size: 11.5px">{{ pickSummary }}</span>
+          <span class="muted" style="font-size: var(--fs-base)">{{ pickSummary }}</span>
         </div>
 
         <!--
@@ -2559,10 +2558,10 @@ function moveSchema(idx: number, dir: -1 | 1) {
             把每段 subject_definitions 里「本段没台词」的主体的 speaking with … (Sx) 摘掉。
             只删这一小段文字：不调模型、不动外观描述，中英稿各改各的。
           </n-popconfirm>
-          <span class="muted" style="font-size: 11px">旧段落重跑前点一次</span>
+          <span class="muted" style="font-size: var(--fs-base)">旧段落重跑前点一次</span>
         </div>
 
-        <div v-if="picked.length" class="muted" style="font-size: 11px; line-height: 1.6">
+        <div v-if="picked.length" class="muted" style="font-size: var(--fs-base); line-height: 1.6">
           {{ pickedLabels }} · {{ pickedFrames }}f · {{ pickedSeconds.toFixed(1) }}s
         </div>
         <div v-if="hasChains" class="muted seg-chain-hint">
@@ -2712,7 +2711,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                 <span class="dl-seg-no mono">
                   seg{{ String(activeSegment + 1).padStart(2, '0') }}
                 </span>
-                <span class="mono" style="font-size: 12px; color: var(--label)">
+                <span class="mono" style="font-size: var(--fs-base); color: var(--label)">
                   {{ active.rawFrames }}
                   <span
                     v-if="active.padTotal"
@@ -2722,7 +2721,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                   </span>
                   = {{ active.frames }} 帧
                 </span>
-                <span class="muted mono" style="font-size: 12px">
+                <span class="muted mono" style="font-size: var(--fs-base)">
                   {{ secondsFromFrames(active.frames, settings.fps).toFixed(3) }}s ·
                   {{ active.beats.length }} 拍
                 </span>
@@ -3013,7 +3012,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           <span class="mono" style="opacity: 0.7">{{ i.ruleId }}</span>
           <span>{{ i.message }}</span>
         </div>
-        <div v-if="exportErrors.length > 10" class="muted" style="font-size: 12px; margin-top: 4px">
+        <div v-if="exportErrors.length > 10" class="muted" style="font-size: var(--fs-base); margin-top: 4px">
           … 还有 {{ exportErrors.length - 10 }} 条
         </div>
       </div>
@@ -3106,13 +3105,13 @@ function moveSchema(idx: number, dir: -1 | 1) {
           </span>
           <n-button v-if="binding" size="tiny" quaternary @click="unbindCache">解除跟随</n-button>
         </div>
-        <div v-if="binding" class="muted" style="font-size: 11.5px">
+        <div v-if="binding" class="muted" style="font-size: var(--fs-base)">
           {{ bindingOrigin }} ·
           <span class="mono">{{ binding.workflowName || '默认目录' }}</span>
           <span v-if="binding.segmentTotal"> · {{ binding.segmentTotal }} 段</span>
           <span v-if="binding.boundAt"> · {{ at(binding.boundAt) }}</span>
         </div>
-        <div v-if="binding" class="muted mono" style="font-size: 11px; overflow-wrap: anywhere">
+        <div v-if="binding" class="muted mono" style="font-size: var(--fs-base); overflow-wrap: anywhere">
           {{ binding.baseUrl }} · 节点 {{ binding.nodeId }} · 提交
           {{ binding.promptId.slice(0, 8) }} · 段表 {{ timelineSourceLabel }}
         </div>
@@ -3120,7 +3119,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           v-if="binding && !bindingReady"
           type="warning"
           :show-icon="false"
-          style="font-size: 12px"
+          style="font-size: var(--fs-base)"
         >
           这条绑定没带时间线，段位对不上，预览会退回「上次提交 / 本地现编」的段表。
           <InfoTip :width="260" text="在下面改绑一次即可拿到时间线。" />
@@ -3146,7 +3145,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
               扫描远程缓存
             </n-button>
           </div>
-          <div class="muted" style="font-size: 11.5px">
+          <div class="muted" style="font-size: var(--fs-base)">
             扫描读的是对面的 <span class="mono">/history</span>
             <InfoTip
               size="sm"
@@ -3155,7 +3154,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             />
           </div>
 
-          <n-alert v-if="cacheScanError" type="warning" :show-icon="false" style="font-size: 12px">
+          <n-alert v-if="cacheScanError" type="warning" :show-icon="false" style="font-size: var(--fs-base)">
             {{ cacheScanError }}
           </n-alert>
 
@@ -3170,7 +3169,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                   <span class="tag-chip">{{ c.segmentTotal }} 段</span>
                   <span v-if="isBound(c)" class="tag-chip bind-chip ok">当前目录</span>
                 </div>
-                <div class="muted" style="font-size: 11px; margin-top: 3px">
+                <div class="muted" style="font-size: var(--fs-base); margin-top: 3px">
                   节点 {{ c.nodeId }} · {{ c.outputCount }} 个产物 · 提交
                   {{ c.promptId.slice(0, 8) }}<span v-if="c.at"> · {{ at(c.at) }}</span>
                 </div>
@@ -3180,7 +3179,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
               </n-button>
             </div>
           </div>
-          <div v-else-if="!cacheScanning && !cacheScanError" class="muted" style="font-size: 12px">
+          <div v-else-if="!cacheScanning && !cacheScanError" class="muted" style="font-size: var(--fs-base)">
             还没扫到缓存目录。
           </div>
         </details>
@@ -3207,7 +3206,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
         </div>
         <div class="kv">
           <span></span>
-          <span class="muted" style="font-size: 11.5px; line-height: 1.6">{{ secondStageHint }}</span>
+          <span class="muted" style="font-size: var(--fs-base); line-height: 1.6">{{ secondStageHint }}</span>
         </div>
         <div class="kv">
           <span>进入流水线</span>
@@ -3220,7 +3219,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
         <div class="kv">
           <span>统一参数</span>
           <span>
-            <span class="muted" style="font-size: 11px">本集所有段共用一套</span>
+            <span class="muted" style="font-size: var(--fs-base)">本集所有段共用一套</span>
             <span class="mono">{{ pipeSummary }}</span>
           </span>
         </div>
@@ -3264,7 +3263,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
               "
             />
           </div>
-          <div class="muted" style="font-size: 11px">
+          <div class="muted" style="font-size: var(--fs-base)">
             要改参数回交付页的「统一运行参数」
             <InfoTip size="sm" :width="280" text="改完这里跟着变 —— 不在弹窗里另设一套。" />
           </div>
@@ -3293,7 +3292,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           没有本地段，也没有可对的历史提交，跑不了
           <InfoTip :width="280" text="先在「③ 组合与缝合」生成方案，再去「运行」提交一次。" />
         </div>
-        <n-alert v-if="latestBusy" type="warning" :show-icon="false" style="font-size: 12px">
+        <n-alert v-if="latestBusy" type="warning" :show-icon="false" style="font-size: var(--fs-base)">
           最近一次提交还在跑（{{ latestJob?.progress.phaseLabel || '排队中' }}·{{ jobPct(latestJob!) }}%）：
           现在再提交会和它抢同一份缓存目录与显存，建议等它跑完。
         </n-alert>
@@ -3364,7 +3363,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           <div class="ex-sec-head">
             <span class="ex-sec-title">导出哪些段</span>
             <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
-              <span class="muted mono" style="font-size: 11px">{{ exportPickSummary }}</span>
+              <span class="muted mono" style="font-size: var(--fs-base)">{{ exportPickSummary }}</span>
               <template v-if="exportKind === 'clips'">
                 <n-button size="tiny" @click="pickAllFor(exportSource)">全选</n-button>
                 <n-button size="tiny" @click="pickWithClips(exportSource)">只选有成片的</n-button>
@@ -3404,7 +3403,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             />
             <span class="seg-range-k">段</span>
             <n-button size="tiny" @click="applySegmentRange(exportSource)">选这段</n-button>
-            <span class="muted" style="font-size: 11px; margin-left: 2px">按段号，替换当前勾选</span>
+            <span class="muted" style="font-size: var(--fs-base); margin-left: 2px">按段号，替换当前勾选</span>
           </div>
 
           <div class="ex-grid" :class="{ locked: exportKind === 'pack' }">
@@ -3471,7 +3470,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
               />
             </n-radio-group>
           </div>
-          <div class="muted" style="font-size: 11.5px; margin-left: 76px">
+          <div class="muted" style="font-size: var(--fs-base); margin-left: 76px">
             {{ EXPORT_MODE_OPTIONS.find((m) => m.value === exportMode)?.hint }}
           </div>
           <div class="kv" style="margin-top: 8px">
@@ -3486,7 +3485,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                 />
               </n-radio-group>
               <template v-if="exportSource === 'second'">
-                <span class="muted mono" style="font-size: 11px">
+                <span class="muted mono" style="font-size: var(--fs-base)">
                   {{ secondDetecting ? '正在问节点…' : secondProbedText }}
                 </span>
                 <n-button
@@ -3501,7 +3500,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
               </template>
             </div>
           </div>
-          <div class="muted" style="font-size: 11.5px; margin-left: 76px">
+          <div class="muted" style="font-size: var(--fs-base); margin-left: 76px">
             两份勾选各记各的（{{ exportSource === 'second' ? '一采' : '二采' }}已勾
             {{ exportOtherCount }} 段，不受这里影响）
             <InfoTip
@@ -3518,7 +3517,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             v-if="secondError && exportSource === 'second'"
             type="error"
             :show-icon="false"
-            style="font-size: 12px; margin-top: 8px"
+            style="font-size: var(--fs-base); margin-top: 8px"
           >
             {{ secondError }}（下面的状态不可信，可点「重新检测」再试）
           </n-alert>
@@ -3526,7 +3525,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             v-else-if="!secondDetecting && !pickedClipCount"
             type="warning"
             :show-icon="false"
-            style="font-size: 12px; margin-top: 8px"
+            style="font-size: var(--fs-base); margin-top: 8px"
           >
             勾中的段在「{{ exportSource === 'second' ? '二采' : '一采' }}」下都没有成片，导出来会是空的。
             <template v-if="exportSource === 'second'">
@@ -3534,7 +3533,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             </template>
             <template v-else>换来源、点「只选有成片的」，或先把这些段跑出来。</template>
           </n-alert>
-          <n-alert v-else type="info" :show-icon="false" style="font-size: 12px; margin-top: 8px">
+          <n-alert v-else type="info" :show-icon="false" style="font-size: var(--fs-base); margin-top: 8px">
             导出只是把缓存里的成片写到
             <span class="mono">output/minimax_segment_export/&lt;节点&gt;</span>，不会重新渲染
             <InfoTip
@@ -3579,7 +3578,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             <div v-for="(w, i) in packWarnings" :key="i" style="margin-bottom: 2px">· {{ w }}</div>
           </n-alert>
           <div class="row-between" style="margin-bottom: 8px">
-            <span class="muted" style="font-size: 12px">
+            <span class="muted" style="font-size: var(--fs-base)">
               JSON 自检
               <InfoTip size="sm" :width="260" text="含每段帧数、连续性参数、接缝判定、字段全文。" />
             </span>
@@ -3604,7 +3603,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             </span>
             <n-button size="tiny" quaternary @click="copyExportDir">复制目录</n-button>
           </div>
-          <div class="muted mono" style="font-size: 11px; overflow-wrap: anywhere">
+          <div class="muted mono" style="font-size: var(--fs-base); overflow-wrap: anywhere">
             {{ segExportResult.exportDir }}
           </div>
           <div v-for="(f, k) in segExportResult.files" :key="k" class="exp-file">
@@ -3615,8 +3614,11 @@ function moveSchema(idx: number, dir: -1 | 1) {
               playsinline
               preload="metadata"
             />
+            <div v-else class="muted" style="font-size: var(--fs-base)">
+              {{ clips.archiving ? '正在留档…' : '没留进剧本台，这里不播（原件在导出目录里）' }}
+            </div>
             <div class="film-name">
-              <span :title="f.path">{{ f.filename }}</span>
+              <span :title="f.filename">{{ f.filename }}</span>
               <a v-if="exportUrl(f)" :href="exportUrl(f)" target="_blank" rel="noreferrer">打开</a>
             </div>
           </div>
@@ -3628,7 +3630,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           v-if="exportKind === 'clips' && segExportError"
           type="error"
           :show-icon="false"
-          style="font-size: 12px"
+          style="font-size: var(--fs-base)"
         >
           {{ segExportError }}
         </n-alert>
@@ -3636,7 +3638,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 
       <template #footer>
         <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
-          <span class="muted" style="font-size: 11.5px">
+          <span class="muted" style="font-size: var(--fs-base)">
             {{
               exportKind === 'clips'
                 ? `${exportSource === 'second' ? '二采' : '一采'} · 选中 ${exportPicked.length} 段 · ${exportPickedFrames}f · ${exportPickedSeconds.toFixed(1)}s`
@@ -3710,7 +3712,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                 type="button"
                 class="film-keep"
                 title="把这一条整片复制到剧本台本机（清对面缓存、换机器都还在）"
-                @click="keepFilm(o)"
+                @click="keepFilm(o, f)"
               >
                 留一份
               </button>
@@ -3741,8 +3743,8 @@ function moveSchema(idx: number, dir: -1 | 1) {
       <div v-else-if="!clips.ordered.length" class="clips-empty">
         <div>还没有留档。</div>
         <div class="muted">
-          在「导出」里导一次成片就会自动收进来（分段 + 整片）；
-          只想留整片的话，去「整片成片」点那一条上的「留一份」。
+          整集跑完会自动把分段和整片收进来；「导出」时再收一次。
+          只想补某一版整片，去「整片成片」点那一条上的「留一份」。
         </div>
       </div>
 
@@ -3847,7 +3849,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   color: var(--stage-ink, var(--text));
 }
 .dl-head .tag-chip {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   padding: 0 6px;
   line-height: 16px;
 }
@@ -3874,7 +3876,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 6px;
   background: var(--err-soft);
   color: var(--err-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.45;
 }
 .dl-errbar-n {
@@ -3896,7 +3898,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 6px;
   background: var(--warn-soft);
   color: var(--warn-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.5;
 }
 /* 需要立刻处理的（孤立片段 / 绑定缺失）：和产物告警同一个壳，只换色 */
@@ -3998,7 +4000,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   min-width: 0;
 }
 .dl-mod-hint {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   min-width: 0;
   overflow: hidden;
@@ -4063,7 +4065,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 3px;
   background: var(--panel-3);
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   font-weight: 700;
   line-height: 14px;
   letter-spacing: 0.2px;
@@ -4074,7 +4076,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .dl-side-flag {
   flex: none;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 1;
 }
 .dl-side-flag.err {
@@ -4091,7 +4093,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .dl-side-src {
   flex: none;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   white-space: nowrap;
   opacity: 0.85;
 }
@@ -4108,7 +4110,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .dl-side-head .dl-mini {
   height: 14px;
   padding: 0 2px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 1;
 }
 .dl-side-head :deep(.aiw.is-chip) {
@@ -4117,20 +4119,26 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 4px;
 }
 .dl-side-head :deep(.aiw.is-chip .aiw-lb) {
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   line-height: 1;
 }
-.dl-mini {
-  padding: 0 2px;
-  border: 0;
-  background: none;
+button.dl-mini {
+  padding: 1px 8px;
+  border: 1px solid var(--click-line);
+  border-radius: 5px;
+  background: var(--click-bg);
   font: inherit;
-  font-size: 11px;
-  color: var(--accent);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--click-ink);
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
-.dl-mini:hover {
-  text-decoration: underline;
+button.dl-mini:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
 }
 .dl-field-input {
   display: block;
@@ -4142,7 +4150,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   overflow: hidden;
   background: transparent;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.55;
   color: var(--text);
 }
@@ -4201,7 +4209,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
  * 吃掉小半屏；11.5px 仍是可读的正文尺寸，但一条提示回到两行以内。
  */
 #dl-fields :deep(.n-alert-body) {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.65;
 }
 /* 段列表：列表自己滚，批量条钉在底部（宽度固定，别被内容撑开）
@@ -4222,7 +4230,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   gap: 5px;
   padding: 5px 9px;
   border-bottom: 1px solid var(--line);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.4;
   color: var(--label);
   white-space: nowrap;
@@ -4234,7 +4242,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   color: var(--accent-ink);
 }
 .seg-chain-hint {
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--accent-ink);
 }
@@ -4266,8 +4274,9 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border: 1px solid var(--warn-line);
   cursor: pointer;
   font-family: var(--mono);
-  font-size: 11px;
-  background: var(--panel);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  background: var(--warn-soft);
   color: var(--warn-ink);
 }
 .stale-chip:hover {
@@ -4295,7 +4304,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   gap: 4px;
 }
 .seg-range-k {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--label);
   flex: 0 0 auto;
 }
@@ -4322,7 +4331,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .kv > span:first-child {
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 .kv.wide {
   grid-template-columns: minmax(0, 1fr) auto;
@@ -4386,7 +4395,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   font-weight: 600;
 }
 .ex-kind-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.55;
 }
@@ -4427,7 +4436,8 @@ function moveSchema(idx: number, dir: -1 | 1) {
   color: var(--text);
   cursor: pointer;
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   /* 284 个格子一次建出来，弹窗打开就卡一下；让浏览器跳过滚出视口的那些 */
@@ -4461,19 +4471,19 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .ex-seg-no {
   font-weight: 600;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .ex-seg-ref {
   color: var(--accent-hover);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .ex-seg-frames {
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   margin-left: auto;
 }
 .ex-seg-state {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   padding: 0 5px;
   border-radius: 999px;
   white-space: nowrap;
@@ -4497,7 +4507,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 8px;
   padding: 12px;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   resize: vertical;
 }
@@ -4514,7 +4524,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 /* 改绑区默认收起：绑定是自动的，正常路径下没人需要展开它 */
 .bind-more > summary {
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
   padding: 4px 0;
   user-select: none;
@@ -4574,22 +4584,22 @@ function moveSchema(idx: number, dir: -1 | 1) {
   list-style: none;
   cursor: pointer;
   padding: 2px 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--text);
 }
 .pipe-bar > summary::-webkit-details-marker {
   display: none;
 }
 .pipe-bar > summary:hover .pipe-title {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 .pipe-title {
   font-weight: 700;
-  font-size: 12.5px;
+  font-size: var(--fs-lg);
   letter-spacing: 0.2px;
 }
 .pipe-hint {
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 /* 模板下拉放在折叠头里：不展开也能整套切换配置。
    和全站一样靠左起排，最右只留「展开 / 收起」指示器。 */
@@ -4601,7 +4611,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .pipe-toggle {
   margin-left: auto;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--accent);
   padding: 0 8px;
   border: 1px solid currentColor;
@@ -4730,7 +4740,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   white-space: nowrap;
 }
 .sc-type {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   margin-top: 3px;
   overflow: hidden;
@@ -4743,7 +4753,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   justify-content: space-between;
   gap: 6px;
   margin-top: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sc-edit {
@@ -4767,12 +4777,12 @@ function moveSchema(idx: number, dir: -1 | 1) {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--mod-ink);
 }
 .mm-label {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .mm-live {
@@ -4781,7 +4791,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   background: var(--mod-soft);
   border: 1px solid var(--mod-line);
   color: var(--mod-ink);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   font-weight: 600;
 }
@@ -4810,7 +4820,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 5px;
   background: var(--mod);
   color: #fff;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 700;
   line-height: 1;
   display: inline-flex;
@@ -4832,7 +4842,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   background: rgba(255, 255, 255, 0.75);
   border: 1px solid var(--mod-line);
   color: var(--mod-ink);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 17px;
   white-space: nowrap;
 }
@@ -4865,7 +4875,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   letter-spacing: 0.5px;
   color: var(--mod-ink);
@@ -4905,7 +4915,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .param > span {
   color: var(--label);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.25;
 }
 /* 跨满整行：下拉 / 长输入 / 画布行，挤在半列里会截断 */
@@ -4923,7 +4933,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   background: var(--mod-soft);
   border: 1px solid var(--mod-line);
   color: var(--mod-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 20px;
 }
 /* sigmas 生效时的提示条 */
@@ -4932,7 +4942,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   padding: 3px 8px;
   border-radius: 6px;
   background: var(--mod-soft);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--muted);
 }
@@ -4956,7 +4966,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .canvas-arrow,
 .canvas-times {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .canvas-out {
   padding: 0 8px;
@@ -4992,7 +5002,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   margin-left: auto;
 }
 .card-empty {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 /* 勾了 ComfyUI 看不见的卡：节点会直接报错，先在列表里标出来 */
@@ -5002,7 +5012,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 4px;
   background: var(--err-soft);
   color: var(--err, var(--err-ink));
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 15px;
 }
 
@@ -5013,7 +5023,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border: 1px dashed var(--line);
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.6);
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.6;
 }
@@ -5039,7 +5049,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   border-radius: 6px;
 }
 .exp-skip {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--warn);
 }
 .film-row {
@@ -5050,7 +5060,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .film-meta {
   display: flex;
   gap: 10px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   margin-bottom: 6px;
   flex-wrap: wrap;
@@ -5076,7 +5086,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   align-items: center;
   gap: 8px;
   margin-top: 4px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .film-name span {
@@ -5093,17 +5103,19 @@ function moveSchema(idx: number, dir: -1 | 1) {
 /* 「留一份」：和「打开」同权重的小动作，不用主按钮抢戏 */
 .film-keep {
   flex: none;
-  border: 1px solid var(--line-strong);
-  background: transparent;
-  color: var(--muted-2, var(--muted));
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
   border-radius: 4px;
-  padding: 1px 7px;
-  font-size: 11px;
+  padding: 1px 8px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   cursor: pointer;
 }
 .film-keep:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
   border-color: var(--accent);
+  background: var(--click-bg-hover);
 }
 
 /* ---------------------------- 成片留档 ---------------------------- */
@@ -5118,11 +5130,11 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .clips-note {
   flex: 1 1 320px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.55;
 }
 .clips-err {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--err-ink, var(--warn));
   border: 1px solid var(--err-line, var(--line-strong));
   background: var(--err-soft, transparent);
@@ -5172,7 +5184,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   min-width: 0;
 }
 .clip-name b {
@@ -5182,7 +5194,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 }
 .clip-kind {
   flex: none;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   padding: 0 5px;
   border-radius: 3px;
@@ -5196,13 +5208,13 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .clip-meta {
   display: flex;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .clip-actions {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   margin-top: 1px;
 }
 .clip-actions a {
@@ -5210,19 +5222,24 @@ function moveSchema(idx: number, dir: -1 | 1) {
   text-decoration: none;
 }
 .clip-del {
-  border: none;
-  background: transparent;
-  color: var(--muted-3, var(--muted));
-  font-size: 11px;
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 4px;
   cursor: pointer;
-  padding: 0;
 }
 .clip-del:hover {
-  color: var(--err-ink, var(--warn));
+  color: #fff;
+  background: var(--err);
+  border-color: var(--err);
 }
 .clips-failed {
   margin-top: 10px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   display: flex;
   gap: 8px;
@@ -5234,14 +5251,14 @@ function moveSchema(idx: number, dir: -1 | 1) {
 .dl-mini {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   margin-bottom: 6px;
   padding: 4px 9px;
   border-radius: 6px;
   background: var(--panel-2);
   border: 1px solid var(--line);
-  font-size: 11.5px;
-  color: var(--muted);
+  font-size: var(--fs-base);
+  color: var(--label);
   line-height: 1.5;
 }
 .dl-mini.is-err {

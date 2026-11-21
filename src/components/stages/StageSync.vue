@@ -617,7 +617,7 @@ async function generateStaleEmpty() {
 }
 
 .sy-fact {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--label);
 }
 
@@ -634,14 +634,14 @@ async function generateStaleEmpty() {
 }
 
 .sy-progress {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
 .sy-note {
   margin: 0;
   padding: 0 20px 10px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.75;
   color: var(--muted);
 }
@@ -656,30 +656,39 @@ async function generateStaleEmpty() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
+  height: 23px;
+  padding: 0 10px;
+  border: 1px solid var(--click-line);
   border-radius: 11px;
-  background: transparent;
-  color: var(--label);
-  font-size: 11.5px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 500;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 
 .sy-chip b {
   font-weight: 600;
-  font-size: 11px;
-  color: var(--muted);
+  font-size: var(--fs-base);
+  color: var(--label);
+}
+
+.sy-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
 }
 
 .sy-chip.on {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-ink);
   background: var(--accent-soft);
+  font-weight: 600;
 }
 
 .sy-chip.on b {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .sy-chip:disabled {
@@ -696,7 +705,7 @@ async function generateStaleEmpty() {
   border: 1px solid var(--warn, #b8860b);
   border-radius: 6px;
   background: var(--warn-soft, rgba(184, 134, 11, 0.08));
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--text);
 }
 
@@ -734,7 +743,7 @@ async function generateStaleEmpty() {
 }
 
 .seg-todo {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -747,12 +756,12 @@ async function generateStaleEmpty() {
 
 .seg-no {
   font-family: var(--mono, monospace);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
 .seg-count {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -769,7 +778,7 @@ async function generateStaleEmpty() {
 }
 
 .it-tag {
-  font-size: 11px;
+  font-size: var(--fs-base);
   padding: 0 5px;
   border-radius: 3px;
   line-height: 16px;
@@ -792,7 +801,7 @@ async function generateStaleEmpty() {
 }
 
 .it-why {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -805,6 +814,12 @@ async function generateStaleEmpty() {
   border-radius: 4px;
   background: var(--panel-2, rgba(0, 0, 0, 0.025));
   cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.it-pair:hover {
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 
 .it-side {
@@ -816,14 +831,14 @@ async function generateStaleEmpty() {
 .it-side em {
   flex: 0 0 auto;
   font-style: normal;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   line-height: 18px;
 }
 
 .it-text {
   min-width: 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 18px;
   color: var(--text);
   white-space: pre-wrap;
@@ -849,7 +864,7 @@ async function generateStaleEmpty() {
 
 .sy-foot {
   margin: 10px 0 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   color: var(--muted);
 }

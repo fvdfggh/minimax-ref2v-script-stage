@@ -135,7 +135,7 @@ function set(v: ParamValue | null) {
   border-radius: 50%;
   background: var(--hover);
   color: var(--muted-2);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   cursor: help;
   flex: 0 0 auto;
 }
@@ -144,7 +144,7 @@ function set(v: ParamValue | null) {
 }
 .pf-note {
   grid-column: 2;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.5;
   margin-top: -2px;

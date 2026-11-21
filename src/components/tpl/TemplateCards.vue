@@ -3,13 +3,14 @@
  * 模板卡墙 —— 中间主区。
  *
  * 左栏筛选出哪些要展示，这里把它们铺成卡片网格。每张卡：
- *   封面 = 这条模板最近一次「已收进剧本台」的试次的 gif（`backendTemplateGifUrl`）；
- *          没有 gif 就退回首帧静图；再没有就是一块占位底。
+ *   封面 = 收进本机的成片 gif（`backendTemplateGifUrl`）→ 白模整镜预演的
+ *          动图（`backendTemplateAssetGifUrl`）→ 首帧静图 → 占位底。
  *   信息 = 名字 + 表达角标（模/词）+ 人数档 + 时长 + 验收进度。
  *
- * 为什么封面只认 gif、不挂 `<video>`：判定看的是「动没动、往哪动」，三秒循环
- * 就够；一屏挂十几条视频会把列表拖住，用户要的是「别在卡上给我完整视频」。
- * 点开进右侧试拍台再看全片。
+ * 白模模板以前在卡上永远是一块空白：它证明「这一镜怎么走」的产物是
+ * 预演录像（`whiteClip`），而封面只认 `video`（AI 成片）与 `cover`（静帧）。
+ * 现在录像也压成 gif 当封面 —— 与 AI 成片同一副形态，卡墙扫过去是一致的；
+ * 压不出来（本机没 ffmpeg）再退回静帧，不假装能动。
  *
  * 网格不分组：左栏已经按表达/人数筛过了，这里再分段头是重复信息，
  * 卡片自己带角标和人数，扫一眼就够。
@@ -23,13 +24,15 @@ import {
   checksFor,
   type ShotTemplate
 } from '@/domain/shotTemplate'
-import { backendTemplateGifUrl } from '@/core/backend'
+import { backendTemplateAssetGifUrl, backendTemplateGifUrl } from '@/core/backend'
 
 const props = defineProps<{
   items: ShotTemplate[]
   activeId: string
   /** 已勾选的 id 列表（多选） */
   selectedIds: string[]
+  /** 批量看板开着时关掉勾选：那一批已经定了，卡上再勾没有去处 */
+  selectable?: boolean
 }>()
 const emit = defineEmits<{
   open: [id: string]
@@ -42,12 +45,21 @@ function isSelected(id: string): boolean {
   return props.selectedIds.includes(id)
 }
 
-/** 封面：最近一次有留档的试次优先给 gif，压不出来退回首帧静图 */
-function coverOf(tpl: ShotTemplate): { src: string; kind: 'gif' | 'img' | '' } {
-  for (const trial of tpl.trials) {
-    if (trial.video) return { src: backendTemplateGifUrl(trial.video), kind: 'gif' }
-    if (trial.cover) return { src: trial.cover, kind: 'img' }
-  }
+type CoverKind = 'gif' | 'img' | 'video'
+
+/**
+ * 封面：成片 gif → 白模预演动图 → 首帧静图。
+ *
+ * 三种产物各在一个字段里（见 domain/shotTemplate 的 TemplateTrial），
+ * 以前只看前两个，白模模板录了整镜预演，卡上仍是一片空白。
+ */
+function coverOf(tpl: ShotTemplate): { src: string; kind: CoverKind | '' } {
+  const video = tpl.trials.find((t) => t.video)
+  if (video?.video) return { src: backendTemplateGifUrl(video.video), kind: 'gif' }
+  const white = tpl.trials.find((t) => t.whiteClip)
+  if (white?.whiteClip) return { src: backendTemplateAssetGifUrl(white.whiteClip), kind: 'gif' }
+  const still = tpl.trials.find((t) => t.cover)
+  if (still?.cover) return { src: still.cover, kind: 'img' }
   return { src: '', kind: '' }
 }
 
@@ -65,17 +77,27 @@ function fullChecks(tpl: ShotTemplate): boolean {
   return checksFor(tpl.kind).every((c) => tpl.checks[c.key])
 }
 
-/** gif 加载失败（本机没 ffmpeg / mp4 被删）就退回首帧静图，不假装能动 */
-const noGif = ref<Record<string, true>>({})
-function gifSrc(tpl: ShotTemplate): string {
+/** 动图 / 录像加载失败（本机没 ffmpeg、文件被删）就退回首帧静图，不假装能动 */
+const failed = ref<Record<string, true>>({})
+function mediaOf(tpl: ShotTemplate): { src: string; kind: CoverKind | '' } {
   const c = coverOf(tpl)
-  if (c.kind === 'gif' && !noGif.value[tpl.id]) return c.src
-  // gif 压不出来：退回首帧静图（同一条试次链上的第一张 cover）
+  if (c.kind !== 'video' && c.kind !== 'gif') return c
+  if (!failed.value[tpl.id]) return c
+  // 动图压不出来 / 录像打不开：退回首帧静图（同一条试次链上的第一张 cover）
   const img = tpl.trials.find((t) => t.cover)?.cover ?? ''
-  return img
+  if (img) return { src: img, kind: 'img' }
+  // 白模的 gif 压不出来时，原录像本身通常还在 —— 让它直接播，别退回空白
+  if (c.kind === 'gif') {
+    const white = tpl.trials.find((t) => t.whiteClip)?.whiteClip ?? ''
+    if (white) return { src: white, kind: 'video' }
+  }
+  return { src: '', kind: '' }
 }
-function onGifError(id: string): void {
-  noGif.value[id] = true
+function onMediaError(id: string): void {
+  failed.value[id] = true
+}
+function onCheck(id: string, checked: boolean): void {
+  if (checked !== isSelected(id)) emit('toggle-select', id)
 }
 </script>
 
@@ -91,21 +113,31 @@ function onGifError(id: string): void {
       :class="[`k-${tpl.kind}`, { on: tpl.id === activeId, live: tpl.listed, sel: isSelected(tpl.id) }]"
       @click="emit('open', tpl.id)"
     >
-      <!-- 勾选框：点它只切换选中，不触发卡片打开 -->
-      <label class="card-check" @click.stop>
+      <!-- 勾选框：点它只切换选中，不触发卡片打开。批量看板开着时整块收起 -->
+      <label v-if="props.selectable !== false" class="card-check" @click.stop>
         <input
           type="checkbox"
           :checked="isSelected(tpl.id)"
-          @change="emit('toggle-select', tpl.id)"
+          @change="onCheck(tpl.id, ($event.target as HTMLInputElement).checked)"
         />
       </label>
       <div class="card-cover">
+        <video
+          v-if="mediaOf(tpl).kind === 'video'"
+          :src="mediaOf(tpl).src"
+          muted
+          loop
+          autoplay
+          playsinline
+          preload="metadata"
+          @error="onMediaError(tpl.id)"
+        />
         <img
-          v-if="gifSrc(tpl)"
-          :src="gifSrc(tpl)"
+          v-else-if="mediaOf(tpl).src"
+          :src="mediaOf(tpl).src"
           alt=""
           loading="lazy"
-          @error="onGifError(tpl.id)"
+          @error="onMediaError(tpl.id)"
         />
         <span v-else class="cover-blank" :class="`k-${tpl.kind}`">{{ TEMPLATE_KINDS[tpl.kind].mark }}</span>
         <span class="card-kind" :class="`k-${tpl.kind}`">{{ TEMPLATE_KINDS[tpl.kind].mark }}</span>
@@ -126,8 +158,8 @@ function onGifError(id: string): void {
     </article>
   </div>
 
-  <!-- 多选操作条：勾了 2+ 条才浮出来 -->
-  <div v-if="props.selectedIds.length >= 2" class="batch-bar">
+  <!-- 多选操作条：勾了 2+ 条才浮出来（批量看板开着时勾选已收起，这条也跟着收起） -->
+  <div v-if="props.selectable !== false && props.selectedIds.length >= 2" class="batch-bar">
     <span class="bb-count">{{ props.selectedIds.length }} 条已选</span>
     <n-button size="small" type="primary" @click="emit('start-batch')">
       开始批量
@@ -161,7 +193,7 @@ function onGifError(id: string): void {
 .cards-empty {
   grid-column: 1 / -1;
   margin: 24px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 .card {
@@ -176,13 +208,14 @@ function onGifError(id: string): void {
   transition: border-color 0.14s, box-shadow 0.14s, transform 0.14s;
 }
 .card:hover {
-  border-color: var(--line-strong);
-  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.1);
+  border-color: var(--accent-line);
+  background: var(--click-bg);
+  box-shadow: 0 6px 18px rgba(16, 24, 40, 0.12);
   transform: translateY(-2px);
 }
 .card.on {
-  border-color: var(--accent-line);
-  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-1);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-2);
 }
 /* 多选选中态：和「打开」(on) 区分开，用实色描边 + 左上勾选框点亮 */
 .card.sel {
@@ -229,7 +262,8 @@ function onGifError(id: string): void {
   background: var(--panel-2);
   overflow: hidden;
 }
-.card-cover img {
+.card-cover img,
+.card-cover video {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -261,12 +295,13 @@ function onGifError(id: string): void {
   top: auto;
   bottom: 5px;
   left: 5px;
-  width: 18px;
-  height: 18px;
-  line-height: 18px;
+  width: 20px;
+  height: 20px;
+  line-height: 20px;
   text-align: center;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   background: rgba(0, 0, 0, 0.32);
   color: #fff;
 }
@@ -280,10 +315,11 @@ function onGifError(id: string): void {
   position: absolute;
   top: 5px;
   right: 5px;
-  padding: 0 6px;
-  line-height: 16px;
+  padding: 0 7px;
+  line-height: 18px;
   border-radius: 999px;
-  font-size: 9.5px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   background: var(--ok-soft);
   color: var(--ok-ink);
 }
@@ -291,19 +327,19 @@ function onGifError(id: string): void {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 8px 10px 10px;
+  padding: 9px 10px 10px;
 }
 .card-name {
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--fs-lg);
+  font-weight: 600;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .card-sub {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  color: var(--muted-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -313,8 +349,8 @@ function onGifError(id: string): void {
   align-items: center;
   gap: 4px;
   margin-top: 2px;
-  font-size: 10px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--label);
   font-variant-numeric: tabular-nums;
 }
 .card-meta .dot {
@@ -336,7 +372,8 @@ function onGifError(id: string): void {
   background: var(--ok-soft);
 }
 .bb-count {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   color: var(--ok-ink);
   font-variant-numeric: tabular-nums;
 }

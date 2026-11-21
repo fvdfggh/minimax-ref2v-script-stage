@@ -5,15 +5,26 @@
  * `data/cameraTemplates.ts` + `data/actionTemplates.ts` 导入）。后者是真正在用的知识，
  * 每次都是从头导入，所以 KEY 带版本：数据文件改了就把版本号加一，旧缓存自动作废。
  *
- * 用户产生的只有三样：自己新建的模板、试次记录、验收状态。这三样存在 localStorage。
- * 量级几百条，先不惊动后端；结构上按全局库设计（不挂某一集）。
+ * 用户产生的只有三样：自己新建的模板、试次记录、验收状态。这三样以前在
+ * localStorage 里 —— 几百条模板加上试次与产物文件名，一旦撞上浏览器配额就是
+ * 「悄悄存不下」，换台机器打开更是整库消失。现在整库走后端 kv（与测试班子
+ * 同一条路），浏览器里那份 v2 只在升级时读一次，落库成功后立刻删掉。
  */
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { kvGet, kvSet } from '@/db'
+import {
+  backendDeleteTemplateAsset,
+  backendDeleteTemplateClip,
+  backendTemplateAssetUrl
+} from '@/core/backend'
+import { trialSnapshot } from '@/domain/templateRun'
+import { unclaimedClips } from '@/domain/templateRecordings'
 import {
   CAST_ORDER,
+  briefFromComposed,
   checksFor,
-  composePrompt,
+  composeBrief,
   defaultFrame,
   defaultSlots,
   emptyChecks,
@@ -29,12 +40,19 @@ import {
 import { CAST_SEED, type TemplateCastMember } from '@/domain/templateCast'
 import { useTemplateCastStore } from './templateCast'
 
-/** v2：模板分「白模 / 提示词」两类，并导入 284 条库条目 —— 旧结构不兼容 */
-const KEY = 'scriptstage.shotTemplates.v2'
+/** v3：整库移出浏览器，存后端 kv */
+const KV_LIB = 'templateLibrary.v3'
+/** 迁移用：旧版浏览器缓存，落库成功后删掉 */
+const LEGACY_KEY = 'scriptstage.shotTemplates.v2'
 
-function readLocal(): ShotTemplate[] | null {
+interface StoredLibrary {
+  v: number
+  items: ShotTemplate[]
+}
+
+function readLegacy(): ShotTemplate[] | null {
   try {
-    const raw = localStorage.getItem(KEY)
+    const raw = localStorage.getItem(LEGACY_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed)) return null
@@ -44,17 +62,27 @@ function readLocal(): ShotTemplate[] | null {
   }
 }
 
-function writeLocal(list: ShotTemplate[]): void {
+function dropLegacy(): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify(list))
+    localStorage.removeItem(LEGACY_KEY)
   } catch {
-    /* 存不下就算了：模板页不能因为配额把界面卡死 */
+    /* 删不掉也不影响：库里已经有一份，下次读到同版本会覆盖 */
   }
+}
+
+/** 资产 URL → 文件名（`backendTemplateAssetUrl` 的逆运算，删模板时清产物用） */
+function assetNameOf(url: string): string {
+  const marker = '/api/templates/assets/'
+  const at = url.indexOf(marker)
+  if (at < 0) return ''
+  return decodeURIComponent(url.slice(at + marker.length).split(/[?#]/)[0])
 }
 
 export const useShotTemplateStore = defineStore('shotTemplates', () => {
   const items = ref<ShotTemplate[]>([])
   const loaded = ref(false)
+  const loading = ref(false)
+  const error = ref('')
 
   /**
    * 当前测试班子。
@@ -68,16 +96,21 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
   }
 
   /**
-   * 读旧缓存时把已经不存在的「不限人数」并到单人档。
+   * 老结构与死字段的兼容修补。
    *
-   * 人数只有五档（单人/双人/三人/四人/多人）。旧版给判不出人数的指令留了
-   * 一个 `any`，库里有 151 条落在那一档；档位删掉后它们不能凭空消失，
-   * 按导入规则回到同一个兜底 —— 单人（在试拍台切档即可）。
+   * - `any` 人数档已删除（只有单人/双人/三人/四人/多人），按导入规则并到单人；
+   * - 老条目没有「镜头线 / 动作线」，按 id 前缀补一次；
+   * - `prompt.en / enFrom` 是早期整篇英文缓存，拼装早已不读它，留着只会
+   *   在库里留一份对不上中文的旧译文，直接剥掉。
+   *
+   * 不在这里重推人数：那是迁移时的一次性动作（见 `inferLegacyCast`）。
+   * 每次载入都推一遍，用户手动切过的人数会在下次打开时被悄悄改回去。
    */
-  function migrate(list: ShotTemplate[]): { list: ShotTemplate[]; changed: boolean } {
+  function normalize(list: ShotTemplate[]): { list: ShotTemplate[]; changed: boolean } {
     let changed = false
     /** 旧版「不限人数」的默认画面描述，现在没有这一档，跟着改成单人文案 */
-    const OLD_ANY_FRAME = '按实际入画人数取景：单人时取中景单人，多人时取全景并交代彼此关系；画面干净，没有多余人物。'
+    const OLD_ANY_FRAME =
+      '按实际入画人数取景：单人时取中景单人，多人时取全景并交代彼此关系；画面干净，没有多余人物。'
     const fix = (cast: unknown): TemplateCastKind => {
       if (cast === 'any' || cast == null) {
         changed = true
@@ -86,26 +119,41 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
       return cast as TemplateCastKind
     }
     for (const tpl of list) {
-      // 老缓存没有「镜头线 / 动作线」：按 id 前缀补一次，剧本台选用时才知道落哪一栏
       if (tpl.lane !== 'camera' && tpl.lane !== 'action') {
         tpl.lane = laneOf(tpl)
         changed = true
       }
-      let cast = fix(tpl.cast)
-      // 库导入的条目人数是纯派生值：覆盖表更新后，还没产生过试次的旧缓存
-      // 直接重推（有试次的不动 —— 那档可能已经是用户手动切过的结论）
-      if (tpl.source === 'library' && tpl.trials?.length === 0) {
-        const derived = inferCastFor(tpl.name, tpl.line)
-        if (derived !== cast) {
-          cast = derived
-          changed = true
+      const prompt = tpl.prompt as unknown as Record<string, unknown> | undefined
+      if (prompt && ('en' in prompt || 'enFrom' in prompt)) {
+        delete prompt.en
+        delete prompt.enFrom
+        changed = true
+      }
+      const castKind = fix(tpl.cast)
+      if (castKind !== tpl.cast) {
+        tpl.cast = castKind
+        tpl.stage.slots = defaultSlots(castKind)
+        tpl.stage.group = castKind === 'many' ? (tpl.stage.group ?? { n: 6, spread: 1.8 }) : undefined
+        if (!tpl.frame.trim() || tpl.frame.trim() === OLD_ANY_FRAME) {
+          tpl.frame = defaultFrame(castKind, tpl.stage.group?.n)
         }
       }
-      if (cast !== tpl.cast) {
-        tpl.cast = cast
-        tpl.stage.slots = defaultSlots(cast)
-        tpl.stage.group = cast === 'many' ? (tpl.stage.group ?? { n: 6, spread: 1.8 }) : undefined
-        if (!tpl.frame.trim() || tpl.frame.trim() === OLD_ANY_FRAME) tpl.frame = defaultFrame(cast)
+      /*
+       * 提示词从「整份六段式」收成「可编辑的那一段」（见 composeBrief）：
+       * 旧库直接把旧稿截出 detailed_description，手改过的字不能丢；
+       * 没手改过的按当前结构重拼，避免留着上一版的人名与站位。
+       */
+      const legacyText = (tpl.prompt.text ?? '').trim()
+      if (legacyText.includes('detailed_description:')) {
+        tpl.prompt.text = briefFromComposed(legacyText)
+        changed = true
+      }
+      if (!tpl.prompt.locked) {
+        const brief = composeBrief(tpl, cast())
+        if (brief !== tpl.prompt.text) {
+          tpl.prompt.text = brief
+          changed = true
+        }
       }
       for (const trial of tpl.trials ?? []) {
         const tcast = fix(trial.cast)
@@ -115,22 +163,124 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
     return { list, changed }
   }
 
-  function load(): void {
-    if (loaded.value) return
-    const saved = readLocal()
-    if (saved?.length) {
-      const { list, changed } = migrate(saved)
-      items.value = list
-      if (changed) writeLocal(list)
-    } else {
-      items.value = seedTemplates()
-      writeLocal(items.value)
+  /**
+   * 一次性：旧库导入时按覆盖表重推人数。
+   *
+   * 只对「库导入的、还没跑过试次」的条目生效 —— 有试次的可能已经是用户
+   * 手动切过的结论，不能再动。之后每次载入都不再推，手切的结果才留得住。
+   */
+  function inferLegacyCast(list: ShotTemplate[]): boolean {
+    let changed = false
+    for (const tpl of list) {
+      if (tpl.source !== 'library' || tpl.trials?.length) continue
+      const derived = inferCastFor(tpl.name, tpl.line)
+      if (derived === tpl.cast) continue
+      tpl.cast = derived
+      tpl.stage.slots = defaultSlots(derived)
+      tpl.stage.group = derived === 'many' ? (tpl.stage.group ?? { n: 6, spread: 1.8 }) : undefined
+      tpl.frame = defaultFrame(derived, tpl.stage.group?.n)
+      changed = true
     }
-    loaded.value = true
+    return changed
+  }
+
+  /* ── 落库：单写者 + 合并写 ──────────────────────────────────────── *
+   *
+   * 编辑是连发的（拖一下输入框就是十几次 save），整库几百 KB 每次都序列化
+   * 一遍再发一遍，会把主线程和后端都磨死 —— 所以只留「最新的一份快照」，
+   * 同一时刻最多一个写请求在飞，飞完发现又有新快照就再写一次。
+   */
+  let pending: ShotTemplate[] | null = null
+  let flushing: Promise<void> | null = null
+  let failed = false
+  let inflight: Promise<void> | null = null
+
+  function snapshot(): ShotTemplate[] {
+    return JSON.parse(JSON.stringify(items.value)) as ShotTemplate[]
+  }
+
+  async function write(payload: ShotTemplate[]): Promise<void> {
+    try {
+      await kvSet(KV_LIB, { v: 3, items: payload } satisfies StoredLibrary)
+      error.value = ''
+    } catch (e) {
+      // 写失败不丢：留住这份，下一次 persist 再试；界面用 error 说出来
+      failed = true
+      if (!pending) pending = payload
+      error.value = e instanceof Error ? e.message : String(e)
+    } finally {
+      flushing = null
+    }
+  }
+
+  /** 把积压的改动全部写进后端。成功返回 true；失败时保留未写的那份。 */
+  async function flush(): Promise<boolean> {
+    for (;;) {
+      if (flushing) {
+        await flushing
+        continue
+      }
+      if (!pending) return !failed
+      if (failed) return false
+      const payload = pending
+      pending = null
+      flushing = write(payload)
+      await flushing
+    }
   }
 
   function persist(): void {
-    writeLocal(items.value)
+    pending = snapshot()
+    failed = false
+    void flush()
+  }
+
+  /**
+   * 读库。
+   *
+   * 顺序：后端 → 浏览器旧库（一次性导入）→ 种子。
+   * 后端连不上时**不落种子**：种子一写就把真库盖了。错误挂在 `error` 上，
+   * 下次进页面 / 重试按钮再读一遍。
+   */
+  async function load(force = false): Promise<void> {
+    if (inflight) return inflight
+    if (loaded.value && !force) return
+    inflight = (async () => {
+      loading.value = true
+      error.value = ''
+      try {
+        const saved = await kvGet<StoredLibrary | null>(KV_LIB, null)
+        if (Array.isArray(saved?.items) && saved.items.length) {
+          const { list, changed } = normalize(saved.items)
+          items.value = list
+          loaded.value = true
+          if (changed) persist()
+          return
+        }
+        const legacy = readLegacy()
+        if (legacy?.length) {
+          const { list } = normalize(legacy)
+          inferLegacyCast(list)
+          items.value = list
+          loaded.value = true
+          // 必须先 persist 再 flush：flush 只负责把 pending 写掉，自己不建快照。
+          // 先确认落到后端，再删浏览器那份：中途失败下次还能再迁一次
+          persist()
+          if (await flush()) dropLegacy()
+          return
+        }
+        items.value = seedTemplates()
+        loaded.value = true
+        persist()
+        await flush()
+      } catch (e) {
+        error.value = e instanceof Error ? e.message : String(e)
+      } finally {
+        loading.value = false
+        inflight = null
+      }
+    })()
+    return inflight
   }
 
   const byId = computed(() => new Map(items.value.map((t) => [t.id, t])))
@@ -172,7 +322,7 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
   /** 新建：直接给一个结构完整的草稿，避免"空白页还要先想怎么开始" */
   function create(kind: TemplateKind = 'white', castKind: TemplateCastKind = 1): ShotTemplate {
     const tpl = emptyTemplate(kind, castKind)
-    tpl.prompt.text = composePrompt(tpl, cast())
+    tpl.prompt.text = composeBrief(tpl, cast())
     items.value = [tpl, ...items.value]
     persist()
     return tpl
@@ -181,7 +331,7 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
   /** 保存：只在这里 update 时间戳，编辑过程中的连续改动由调用方 debounce */
   function save(tpl: ShotTemplate): void {
     tpl.updatedAt = Date.now()
-    if (!tpl.prompt.locked) tpl.prompt.text = composePrompt(tpl, cast())
+    if (!tpl.prompt.locked) tpl.prompt.text = composeBrief(tpl, cast())
     const index = items.value.findIndex((t) => t.id === tpl.id)
     if (index >= 0) items.value[index] = tpl
     else items.value = [tpl, ...items.value]
@@ -189,36 +339,21 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
   }
 
   /**
-   * 记下这一条模板的英文终稿（提交给模型的那一份）。
+   * 落英文**词条**（不是整篇）：镜头一句、手改的画面描述、手改的整段描述。
    *
-   * `fromDigest` 是翻译那一刻**中文**的指纹，由调用方算好传进来：
-   * 落库时再算一遍就会把「译的当中模板被改过」这件事抹平，那份英文其实
-   * 对不上现在的中文，却会被当成可用 —— 这类错最难查（改了没生效）。
-   *
-   * 不走 save()：译文不是内容编辑，不该重拼中文、也不该把卡片顶到最前。
-   */
-  function setPromptEn(id: string, en: string, fromDigest: string): void {
-    const tpl = get(id)
-    if (!tpl) return
-    tpl.prompt.en = en.trim()
-    tpl.prompt.enFrom = fromDigest
-    persist()
-  }
-
-  /** 手改英文框：改的是这一份，指纹沿用当前中文（改中文后仍会自动过期） */
-  function editPromptEn(id: string, en: string, fromDigest: string): void {
-    setPromptEn(id, en, fromDigest)
-  }
-
-  /**
-   * 落英文**词条**（不是整篇）：镜头一句、手改的画面描述。
-   *
-   * 整篇英文是拼出来的，只有这两处需要模型译；把它们的指纹一起记下，
+   * 整篇英文是拼出来的，只有这几处需要模型译；把它们的指纹一起记下，
    * 中文改一个字就自动作废，不会继续交上一版英文。
    */
   function setPromptLines(
     id: string,
-    patch: { lineEn?: string; lineFrom?: string; frameEn?: string; frameFrom?: string }
+    patch: {
+      lineEn?: string
+      lineFrom?: string
+      frameEn?: string
+      frameFrom?: string
+      briefEn?: string
+      briefFrom?: string
+    }
   ): void {
     const tpl = get(id)
     if (!tpl) return
@@ -226,18 +361,20 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
     if ('lineFrom' in patch) tpl.prompt.lineFrom = patch.lineFrom
     if ('frameEn' in patch) tpl.prompt.frameEn = patch.frameEn
     if ('frameFrom' in patch) tpl.prompt.frameFrom = patch.frameFrom
+    if ('briefEn' in patch) tpl.prompt.briefEn = patch.briefEn
+    if ('briefFrom' in patch) tpl.prompt.briefFrom = patch.briefFrom
     persist()
   }
 
   function clearPromptEn(id: string): void {
     const tpl = get(id)
     if (!tpl) return
-    delete tpl.prompt.en
-    delete tpl.prompt.enFrom
     delete tpl.prompt.lineEn
     delete tpl.prompt.lineFrom
     delete tpl.prompt.frameEn
     delete tpl.prompt.frameFrom
+    delete tpl.prompt.briefEn
+    delete tpl.prompt.briefFrom
     persist()
   }
 
@@ -260,11 +397,27 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
       createdAt: now,
       updatedAt: now
     }
-    copy.prompt.text = composePrompt(copy, cast())
+    copy.prompt.text = composeBrief(copy, cast())
     copy.prompt.locked = false
     items.value = [copy, ...items.value]
     persist()
     return copy
+  }
+
+  /**
+   * 试次 → 模板状态。
+   *
+   * 判定不再顺手 `save()`：那会刷 `updatedAt`，卡片在同一个区里瞬间跳到最前。
+   * 「这条片子判得怎么样」和「这条模板改过」是两件事。
+   */
+  function stampTrial(tpl: ShotTemplate, verdict: ShotTemplate['trials'][number]['verdict']): void {
+    const passed = checksFor(tpl.kind).every((c) => tpl.checks[c.key])
+    if (passed && (verdict === 'pass' || verdict === 'usable')) {
+      tpl.status = 'live'
+      tpl.ver = Math.max(1, tpl.ver)
+    } else if (verdict === 'fail') {
+      tpl.status = 'draft'
+    }
   }
 
   /**
@@ -276,14 +429,28 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
     const tpl = get(id)
     if (!tpl) return
     tpl.trials = [trial, ...tpl.trials].slice(0, 24)
-    const passed = checksFor(tpl.kind).every((c) => tpl.checks[c.key])
-    if (passed && (trial.verdict === 'pass' || trial.verdict === 'usable')) {
-      tpl.status = 'live'
-      tpl.ver = Math.max(1, tpl.ver)
-    } else if (trial.verdict === 'fail') {
-      tpl.status = 'draft'
-    }
+    stampTrial(tpl, trial.verdict)
     save(tpl)
+  }
+
+  /**
+   * 改一条试次的判定 / 失败原因，不刷 `updatedAt`。
+   *
+   * 批量看板里逐条判挂是连发的操作，走 `save()` 会让卡片顺序在判定时乱跳；
+   * 这里只重算状态并落盘。
+   */
+  function setTrialVerdict(
+    tplId: string,
+    trialId: string,
+    next: { verdict?: ShotTemplate['trials'][number]['verdict']; faults?: string[] }
+  ): void {
+    const tpl = get(tplId)
+    const trial = tpl?.trials.find((t) => t.id === trialId)
+    if (!tpl || !trial) return
+    if (next.verdict !== undefined) trial.verdict = next.verdict
+    if (next.faults !== undefined) trial.faults = next.faults
+    stampTrial(tpl, trial.verdict)
+    persist()
   }
 
   /**
@@ -307,7 +474,44 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
     return n
   }
 
-  function setStatus(id: string, status: TemplateStatus): void {    const tpl = get(id)
+  /**
+   * 认回「有录像、没试次」的白模预演。
+   *
+   * 早期构建只把录像传进 `templates/assets/`、没写试次（写库失败也一样）：
+   * 卡片拿不到 `whiteClip`，有白模也只剩占位。按文件名里的模板 id 与时间戳
+   * 补一条试次 —— 卡片、试次列表、参考视频通道就都看见了。
+   *
+   * 不刷 `updatedAt`：这不是改模板，批次排序不该因为补录而跳。已经在试次里的
+   * 录像跳过，重复进页面不会越补越多。
+   */
+  function adoptRecordedClips(files: string[]): number {
+    const clips = unclaimedClips(items.value, files)
+    if (!clips.length) return 0
+    const members = cast()
+    let n = 0
+    for (const clip of clips) {
+      const tpl = get(clip.tplId)
+      if (!tpl) continue
+      tpl.trials = [
+        {
+          ...trialSnapshot(tpl, tpl.cast, members, tpl.prompt.text),
+          at: clip.at,
+          whiteClip: backendTemplateAssetUrl(clip.whiteName),
+          cover: clip.coverName ? backendTemplateAssetUrl(clip.coverName) : undefined,
+          verdict: 'unknown' as const,
+          faults: [],
+          note: `白模预演录像 · ${tpl.stage.durationSec.toFixed(1)}s 整镜 · 补录`
+        },
+        ...tpl.trials
+      ].slice(0, 24)
+      n += 1
+    }
+    if (n) persist()
+    return n
+  }
+
+  function setStatus(id: string, status: TemplateStatus): void {
+    const tpl = get(id)
     if (!tpl) return
     tpl.status = status
     if (status === 'live') tpl.ver = Math.max(1, tpl.ver)
@@ -342,9 +546,8 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
   /**
    * 批量收录 / 移出，一次落盘。
    *
-   * 不写成「循环调用 setListed」是本轮的关键：每次 persist 都全量
-   * JSON.stringify 整个库（几百条、几百 KB），299 条遍历下来会把主线程占死
-   * 好几秒，而用户点的只是「全选 → 加入模板」。
+   * 不写成「循环调用 setListed」：虽然落盘已经合并，但每次 persist 都要深拷贝
+   * 整个库，299 条遍历下来照样白干 —— 用户点的只是「全选 → 加入模板」。
    */
   function setListedMany(ids: string[], next: boolean): number {
     let changed = 0
@@ -365,7 +568,7 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
     let touched = 0
     items.value = items.value.map((tpl) => {
       if (tpl.prompt.locked) return tpl
-      const next = composePrompt(tpl, members)
+      const next = composeBrief(tpl, members)
       if (next === tpl.prompt.text) return tpl
       touched += 1
       return { ...tpl, prompt: { ...tpl.prompt, text: next } }
@@ -374,9 +577,31 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
     return touched
   }
 
-  function remove(id: string): void {
+  /**
+   * 删模板，连同它名下的产物。
+   *
+   * 只删库里的条目，`templates/assets` 与 `templates/clips` 里的文件会永远
+   * 没人认领 —— 参考图有 `templateCast.remove` 在清，模板这一侧以前漏了。
+   * 清文件失败不挡删除：条目已经没了，留几个孤儿文件也比删不掉强。
+   */
+  async function remove(id: string): Promise<void> {
+    const tpl = get(id)
     items.value = items.value.filter((t) => t.id !== id)
     persist()
+    if (!tpl) return
+    const assets = new Set<string>()
+    const clips = new Set<string>()
+    for (const trial of tpl.trials) {
+      for (const url of [trial.cover ?? '', trial.whiteClip ?? '', ...(trial.frames ?? [])]) {
+        const name = assetNameOf(url)
+        if (name) assets.add(name)
+      }
+      if (trial.video) clips.add(trial.video)
+    }
+    await Promise.all([
+      ...[...assets].map((name) => backendDeleteTemplateAsset(name).catch(() => undefined)),
+      ...[...clips].map((name) => backendDeleteTemplateClip(name).catch(() => undefined))
+    ])
   }
 
   /**
@@ -395,18 +620,21 @@ export const useShotTemplateStore = defineStore('shotTemplates', () => {
   return {
     items,
     loaded,
+    loading,
+    error,
     load,
+    flush,
     get,
     ofCast,
     create,
     save,
-    setPromptEn,
-    editPromptEn,
     clearPromptEn,
     setPromptLines,
     duplicate,
     addTrial,
+    setTrialVerdict,
     patchTrials,
+    adoptRecordedClips,
     setStatus,
     setListed,
     setListedMany,

@@ -197,7 +197,7 @@ onUnmounted(() => {
         <section class="panel">
           <div class="panel-head">
             <span>后端看守</span>
-            <span class="muted" style="font-size: 11.5px">下单与进度通道都在这一条线程里</span>
+            <span class="muted" style="font-size: var(--fs-base)">下单与进度通道都在这一条线程里</span>
           </div>
           <div class="panel-body rs-watch">
             <n-alert v-if="run.watchError" type="error" :bordered="false" size="small">
@@ -249,7 +249,7 @@ onUnmounted(() => {
         <section class="panel" style="margin-top: 14px">
           <div class="panel-head">
             <span>聚合模型队列</span>
-            <span class="muted" style="font-size: 11.5px">
+            <span class="muted" style="font-size: var(--fs-base)">
               {{ watch2Note }}
             </span>
             <n-radio-group v-model:value="hubFilter" size="small">
@@ -297,7 +297,7 @@ onUnmounted(() => {
             </div>
             <div v-if="hub.jobs.length" class="row rs-foot">
               <n-button size="tiny" quaternary @click="hub.clearFinished()">清掉已结束的</n-button>
-              <span class="muted" style="font-size: 11px">
+              <span class="muted" style="font-size: var(--fs-base)">
                 「从列表去掉」只删队列里的记录；已经落盘的图还在项目素材目录里。
               </span>
             </div>
@@ -345,7 +345,7 @@ onUnmounted(() => {
             </div>
             <div v-if="run.jobs.length" class="row rs-foot">
               <n-button size="tiny" quaternary @click="run.clearFinished()">清掉已结束的</n-button>
-              <span class="muted" style="font-size: 11px">
+              <span class="muted" style="font-size: var(--fs-base)">
                 「从列表去掉」只删剧本台的记录，ComfyUI 队列里该跑的还在跑。
               </span>
             </div>
@@ -370,7 +370,7 @@ onUnmounted(() => {
   padding: 16px 18px 48px;
 }
 .rs-summary {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -382,7 +382,7 @@ onUnmounted(() => {
 }
 code {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-base);
   background: var(--hover);
   padding: 0 4px;
   border-radius: 4px;
@@ -399,7 +399,7 @@ code {
   margin: 0;
 }
 .rs-kv dt {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 .rs-kv dd {
@@ -409,7 +409,7 @@ code {
   word-break: break-all;
 }
 .rs-base {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .rs-conns {
   display: flex;
@@ -422,7 +422,7 @@ code {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .rs-conn-dot {
   flex: 0 0 auto;
@@ -436,7 +436,7 @@ code {
 }
 .rs-conn-detail {
   color: var(--err);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .rs-list {
   padding: 4px 12px 10px;
@@ -453,7 +453,7 @@ code {
   align-items: center;
   gap: 10px;
   padding: 0 4px 8px 19px;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .rs-spacer {
   flex: 1 1 auto;
@@ -467,7 +467,7 @@ code {
 .rs-log {
   display: flex;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--muted);
 }

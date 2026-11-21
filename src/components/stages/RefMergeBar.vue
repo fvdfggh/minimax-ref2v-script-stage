@@ -271,7 +271,7 @@ const fullStatusText = computed(() => STATUS_TEXT[fullStatus.value] ?? '—')
 }
 .rmb-msg {
   margin-top: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--accent-ink);
 }
 .rmb-msg.is-err {
@@ -288,7 +288,7 @@ const fullStatusText = computed(() => STATUS_TEXT[fullStatus.value] ?? '—')
   align-items: center;
   gap: 10px;
   padding: 4px 10px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   border-bottom: 1px solid var(--line);
 }
 .rmb-row:last-of-type {
@@ -307,7 +307,7 @@ const fullStatusText = computed(() => STATUS_TEXT[fullStatus.value] ?? '—')
 .rmb-state {
   flex: none;
   padding: 0 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 17px;
   border-radius: 4px;
   color: var(--muted);
@@ -337,14 +337,16 @@ const fullStatusText = computed(() => STATUS_TEXT[fullStatus.value] ?? '—')
   align-items: center;
   gap: 8px;
   padding: 5px 10px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   background: var(--panel-2);
 }
 .rmb-clear {
   padding: 0;
   font: inherit;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--label);
   background: none;
   border: 0;
   cursor: pointer;

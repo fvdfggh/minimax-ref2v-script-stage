@@ -29,7 +29,6 @@ import { useOutputsStore, type SegmentPlanLite } from '@/stores/outputs'
 import { useCacheBindStore } from '@/stores/cacheBind'
 import { useBusyStore } from '@/stores/busy'
 import { FULL_CLIP_KEY, clipKeyOf, useClipsStore } from '@/stores/clips'
-import { useDirectorStore } from '@/stores/director'
 import { useLocalStore } from '@/stores/local'
 import { useSchemaStore } from '@/stores/schema'
 import { packSegmentOf } from '@/domain/packInput'
@@ -57,7 +56,6 @@ import {
   secondTargetSize,
   wiredSigmasText
 } from '@/domain/secondPass'
-import { comfyPromptTimeline, comfyViewUrl } from '@/core/comfy'
 import { kvGet, kvSet } from '@/db'
 import { deepClone } from '@/core/plain'
 import {
@@ -106,6 +104,68 @@ import {
   type RemoteCacheCandidate
 } from '@/domain/cacheBind'
 import { resolveConfigBase } from '@/domain/comfyServer'
+import type { RunOutput } from '@/domain/runJob'
+
+/** 段号 → 留档键：与界面上的 `seg01` 同口径 */
+export function segmentClipKey(index: number): string {
+  return `seg${String(index + 1).padStart(2, '0')}`
+}
+
+export interface ClipPick {
+  key: string
+  label: string
+  kind: 'segment' | 'full'
+  filename: string
+}
+
+/**
+ * 一次跑完的任务要给剧本台留哪些成片。
+ *
+ * 单段产物 → `segNN`；没有 `segments` 的那份是整片，只在**整集**运行时算数。
+ * 选择运行也会合成一个 MP4，但它只合并了被勾中的第一段连续区间 —— 当整片
+ * 收进来会把上一版真整片顶掉。
+ */
+export function clipsOfRun(outputs: RunOutput[], wholeEpisode: boolean): ClipPick[] {
+  const picks: ClipPick[] = []
+  for (const output of outputs) {
+    if (output.kind !== 'video' || !output.filename) continue
+    const segments = output.segments ?? []
+    if (segments.length === 1) {
+      const key = segmentClipKey(segments[0])
+      picks.push({ key, label: key, kind: 'segment', filename: output.filename })
+    } else if (!segments.length && wholeEpisode) {
+      picks.push({ key: FULL_CLIP_KEY, label: '整片', kind: 'full', filename: output.filename })
+    }
+  }
+  return picks
+}
+
+/**
+ * 最近一次**整集**运行、并且已经合成出整片的 done 任务。
+ *
+ * 传进来的 `jobs` 最新在前。整片的留档键固定 `full`（覆盖语义），所以只能收
+ * 最新那一版：把历史任务逐个收一遍，最后落盘的会是最老那版，每进一次页面
+ * 还要把几百 MB 的旧片重新搬一遍。选择运行也会合成 MP4，但它只含被勾中的
+ * 第一段连续区间，不算整片。
+ */
+export function newestWholeFilmJob<
+  T extends {
+    status: string
+    episodeId: string
+    onlySegments?: number[]
+    outputs: Array<{ kind: string; segments?: number[] }>
+  }
+>(jobs: T[], episodeId: string): T | null {
+  return (
+    jobs.find(
+      (j) =>
+        j.status === 'done' &&
+        j.episodeId === episodeId &&
+        !(j.onlySegments?.length) &&
+        j.outputs.some((o) => o.kind === 'video' && !(o.segments?.length))
+    ) ?? null
+  )
+}
 
 export function useSegmentProducts(active: Ref<boolean>) {
   /*
@@ -126,7 +186,6 @@ export function useSegmentProducts(active: Ref<boolean>) {
   const run = useRunStore()
   const outputs = useOutputsStore()
   const cacheBind = useCacheBindStore()
-  const director = useDirectorStore()
   const local = useLocalStore()
   const schema = useSchemaStore()
   const busy = useBusyStore()
@@ -145,7 +204,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
    */
   const configReady = ref(false)
   const booted = ref(false)
-  const timelineSource = ref<'binding' | 'job' | 'local'>('local')
+  const timelineSource = ref<'binding' | 'local'>('local')
 
   /* ------------------------------ 段计划 ------------------------------ */
 
@@ -324,34 +383,25 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
   interface ResolvedTimeline {
     timeline: Record<string, unknown> | null
-    source: 'binding' | 'job' | 'local'
+    source: 'binding' | 'local'
   }
 
   /**
    * 段表从哪来。
    *
-   * 顺序是「绑定 → 上次提交 → 本地重算」，越靠前越权威：
+   * 顺序是「绑定 → 本地重算」，越靠前越权威：
    *
-   *   1. **绑定**：用户已经把这一集指到对面的某个缓存目录，它带着当时那份
-   *      时间线（段位、帧数都是那次真正渲染用的），换台机器、换浏览器都还在；
-   *   2. 上次提交：本机跑过就翻 `history` 里的 `timeline_data`；
-   *   3. 本地重算：只是"还没跑过"时的预览，段被拆并过就会错位，页面上会标明。
+   *   1. **绑定**：提交成功时顺手记下的那一份时间线（段位、帧数都是那次真正
+   *      渲染用的），换台机器、换浏览器都还在；
+   *   2. 本地重算：只是"还没跑过"时的预览，段被拆并过就会错位，页面上会标明。
    *
-   * 缓存槽是按 timeline 的**位置**放的，所以这三条都必须拿到"当时那份"，
-   * 拿"现在的段"去问会把第 3 段指到第 2 段上。
+   * 缓存槽是按 timeline 的**位置**放的，所以必须拿"当时那份"，拿"现在的段"
+   * 去问会把第 3 段指到第 2 段上。不再去翻远端的 history —— 剧本台不接
+   * ComfyUI，任务的时间线在提交时已经由后端留过一份（台账按它算产物）。
    */
   async function resolveTimeline(): Promise<ResolvedTimeline> {
     if (binding.value?.timeline) {
       return { timeline: binding.value.timeline, source: 'binding' }
-    }
-    const job = lastJob.value
-    if (job?.promptId && nodeId.value) {
-      try {
-        const tl = await comfyPromptTimeline(job.baseUrl || baseUrl.value, job.promptId, nodeId.value)
-        if (tl) return { timeline: tl, source: 'job' }
-      } catch {
-        /* history 拿不到：走本地兜底 */
-      }
     }
     return { timeline: buildTimeline(), source: 'local' }
   }
@@ -540,37 +590,6 @@ export function useSegmentProducts(active: Ref<boolean>) {
   /** 后台同步进行中（首次登记、手动重探后排进队列） */
   const syncing = computed(() => outputs.syncing || outputs.loading)
 
-  /**
-   * 老数据补绑：本机跑过、但还没落绑定的集，打开页面就顺手补上。
-   *
-   * 绑定本来是在提交成功那一刻自动写的（`run.submit` 里）。这条只是兼容
-   * "绑定功能上线之前跑过的集" —— 不该让用户为了看回放再去点一次扫描。
-   *
-   * 返回是否真落了新绑定（落了的话，boundAt 的 watch 会自己重探，不必再来一次）。
-   */
-  async function adoptLastJob(): Promise<boolean> {
-    const ep = episodeId.value
-    const job = lastJob.value
-    if (!ep || binding.value || !job?.promptId || !job.directorNodeId) return false
-    try {
-      const tl = await comfyPromptTimeline(job.baseUrl, job.promptId, job.directorNodeId)
-      if (!tl) return false
-      const b = cacheBind.autoBind(ep, {
-        baseUrl: job.baseUrl,
-        // 空串是节点自己的默认目录，也是合法目标
-        workflowName: job.workflowName ?? '',
-        nodeId: job.directorNodeId,
-        promptId: job.promptId,
-        segmentTotal: timelineSegmentCount(tl),
-        timeline: tl
-      })
-      return !!b
-    } catch {
-      // 对面 history 被清过：保持未绑定，resolveTimeline 会退回本地现编
-      return false
-    }
-  }
-
   async function ensureLoaded() {
     if (loadedOnce) return
     loadedOnce = true
@@ -580,12 +599,9 @@ export function useSegmentProducts(active: Ref<boolean>) {
       await Promise.all([workflow.load(), run.load(), cacheBind.load()])
       // 字段与配置齐了：产物区还在探测，但这一页已经能看了
       configReady.value = true
-      // 模型配置的下拉候选：本机模型目录 + object_info 缓存。不阻塞首屏 ——
-      // 拿不到就只剩「当前值 + 手输」，页面照样能用。
-      void local.load()
-      void schema.load()
-      const adopted = await adoptLastJob()
-      if (!adopted) await refresh()
+      // 不再去问 ComfyUI 的模型目录 / object_info：剧本台只连 h3svc，
+      // 模板里已有的值照样能改，候选缺的由用户手填。
+      await refresh()
       ok = true
     } finally {
       /*
@@ -636,27 +652,13 @@ export function useSegmentProducts(active: Ref<boolean>) {
      */
     outputs.reset()
     // 还没进过交付页就不必探（进去时 ensureLoaded 会做）
-    if (loadedOnce) {
-      void (async () => {
-        if (!(await adoptLastJob())) await refresh()
-      })()
-    }
+    if (loadedOnce) void refresh()
   })
 
   /*
-   * 节点参数表跟着地址走。
-   *
-   * 这里用解析后的 `baseUrl`（绑定 > 上次任务 > 运行配置），不是 `cfg.baseUrl` ——
-   * 交付页真正说话的是前两者；拿运行配置去决定用哪份节点表，会在「这集绑在
-   * 局域网那台、但运行配置还指着本机」时取错表。
+   * 节点参数表不再跟着地址去 ComfyUI 现取：原生链路里参数就在绑定模板上，
+   * 这一页只负责把它写回模板。
    */
-  watch(
-    baseUrl,
-    (url) => {
-      if (url) void schema.ensureFor(url)
-    },
-    { immediate: true }
-  )
 
   // 绑定/解绑会换掉地址、目录与时间线：必须重探，否则页面还挂着上一个目录的段
   watch(
@@ -1151,14 +1153,12 @@ export function useSegmentProducts(active: Ref<boolean>) {
   }
 
   /**
-   * 任务类型的候选：取工作流里导演节点的真实枚举（跟「运行」页同一个来源）。
+   * 任务类型的候选：优先读绑定模板里导演节点上的真实枚举。
    *
    * 拿不到枚举时退化成"只有当前值"的一项 —— 绝不能让下拉变成空的，否则
    * 用户点开发现没得选，还以为这一项坏了。
    */
   const taskTypeOptions = computed(() => {
-    const fromNode = director.specFor('task_type')?.options
-    if (fromNode?.length) return fromNode.map((v) => ({ label: v, value: v }))
     const api = template.value?.api
     const id = directorNodeId(api)
     const raw = id ? api?.[id]?.inputs?.task_type : undefined
@@ -1170,35 +1170,30 @@ export function useSegmentProducts(active: Ref<boolean>) {
   })
 
   /**
-   * 枚举类旋钮的候选：**优先 ComfyUI 此刻真实的 object_info**，取不到才回退常量。
-   *
-   * 常量表只有"常见子集"（13 个采样器），而节点上装了多少就是多少 —— 用户说
-   * "选项不够"时，缺的往往正是这些没被写进常量的值（比如 dpmpp_3m_sde_gpu、
-   * 自定义模型口）。与「运行」页同源，一处取 spec 两处都用。
+   * 枚举类旋钮的候选：模板上装了什么就是什么，**不再去问 ComfyUI 的
+   * object_info**。常量表只是"模板里没写枚举"时的兜底。
    */
-  function comboOptions(name: string, fallback: readonly string[]): string[] {
-    const opts = director.specFor(name)?.options
-    return opts?.length ? opts : [...fallback]
+  function comboOptions(fallback: readonly string[]): string[] {
+    return [...fallback]
   }
 
   /**
    * 二采采样器：第一个固定是「跟随一采」（空串 = 不写，交给节点自己决定）。
    *
    * 节点侧是新加的 `second_sampler` widget：未接 `second_sigmas` 时"跟随一采"
-   * 实际跟的是海螺二采默认的 euler，接了就是与一采同一个。老节点还没有这个键，
-   * 写进去会被 ComfyUI 当未知输入忽略（不报错、也不生效）—— 重启 ComfyUI 即可。
+   * 实际跟的是海螺二采默认的 euler，接了就是与一采同一个。
    */
   const secondSamplerOptions = computed(() => [
     { label: SECOND_SAMPLER_FOLLOW, value: '' },
-    ...comboOptions('second_sampler', SAMPLERS)
+    ...comboOptions(SAMPLERS)
       .filter((v) => v && v !== SECOND_SAMPLER_FOLLOW)
       .map((v) => ({ label: v, value: v }))
   ])
 
-  const samplerOptions = computed(() => comboOptions('sampler', SAMPLERS))
-  const schedulerOptions = computed(() => comboOptions('scheduler', SCHEDULERS))
-  const runModelOptions = computed(() => comboOptions('run_model', RUN_MODEL_CHOICES))
-  const secondRunModelOptions = computed(() => comboOptions('second_run_model', RUN_MODEL_CHOICES))
+  const samplerOptions = computed(() => comboOptions(SAMPLERS))
+  const schedulerOptions = computed(() => comboOptions(SCHEDULERS))
+  const runModelOptions = computed(() => comboOptions(RUN_MODEL_CHOICES))
+  const secondRunModelOptions = computed(() => comboOptions(RUN_MODEL_CHOICES))
 
   /* -------------------- 模型配置：主模型 / 模型 B / 模型 C -------------------- */
 
@@ -1244,11 +1239,14 @@ export function useSegmentProducts(active: Ref<boolean>) {
   }
   const activeModelPort = computed(() => modelPortOf(pipe.value.runModel))
 
-  /** 本机扫描出来的候选（没扫到就是空；下拉带 tag，仍可手输） */
+  /**
+   * 模型文件的候选：不再扫 ComfyUI 的模型目录（剧本台不接 ComfyUI）。
+   * 空列表不影响使用 —— 下拉仍带着模板里的当前值，也可以手输。
+   */
   const unetCandidates = computed(() => local.candidatesFor('unet_name'))
   const loraCandidates = computed(() => local.candidatesFor('lora_name'))
 
-  /** Star7 加速类型：object_info 缓存优先，取不到用节点源码里的常量 */
+  /** Star7 加速类型：节点源码里的常量直接当候选 */
   const accelCandidates = computed(() => {
     const fromSchema = schema
       .nodeOf('MiniMaxH3ActivationChunkStar7')
@@ -1302,11 +1300,11 @@ export function useSegmentProducts(active: Ref<boolean>) {
   }
 
   /**
-   * 重新读一次 ComfyUI（顺带把"可见卡"填满勾选框）。
+   * 重新读一次 h3svc（顺带把"可见卡"填满勾选框）。
    *
-   * 可见卡数只有一个来源：`system_stats.devices.length`，也就是 ComfyUI 启动时
-   * `--cuda-device` 给了几张。不探一次，勾选框就是空的 —— 而这正是用户在交付页
-   * 想干的第一件事，没道理让他先去「运行」页点一下「重新读取」。
+   * 可见卡数以 h3svc 自己报的副本数为准（读不到就退回本机物理卡）。不探一次，
+   * 勾选框就是空的 —— 而这正是用户在交付页想干的第一件事，没道理让他先去
+   * 「运行」页点一下「重新读取」。
    */
   const cardsReading = ref(false)
   async function refreshCards() {
@@ -1318,15 +1316,15 @@ export function useSegmentProducts(active: Ref<boolean>) {
      */
     const url = baseUrl.value || cfg.value?.baseUrl
     if (!url) {
-      message.warning('还没配 ComfyUI 地址（到「运行」页填一台）')
+      message.warning('还没配 h3svc 地址（到「运行」页填一台）')
       return false
     }
     cardsReading.value = true
     try {
       const ok = await run.probe(url)
-      if (!ok) message.warning(`没连上 ComfyUI：${run.onlineDetail || '无响应'}，可以手填卡号`)
+      if (!ok) message.warning(`没连上 h3svc：${run.onlineDetail || '无响应'}，可以手填卡号`)
       else if ((run.visibleCards ?? 0) > 0) message.success(`读到 ${run.visibleCards} 张可见卡`)
-      else message.warning('连上了，但 system_stats 没报设备：手填卡号即可')
+      else message.warning('连上了，但 h3svc 没报设备：手填卡号即可')
       return ok
     } finally {
       cardsReading.value = false
@@ -1334,21 +1332,19 @@ export function useSegmentProducts(active: Ref<boolean>) {
   }
 
   /**
-   * 导演节点规格（枚举 + 提示）与可见卡：进交付页时取一次。
+   * 可见卡：进交付页且这一页真的显示着时探一次。
    *
-   * 规格照旧只要地址就取；探活（探卡）只在**这一页真的显示着**才发 —— 交付页是
-   * v-show 常驻的，别的阶段没必要去敲 ComfyUI。
+   * 只探卡，不再取导演节点规格（那是 ComfyUI 的 object_info，剧本台不走）。
+   * 交付页是 v-show 常驻的，别的阶段没必要去敲 h3svc。
    *
    * 闸门记的是"探过哪个地址"而不是布尔：换了机器就该重探。探失败也算探过，
-   * 否则 ComfyUI 后启动的话这里会一直等着 —— 那种情况点「重新读取」。
+   * 否则 h3svc 后启动的话这里会一直等着 —— 那种情况点「重新读取」。
    */
   let cardsProbedUrl = ''
   watch(
     [baseUrl, () => liveActive.value] as const,
     ([url, on]) => {
       if (!url) return
-      // 导演节点的枚举也是那台机器装了什么节点决定的：跟着同一个地址走
-      void director.loadSpec(url)
       if (on && url !== cardsProbedUrl) {
         cardsProbedUrl = url
         void refreshCards()
@@ -1490,8 +1486,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
   /** 正常路径：按当前段现编导演包再提交（会带上最新的内容改动） */
   async function submitWithLocalSegments(rc: RunConfig) {
     const tpl = template.value
-    if (!tpl?.api) {
-      throw new Error('这一集还没绑定可用的工作流模板：在交付页选一份模板')
+    if (!tpl) {
+      throw new Error('还没选工作流模板：在运行台顶部选一份（只用来给这一跑起名）')
     }
     // 参考图本体不在内存里的话，pack 会静默丢掉每一张图（对面退化成 t2v），
     // 所以提交前必须补齐 —— 与运行台同一条规矩。
@@ -1506,19 +1502,14 @@ export function useSegmentProducts(active: Ref<boolean>) {
       width: canvas.value.width,
       height: canvas.value.height
     }
-    // 只有走 pack 导入时才需要真打 zip（打 zip 要压参考图，几百毫秒起）
-    const built = rc.usePackImport
-      ? await buildDirectorPackZip(input)
-      : { blob: null, filename: '', timeline: buildDirectorPack(input).timeline }
+    // 素材本体必须随包落到 h3svc：时间线里只有文件名，对面磁盘上没有就找不到
+    const built = await buildDirectorPackZip(input)
     return run.submit({
       episodeId: episodeId.value,
       episodeName: project.current?.name ?? '',
       templateName: tpl.name,
-      api: tpl.api,
-      values: tpl.values,
       timeline: built.timeline,
-      packBlob: rc.usePackImport ? built.blob : null,
-      packFilename: built.filename,
+      packBlob: built.blob,
       /*
        * 地址交给这一页自己解析（绑定 > 上次任务 > 配置）。所以这里把配置副本的
        * serverId 摘掉：留着它，store 会按服务清单把地址再改一遍，实际打到的
@@ -1679,42 +1670,57 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
   /* ------------------------------ 成片留档 ------------------------------ */
 
+  /** 导出文件覆盖的段 → 留档键（连段是 `seg01-seg04`，再导一次还是同一个键） */
+  function exportClipKey(file: { segments: number[]; filename: string }): string {
+    if (!file.segments.length) return clipKeyOf(file.filename)
+    if (file.segments.length === 1) return segmentClipKey(file.segments[0])
+    const head = segmentClipKey(file.segments[0])
+    const tail = segmentClipKey(file.segments[file.segments.length - 1])
+    return `${head}-${tail}`
+  }
+
   /**
    * 把刚导出的分段 + 这一集的整片，在剧本台各留一份。
    *
-   * 为什么放在导出之后自动做、而不是再给一个按钮：导出的 mp4 落在 ComfyUI
-   * 那台机器的 output 里，那目录不归剧本台管 —— 清一次缓存、换一版工作流、
-   * 或者只是改了段重跑，这些片就没了。用户点"导出"的意思是"这些是成片了"，
-   * 那就顺手把成片收进项目里；再要一次点击才能保住，等于把风险留给忘性。
+   * 为什么放在导出之后自动做、而不是再给一个按钮：h3svc 的导出目录不归剧本台
+   * 管 —— 清一次缓存、重装一次服务、或者只是改了段重跑，这些片就没了。用户点
+   * "导出"的意思是"这些是成片了"，那就顺手把成片收进项目里；再要一次点击才能
+   * 保住，等于把风险留给忘性。
    *
    * 失败不打断导出（文件在对面还在，用户能手动重来），但必须说出来：
    * 悄悄失败会让人以为剧本台里有这份片，其实是空的。
    */
-  async function keepClips(files: Array<{ filename: string; subfolder: string }>) {
+  async function keepClips(files: Array<{
+    segments: number[]
+    filename: string
+    jobId: string
+    h3JobId: string
+    base: string
+  }>) {
     const pid = project.currentId
     if (!pid) return
-    const base = baseUrl.value
-    if (!base) return
     const sources: ClipSource[] = files.map((f) => ({
-      key: clipKeyOf(f.filename),
-      label: clipKeyOf(f.filename),
+      key: exportClipKey(f),
+      label: exportClipKey(f),
       kind: 'segment' as const,
-      base,
-      filename: f.filename,
-      subfolder: f.subfolder || '',
-      type: 'output'
+      base: f.base || baseUrl.value,
+      jobId: f.jobId,
+      h3JobId: f.h3JobId,
+      filename: f.filename
     }))
-    // 整片：最近一次有产物任务的第一个视频。段片段不走这条路（它们是 segment_clip）。
-    const film = films.value[0]?.outputs[0]
-    if (film) {
+    // 整片：最近一次**整集**运行合成的那份（h3svc 的整片没有 segments）。
+    // 选择运行的合并片只含被勾中的第一段连续区间，当整片收会把真整片顶掉。
+    const latest = newestWholeFilmJob(run.jobs, episodeId.value)
+    const film = latest?.outputs.find((o) => o.kind === 'video' && !(o.segments?.length))
+    if (latest && film) {
       sources.push({
         key: FULL_CLIP_KEY,
         label: '整片',
         kind: 'full',
-        base,
-        filename: film.filename,
-        subfolder: film.subfolder,
-        type: film.type || 'output'
+        base: latest.baseUrl || baseUrl.value,
+        jobId: latest.id,
+        h3JobId: latest.promptId,
+        filename: film.filename
       })
     }
     try {
@@ -1738,31 +1744,40 @@ export function useSegmentProducts(active: Ref<boolean>) {
     }
   }
 
-  /** 导出文件的播放地址：`/api/comfy/view` 只认 output 下的相对 subfolder */
-  function exportUrl(file: { filename: string; subfolder: string }): string {
-    if (!file.subfolder) return ''
-    return comfyViewUrl(baseUrl.value, file.filename, file.subfolder, 'output')
+  /**
+   * 导出结果里每条片的播放地址：**只给留档那一份**。
+   *
+   * 导出产物本体在 h3svc 的导出目录里，不归剧本台管；导完会自动留档到项目的
+   * `assets/`（键与这里同一个）。有留档才给播放器，没留住就不播 ——
+   * 剧本台里能播的，必须是剧本台里存着的。
+   */
+  function exportUrl(file: { segments: number[]; filename: string }): string {
+    const key = exportClipKey(file)
+    return key && clips.byKey.get(key) ? clips.urlOf(key) : ''
   }
 
   /**
    * 手动把某条整片留一份。
    *
-   * 自动留档只收"最近一次有产物任务"的那一条；跑了几版、想把当前看着这版留住时
+   * 自动留档只收最近一次**整集**运行合成的整片；跑了几版、想把当前看着这版留住时
    * 靠这个按钮。键固定 `full` ⇒ 再留一次就是替换，目录里永远只有一份整片。
    */
-  async function keepFilm(output: { filename: string; subfolder: string; type: string }) {
+  async function keepFilm(
+    output: { filename: string },
+    film?: { id: string; promptId: string; baseUrl: string }
+  ) {
     const pid = project.currentId
-    if (!pid || !baseUrl.value) return
+    if (!pid || !film) return
     try {
       const saved = await clips.archive(pid, [
         {
           key: FULL_CLIP_KEY,
           label: '整片',
           kind: 'full',
-          base: baseUrl.value,
-          filename: output.filename,
-          subfolder: output.subfolder || '',
-          type: output.type || 'output'
+          base: film.baseUrl || baseUrl.value,
+          jobId: film.id,
+          h3JobId: film.promptId,
+          filename: output.filename
         }
       ], true)  // 手动点「留档」＝要把当前看着这版收进来，跳过幂等
       if (saved.length) message.success('整片已留一份在剧本台')
@@ -1781,17 +1796,23 @@ export function useSegmentProducts(active: Ref<boolean>) {
   /* ------------------------------ 运行完成自动留档 ------------------------------ */
 
   /**
-   * 任务跑完（status → 'done'）后自动把视频产物收进剧本台留档。
+   * 任务跑完（status → 'done'）后自动把这次跑出来的成片收进剧本台留档。
    *
-   * 为什么自动：用户点「一采」/「二采」/「一采+二采」之后，片落在 ComfyUI
-   * 那台机器的 output 里。清一次缓存、换一版工作流就没了。跑完那一刻顺手
-   * 收一份到本地，用户不用每次手动点「留档」。
+   * 为什么自动：用户点「一采」/「二采」/「一采+二采」之后，片落在 h3svc 那台
+   * 机器的数据目录里。清一次缓存、重装一次服务就没了。跑完那一刻顺手收一份到
+   * 本地，用户不用每次手动点「留档」。
+   *
+   * 收的是这次跑出来的成片：每段的单段文件，加上**最近一版整集运行**合成的
+   * 那份整片（键固定 `full`，再跑一版就换成本次这版）。选择运行里没有整片 ——
+   * 它的 `MP4_NAME` 只合并了被勾中的第一段连续区间，当整片收会把上一版真整片
+   * 顶掉；历史整集任务的整片也不收，否则最新那份会被旧版覆盖。
    *
    * 去重必须**跨刷新**：任务表是后端持久化的，页面一刷新就全量读回来。以前
    * 只在组件实例里放一个 Set，刷新即空，于是每次进页面都把历史上所有 done
    * 任务重新归档一遍 —— 重新下载 mp4、刷 at、重写 clips.json，也就是
-   * 「每次进入都留一次档」。现在把已归档的 jobId 记进 kv；后端另有幂等兜底
-   * （出处没变且本地文件还在就跳过），两层都不依赖"这次会话"这个前提。
+   * 「每次进入都留一次档」。现在把已归档的 jobId 记进 kv（整片另记
+   * `full@jobId`，见循环里的说明）；后端另有幂等兜底（出处没变且本地文件还在
+   * 就跳过），两层都不依赖"这次会话"这个前提。
    */
   const KV_ARCHIVED_JOBS = 'clip.archivedJobIds'
   const MAX_ARCHIVED_JOBS = 500
@@ -1816,7 +1837,9 @@ export function useSegmentProducts(active: Ref<boolean>) {
     try {
       const ids = await kvGet<string[]>(KV_ARCHIVED_JOBS, [])
       if (Array.isArray(ids)) {
-        for (const id of ids) if (typeof id === 'string' && id) archivedJobIds.add(id)
+        for (const id of ids) {
+          if (typeof id === 'string' && id) archivedJobIds.add(id)
+        }
       }
     } catch {
       // 读不到就当没留过：后端幂等仍会拦住重复请求，不会重复搬文件
@@ -1842,39 +1865,58 @@ export function useSegmentProducts(active: Ref<boolean>) {
         autoArchiveAgain = false
         const pid = project.currentId
         if (!pid) continue
+        /*
+         * 整片只跟**最近一版**整集运行。
+         *
+         * `run.jobs` 最新在前，而整片的键固定 `full`（覆盖语义）。要是把历史里
+         * 每个整集 done 任务的整片都收一遍，最后落盘的会是最老那版 —— 每进一次
+         * 页面还要把几百 MB 的旧片重新搬一遍。
+         */
+        const newestWhole = newestWholeFilmJob(run.jobs, episodeId.value)
         let changed = false
         for (const job of run.jobs) {
           if (job.status !== 'done') continue
-          if (archivedJobIds.has(job.id)) continue
           if (job.episodeId !== episodeId.value) continue
-          const videos = job.outputs.filter((o) => o.kind === 'video')
-          if (!videos.length) continue
+          // 整片只在「整集」运行里收，且只认最近那一版：选择运行的合并片只
+          // 覆盖被勾的段，历史整集任务的整片会把新片顶成旧版
+          const whole = job.id === newestWhole?.id
+          /*
+           * 段片按 job.id 去重，整片记在 `full@jobId` 上。
+           *
+           * 分开记是因为以前只自动收单段产物：老任务的段早就留过、job.id 已经在
+           * 表里，可那次的整片从没被收过。同一个键会让这份整片永远补不上。
+           */
+          const filmMark = `full@${job.id}`
+          const wantFilm = whole && !archivedJobIds.has(filmMark)
+          const wantSegments = !archivedJobIds.has(job.id)
+          if (!wantFilm && !wantSegments) continue
           const base = job.baseUrl || baseUrl.value
-          if (!base) continue
+          const sources: ClipSource[] = clipsOfRun(job.outputs, whole)
+            .filter((pick) => (pick.kind === 'full' ? wantFilm : wantSegments))
+            .map((pick) => ({ ...pick, base, jobId: job.id, h3JobId: job.promptId }))
+          if (!sources.length) continue
           // 先占住：轮询期间 watch 可能又触发一次
-          archivedJobIds.add(job.id)
-          const sources: ClipSource[] = videos.map((v) => ({
-            key: clipKeyOf(v.filename),
-            label: clipKeyOf(v.filename),
-            kind: 'segment' as const,
-            base,
-            filename: v.filename,
-            subfolder: v.subfolder || '',
-            type: v.type || 'output'
-          }))
+          const marks: string[] = []
+          if (sources.some((s) => s.kind === 'segment')) marks.push(job.id)
+          if (sources.some((s) => s.kind === 'full')) marks.push(filmMark)
+          for (const m of marks) archivedJobIds.add(m)
           try {
             const saved = await clips.archive(pid, sources)
             if (clips.lastFailed.length) {
               // 没收全就别记，下次进来还能补；留档失败不打断页面
-              archivedJobIds.delete(job.id)
+              for (const m of marks) archivedJobIds.delete(m)
               continue
             }
             changed = true
             if (saved.length) {
-              message.success(`运行完成，已自动留档 ${saved.length} 份视频到剧本台`, { duration: 5000 })
+              const withFilm = sources.some((s) => s.kind === 'full')
+              message.success(
+                `运行完成，已自动留档 ${saved.length} 份${withFilm ? '（含整片）' : ''}到剧本台`,
+                { duration: 5000 }
+              )
             }
           } catch {
-            archivedJobIds.delete(job.id)
+            for (const m of marks) archivedJobIds.delete(m)
           }
         }
         if (changed) persistArchiveDedupe()
@@ -1902,6 +1944,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
       .map((j) => ({
         id: j.id,
         promptId: j.promptId,
+        baseUrl: j.baseUrl || baseUrl.value,
         at: j.endedAt ?? j.submittedAt,
         configName: j.configName,
         outputs: j.outputs.filter((o) => o.kind === 'video')

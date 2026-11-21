@@ -307,7 +307,7 @@ onBeforeUnmount(teardown)
   bottom: calc(10px + 30% * 0.5625 + 6px);
   padding: 1px 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: rgba(255, 255, 255, 0.82);
   background: rgba(0, 0, 0, 0.42);
   pointer-events: none;
@@ -318,7 +318,7 @@ onBeforeUnmount(teardown)
   top: 10px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: rgba(255, 255, 255, 0.86);
   background: rgba(0, 0, 0, 0.38);
   pointer-events: none;
@@ -346,7 +346,7 @@ onBeforeUnmount(teardown)
   background: var(--click-bg-hover);
 }
 .ws-time {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   flex: 0 0 auto;

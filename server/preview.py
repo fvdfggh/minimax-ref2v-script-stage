@@ -35,6 +35,9 @@ _LOCKS_GUARD = threading.Lock()
 
 _found: str | None = None
 _searched = False
+#: 卡墙一次进页面会并发要好几张 gif：只让一个线程去找 ffmpeg，
+#: 其余等它 —— 先置 `_searched` 再找会让输的那一路误判「本机没有 ffmpeg」。
+_SEARCH_LOCK = threading.Lock()
 
 
 def _candidates() -> list[Path]:
@@ -78,17 +81,21 @@ def ffmpeg_exe() -> str | None:
     global _found, _searched
     if _searched:
         return _found
-    _searched = True
-    for key in ENV_KEYS:
-        p = os.environ.get(key)
-        if p and Path(p).is_file():
-            _found = str(Path(p))
+    with _SEARCH_LOCK:
+        if _searched:
             return _found
-    for p in _candidates():
-        if p.is_file():
-            _found = str(p)
-            return _found
-    return None
+        for key in ENV_KEYS:
+            p = os.environ.get(key)
+            if p and Path(p).is_file():
+                _found = str(Path(p))
+                break
+        else:
+            for p in _candidates():
+                if p.is_file():
+                    _found = str(p)
+                    break
+        _searched = True
+        return _found
 
 
 def _lock_for(key: str) -> threading.Lock:

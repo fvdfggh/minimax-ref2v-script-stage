@@ -143,7 +143,7 @@ function preset(text: string) {
   background: transparent;
   /* 默认就用强调色：塞在输入框右端时，灰色的小图标看起来像装饰，不像能点 */
   color: var(--accent-ink);
-  opacity: 0.72;
+  opacity: 1;
   cursor: pointer;
   user-select: none;
   padding: 0;
@@ -174,7 +174,7 @@ function preset(text: string) {
   border-radius: var(--r-pill);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 500;
 }
 .aiw.is-chip:hover {
@@ -221,7 +221,7 @@ function preset(text: string) {
   color: var(--text);
 }
 .aiw-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.55;
   color: var(--muted);
   margin-top: -3px;
@@ -232,17 +232,18 @@ function preset(text: string) {
   gap: 4px;
 }
 .aiw-preset {
-  padding: 1px 7px;
-  border: 1px solid var(--line);
+  padding: 1px 8px;
+  border: 1px solid var(--click-line);
   border-radius: var(--r-pill);
-  background: var(--panel-2);
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 17px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 18px;
   cursor: pointer;
 }
 .aiw-preset:hover {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   color: var(--accent-ink);
   background: var(--accent-soft);
 }
@@ -252,7 +253,7 @@ function preset(text: string) {
   gap: 6px;
 }
 .aiw-kbd {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-3, var(--muted));
 }
 </style>

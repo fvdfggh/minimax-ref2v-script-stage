@@ -323,7 +323,7 @@ onUnmounted(() => {
 .fleet-note {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -379,7 +379,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .fc-state {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   flex: 0 0 auto;
 }
@@ -390,7 +390,7 @@ onUnmounted(() => {
   color: var(--warn-ink);
 }
 .fc-host {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -399,7 +399,7 @@ onUnmounted(() => {
 .fc-metrics {
   display: flex;
   gap: 10px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .fc-metric b {
@@ -421,7 +421,7 @@ onUnmounted(() => {
   background: var(--accent);
 }
 .fc-vram-empty {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   height: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -435,25 +435,28 @@ onUnmounted(() => {
 }
 .fleet-add {
   flex: 0 0 150px;
-  border: 1px dashed var(--line-strong);
+  border: 1px dashed var(--click-line);
   border-radius: 10px;
-  background: transparent;
+  background: var(--click-bg);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 2px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--click-ink);
 }
 .fleet-add:hover {
   border-color: var(--accent);
   background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 .fleet-add span:first-child {
-  font-size: 16px;
+  font-size: 17px;
   line-height: 1;
-  color: var(--muted);
+  color: inherit;
 }
 .fe {
   display: flex;
@@ -462,12 +465,12 @@ onUnmounted(() => {
 }
 .f-label {
   display: block;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
   margin-bottom: 4px;
 }
 .fe-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.7;
 }
 </style>

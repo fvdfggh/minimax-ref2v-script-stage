@@ -249,6 +249,23 @@ export function backendTemplateAssetUrl(fileName: string): string {
   return `${base}/api/templates/assets/${encodeURIComponent(fileName)}`
 }
 
+/**
+ * 白模预演录像的卡片动图：同名 `.gif`。
+ *
+ * 录像落在 assets 下，可能是 mp4 也可能是 webm（浏览器录屏）—— 两种后缀都
+ * 换成 `.gif` 交给后端现压。传进来的可以是文件名，也可以是已经拼好的资产 URL。
+ */
+export function backendTemplateAssetGifUrl(urlOrName: string): string {
+  const marker = '/api/templates/assets/'
+  const at = urlOrName.indexOf(marker)
+  const name =
+    at >= 0
+      ? decodeURIComponent(urlOrName.slice(at + marker.length).split(/[?#]/)[0])
+      : urlOrName
+  if (!/\.(mp4|webm|mov|m4v)$/i.test(name)) return urlOrName
+  return backendTemplateAssetUrl(name.replace(/\.(mp4|webm|mov|m4v)$/i, '.gif'))
+}
+
 export async function backendListTemplateAssets(): Promise<string[]> {
   const res = await api<{ files: string[] }>('templates/assets')
   return res.files ?? []
@@ -269,11 +286,11 @@ export async function backendDeleteTemplateAsset(fileName: string): Promise<void
 /* ------------------------- 模板试拍产物留档 ------------------------- */
 
 /**
- * 试拍产物：后端从 ComfyUI 收一份进 `<数据目录>/templates/clips/`。
+ * 试拍产物：后端从 h3svc 收一份进 `<数据目录>/templates/clips/`。
  *
- * 为什么不是「记一个 ComfyUI 坐标」：那一段在 ComfyUI 的缓存/output 里，
- * 清一次缓存、换一版工作流、换台机器打开项目，试次就只剩 404。试次是
- * 实验记录，它指向的必须是**剧本台自己磁盘上的文件**。
+ * 为什么不是「记一个 h3svc 上的坐标」：那段片归 h3svc 管，清一次缓存、
+ * 重装一次服务、换台机器打开项目，试次就只剩 404。试次是实验记录，它指向
+ * 的必须是**剧本台自己磁盘上的文件**。
  *
  * 为什么不让前端下载再上传：这段虽然只有几秒，但也是几 MB 到几十 MB，
  * 在浏览器里转一手等于多搬一遍、还要占内存。后端流式收，先写 `.part`
@@ -286,10 +303,15 @@ export interface TemplateClipSource {
   /** 试次 id：产物与试次一对一的身份 */
   id: string
   base: string
-  nodeId: string
-  workflowName: string
+  /** runwatch 任务 id（后端据此在任务表里定位这一跑） */
+  jobId?: string
+  /** h3svc 任务 id：任务表被清档后仍能按 base + 任务取片 */
+  h3JobId?: string
+  /** 段号（0 起）；不给文件名时后端按它在这次任务的产物里找 */
   index?: number | string
-  /** `1st` / `2nd` */
+  /** 已知的 h3svc 文件名；给了就省掉一次反查 */
+  filename?: string
+  /** `1st` / `2nd`（原生任务每段只有一份最终片，仅作备注） */
   variant?: string
   episodeId?: string
 }
@@ -414,8 +436,8 @@ export async function backendDeleteAsset(projectId: string, fileName: string): P
 /**
  * 一条留档：剧本台自己磁盘上的**一份**成片。
  *
- * 为什么要有它：ComfyUI 的 output 与缓存都不归剧本台管。换一版工作流、清一次
- * 缓存、或者只是改了段时间线重跑，那些 mp4 就被顶成 stale 乃至删掉 —— 而
+ * 为什么要有它：h3svc 的缓存与输出目录都不归剧本台管。清一次缓存、重装一次
+ * 服务、或者只是改了段时间线重跑，那些 mp4 就被顶成 stale 乃至删掉 —— 而
  * "这一集的成片"是这一集的交付物，在剧本台里不能只是一个指向别人磁盘的链接。
  *
  * 键（key）是稳定身份：`seg01` 这种按段、`full` 是整片。同一个键再留一次就
@@ -431,19 +453,25 @@ export interface ArchivedClip {
   bytes: number
   at: number
   note?: string
-  /** 当初从 ComfyUI 哪个文件来的，方便回头找原件 */
-  source?: { base: string; filename: string; subfolder: string; type: string }
+  /** 当初从 h3svc 哪个任务、哪个文件来的，方便回头找原件 */
+  source?: { base: string; job: string; filename: string }
 }
 
-/** 要留档的一个来源：就是 ComfyUI `/view` 的三个参数 + 它的地址 */
+/**
+ * 要留档的一个来源：h3svc 上的一次任务 + 一段产物。
+ *
+ * 原生链路下每段产物只有一个最终文件，身份是 `(base, h3JobId, filename)`。
+ * `jobId` 是 runwatch 的任务 id，后端靠它在任务表里找到这一跑 —— 只给
+ * `h3JobId` 也能取（任务表清档后按 base + 任务取片）。
+ */
 export interface ClipSource {
   key: string
   label?: string
   kind?: 'segment' | 'full'
   base: string
-  filename: string
-  subfolder?: string
-  type?: string
+  jobId?: string
+  h3JobId?: string
+  filename?: string
   note?: string
 }
 
@@ -453,7 +481,7 @@ export async function backendListClips(projectId: string): Promise<ArchivedClip[
 }
 
 /**
- * 把 ComfyUI 上的若干产物拉一份到本机。
+ * 把 h3svc 上的若干产物拉一份到本机。
  *
  * 超时按**体积**给：整片几百兆在机械盘上要几十秒，8 秒的默认值必然超时，
  * 而超时后前端会以为失败、用户会再点一次，白搬两遍。这里给 10 分钟，
@@ -935,26 +963,263 @@ export function createBackendDb(): BackendDb {
 /**
  * 运行任务的**唯一**入口。
  *
- * 下单也走这里而不是浏览器直连 ComfyUI：ComfyUI 只把进度推给下单时那个
- * `client_id`，浏览器下单就只能浏览器听 —— 页面一关，这一跑的产物再没人回收，
- * 任务永远挂在「运行中」。交给后端，浏览器退化成读者。
+ * 下单也走这里而不是浏览器直连视频服务：任务表、进度、产物回收都归后端，
+ * 页面关掉、刷新、换标签都不影响这一跑，浏览器退化成读者。
+ *
+ * 提交的是**原生输入**：打包时间线（pack v5）+ 运行配置，由后端翻译成
+ * h3svc 的 series 请求体。以前那份编译好的 ComfyUI API 工作流不再出现。
  */
 export interface RunSubmitBody {
   baseUrl: string
-  /** 编译好的 API 工作流（模板 + 运行配置 + 时间线都已写进去） */
-  prompt: unknown
+  /** 打包时间线（pack v5 的 timeline.json）；给了 body 时不需要 */
+  timeline?: Record<string, unknown>
+  /** 这一跑的运行配置（导演旋钮 + 二采三档），字段口径同 RunConfig */
+  config?: Record<string, unknown>
+  /** 素材包里已经落到 h3svc 的相对路径；没传上去的后端会剔掉 */
+  uploaded?: string[]
+  /** 预编译好的 series 请求体（沿用配方重跑时用）；给了就不再翻译 timeline */
+  body?: Record<string, unknown>
+  /**
+   * 在 `body` 上改几样东西（沿用配方重跑）：
+   * `{onlySegments?, inputs?, secondPass?, secondOnly?}`。翻译规则在后端
+   * `h3svc.patch_series`，前端只负责点名改什么。
+   */
+  patch?: Record<string, unknown>
+  /** 这一跑的种子（「随机种子」时由前端生成，便于复现） */
+  seed?: number
   episodeId?: string
   episodeName?: string
   templateName?: string
   configName?: string
   workflowName?: string
+  /** h3svc 没有导演节点；这里放占位串，供「这条任务产出的段」按任务回溯 */
   directorNodeId?: string
   onlySegments?: number[]
   segmentTotal?: number
+  /** 沿用配方重跑时带上原任务的时间线指纹（body 里没有 timeline） */
+  timelineHash?: string
   applied?: number
   skipped?: string[]
   /** 提交侧想留在日志里的话，逐条给文本 */
   logs?: string[]
+}
+
+/** 素材包落到 h3svc 的结果：`uploaded` 是真正落地的相对路径 */
+export interface RunPackResult {
+  ok: boolean
+  base: string
+  count: number
+  uploaded: string[]
+}
+
+/**
+ * 把 `.mmxpack.zip` 交给后端转传 h3svc。
+ *
+ * 只传原始 zip，不在浏览器里解包：包里是几 MB 到几百 MB 的参考图/关键帧，
+ * 解包再逐个上传要多搬一遍，还得在 JS 里维护 h3svc 的上传目录结构。
+ * 超时给 10 分钟 —— 整集的素材在机械盘上确实要这么久。
+ */
+export async function runStagePack(baseUrl: string, blob: Blob): Promise<RunPackResult> {
+  const qs = baseUrl ? `?base=${encodeURIComponent(baseUrl)}` : ''
+  return await api<RunPackResult>(`run/pack${qs}`, { method: 'POST', body: blob }, 600000)
+}
+
+/** h3svc 健康快照（原样透传；前端只挑它认识的字段） */
+export interface H3Replica {
+  device?: string
+  waiting?: number
+  load?: number
+  current?: string | null
+  claimed_by?: string | null
+  models_loaded?: boolean
+}
+
+export interface H3Health {
+  ok: boolean
+  service?: string
+  version?: string
+  uptime_s?: number
+  queue?: { waiting?: number; current?: string | null }
+  replicas?: H3Replica[]
+  jobs?: Record<string, number>
+  pipelines?: string[]
+  paths?: Record<string, string>
+  device?: string
+  devices?: string[]
+  dtype?: string
+  models_loaded?: boolean
+}
+
+/** 探一台 h3svc：在线状态、副本（= 卡）、它自己的队列长度 */
+export async function runHealth(baseUrl: string): Promise<H3Health> {
+  const qs = baseUrl ? `?base=${encodeURIComponent(baseUrl)}` : ''
+  return await api<H3Health>(`run/health${qs}`, undefined, 8000)
+}
+
+export interface RunGpuInfo {
+  index: number
+  name: string
+  memoryTotal: number
+  memoryUsed: number
+  util: number
+}
+
+export interface RunGpuView {
+  online: boolean
+  /** h3svc 看得见几张卡（= --devices 给的副本数） */
+  visible: number
+  devices: Array<{ index: number; name: string; vramTotal: number }>
+}
+
+export interface RunGpuSnapshot {
+  ok: boolean
+  reason: string
+  gpus: RunGpuInfo[]
+  h3: RunGpuView
+  base: string
+}
+
+/**
+ * 选卡面板的数据：本机物理卡（nvidia-smi）+ h3svc 此刻的副本。
+ *
+ * h3svc 的 /v1/health 只报设备串（cuda:0），没有显存与利用率 —— 那部分只能
+ * 由本机 nvidia-smi 补；服务没起时也照样能看见本机插了几张。
+ */
+export async function runGpus(base: string): Promise<RunGpuSnapshot> {
+  const qs = base ? `?base=${encodeURIComponent(base)}` : ''
+  return await api<RunGpuSnapshot>(`run/gpus${qs}`, undefined, 12000)
+}
+
+/** 清 h3svc 的临时缓存（不动产物/段/已存 latent），和「提交前清缓存」对应 */
+export async function runClearCache(base: string): Promise<{ cleared?: Record<string, unknown> }> {
+  const qs = base ? `?base=${encodeURIComponent(base)}` : ''
+  return await api<{ cleared?: Record<string, unknown> }>(
+    `run/cache/clear${qs}`,
+    jsonInit('POST', {}),
+    120000
+  )
+}
+
+/** 某次提交的「配方」：h3 任务里那份 series 请求体 */
+export interface RunRecipe {
+  baseUrl: string
+  h3JobId: string
+  params: Record<string, unknown>
+}
+
+/** 取配方；查不到返回 null（服务重启 / 任务被清理过，调用方要给退路） */
+export async function runRecipe(id: string): Promise<RunRecipe | null> {
+  try {
+    return await api<RunRecipe>(`run/jobs/${encodeURIComponent(id)}/recipe`, undefined, 15000)
+  } catch {
+    return null
+  }
+}
+
+export interface RunExportRequest {
+  mode?: 'piecewise' | 'continuous' | string
+  source?: string
+  indices?: number[]
+}
+
+export interface RunExportFile {
+  name: string
+  url?: string
+  bytes?: number
+  segments?: number[]
+}
+
+export interface RunExportResult {
+  files?: RunExportFile[]
+  skipped?: Array<Record<string, unknown>>
+  mode?: string
+  source?: string
+  export_dir?: string
+}
+
+/** 触发一次导出（h3svc 自己拼片）；产物 url 已换成本后端的取片地址 */
+export async function runExport(id: string, req: RunExportRequest = {}): Promise<RunExportResult> {
+  const res = await api<RunExportResult>(
+    `run/jobs/${encodeURIComponent(id)}/export`,
+    jsonInit('POST', req),
+    300000
+  )
+  if (base) {
+    for (const f of res.files ?? []) {
+      if (f.url?.startsWith('/')) f.url = `${base}${f.url}`
+    }
+  }
+  return res
+}
+
+export interface RunExportSegment {
+  index: number
+  hasClip: boolean
+  hasFrames: boolean
+  hasLatent: boolean
+  frames: number
+  clipSize: number
+  clipMtime: number
+  exportable: boolean
+  stale: boolean
+  reason?: string | null
+}
+
+export interface RunExportStatus {
+  job_id: string
+  kind: string
+  segments: RunExportSegment[]
+  exportable_count: number
+  source?: string
+  available_source?: string
+  partial?: boolean
+}
+
+/** 分段可导出状态（交付页的段选择器靠它，不必自己探文件） */
+export async function runExportStatus(
+  id: string,
+  opts: { source?: string; indices?: number[] } = {}
+): Promise<RunExportStatus> {
+  const qs = new URLSearchParams()
+  if (opts.source) qs.set('source', opts.source)
+  if (opts.indices?.length) qs.set('indices', opts.indices.join(','))
+  const text = qs.toString()
+  const tail = text ? `?${text}` : ''
+  return await api<RunExportStatus>(
+    `run/jobs/${encodeURIComponent(id)}/export/status${tail}`,
+    undefined,
+    60000
+  )
+}
+
+export interface RunSecondSampleSegment {
+  index: number
+  hasLatent: boolean
+  hasTextCond: boolean
+  hasSecondLatent: boolean
+  canSecondSample: boolean
+  continuityFromPrev: boolean
+}
+
+export interface RunSecondSampleStatus {
+  job_id: string
+  kind: string
+  segments: RunSecondSampleSegment[]
+  sampleable_count: number
+  partial?: boolean
+}
+
+/** 哪些段还能「仅二采」（要求一采 latent 还在盘上） */
+export async function runSecondSampleStatus(
+  id: string,
+  opts: { indices?: number[] } = {}
+): Promise<RunSecondSampleStatus> {
+  const qs = opts.indices?.length ? `?indices=${encodeURIComponent(opts.indices.join(','))}` : ''
+  return await api<RunSecondSampleStatus>(
+    `run/jobs/${encodeURIComponent(id)}/second-sample${qs}`,
+    undefined,
+    60000
+  )
 }
 
 /** 后端给的产物 url 是相对路径；开发态（前端 5173 / 后端 8787）要补上后端地址 */
@@ -1013,6 +1278,15 @@ export interface ProductPassState {
   hasFrames: boolean
   hasLatent: boolean
   stale: boolean
+  /** 取片地址（已换成本后端的 `/api/run/file`）；没有片子时为空 */
+  url?: string
+  /** h3svc 上的文件名 */
+  filename?: string
+  bytes?: number
+  /** 这一遍出自哪次任务（分组导出 / 留档要靠它） */
+  jobId?: string
+  h3JobId?: string
+  base?: string
 }
 
 export interface ProductSegmentState {
@@ -1020,6 +1294,12 @@ export interface ProductSegmentState {
   first: ProductPassState
   second: ProductPassState
   sample: { hasLatent: boolean; hasSecondLatent: boolean; canSecondSample: boolean }
+  /** 这一段最近一次产物所属的 runwatch 任务 / h3svc 任务 / 机器 */
+  jobId: string
+  h3JobId: string
+  base: string
+  /** 这一跑实际走的二采档（off / pair / direct） */
+  secondStage?: string
 }
 
 export interface ProductScope {
@@ -1030,6 +1310,8 @@ export interface ProductScope {
   workflowName: string
   nodeId: string
   timelineHash: string
+  /** 这份时间线一共几段（任务与台账按它对齐） */
+  segmentTotal: number
   segments: ProductSegmentState[]
   revision: number
   syncedAt: number

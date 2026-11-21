@@ -194,11 +194,11 @@ const ratio = computed(() => {
 }
 .up-est-mp {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .up-est-ratio {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--accent-soft);
@@ -206,13 +206,13 @@ const ratio = computed(() => {
 }
 .up-est-note {
   margin-top: 5px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.5;
 }
 code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   background: var(--hover);
   padding: 0 4px;
   border-radius: 4px;

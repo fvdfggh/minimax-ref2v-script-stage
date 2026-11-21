@@ -82,7 +82,7 @@ const kindColor = computed(() =>
   padding: 0 8px;
   border-radius: var(--r-pill);
   border: 1px solid transparent;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 19px;
   font-weight: 600;
 }

@@ -1848,7 +1848,7 @@ const usageOfCur = computed(() => {
           <template v-if="canCompose">
             <!-- 「跟随项目默认」开关：关 → 该角色可单独定一套像素密度/比例/头部占比 -->
             <n-switch :value="followDefault" size="small" @update:value="onFollowDefaultChange" />
-            <span class="muted" style="font-size: 12px; white-space: nowrap">{{ followDefault ? '跟随项目默认' : '独立版式' }}</span>
+            <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">{{ followDefault ? '跟随项目默认' : '独立版式' }}</span>
             <!-- 独立版式才显示控件（跟随时用的是范围默认，不必再调） -->
             <template v-if="!followDefault">
               <span class="muted sm-compose-label" :title="`头部占 {{ Math.round(composeHeadPct) }}% · 成品 ${composeLabel}`">{{ composeLabel }}</span>
@@ -1874,10 +1874,10 @@ const usageOfCur = computed(() => {
             <n-tag v-else size="small" :bordered="false" type="warning">纯文本（无参考图）</n-tag>
           </template>
           <n-tag v-if="sourceLabel(cur)" size="small" :bordered="false">{{ sourceLabel(cur) }}</n-tag>
-          <span v-if="!isEpisode && usageOfCur.length" class="muted" style="font-size: 12px">
+          <span v-if="!isEpisode && usageOfCur.length" class="muted" style="font-size: var(--fs-base)">
             已被 {{ usageOfCur.map(episodeName).join('、') }} 取用
           </span>
-          <span v-if="!isEpisode && !usageOfCur.length" class="muted" style="font-size: 12px">
+          <span v-if="!isEpisode && !usageOfCur.length" class="muted" style="font-size: var(--fs-base)">
             还没有集取用
           </span>
         </div>
@@ -2312,7 +2312,7 @@ const usageOfCur = computed(() => {
 }
 .sm-side-dirty {
   margin-left: 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--warn-ink);
 }
 .sm-side-body {
@@ -2364,7 +2364,7 @@ const usageOfCur = computed(() => {
   border-radius: 50%;
   background: var(--accent);
   color: #fff;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   line-height: 16px;
   text-align: center;
@@ -2399,7 +2399,7 @@ const usageOfCur = computed(() => {
   padding: 0 5px;
   border-radius: var(--r-pill);
   background: var(--panel-3);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--muted);
 }
@@ -2422,7 +2422,7 @@ const usageOfCur = computed(() => {
   color: var(--warn-ink);
 }
 .sm-step-note {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--muted-3);
 }
@@ -2438,7 +2438,7 @@ const usageOfCur = computed(() => {
 .sm-step-row-t {
   flex: 1;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2446,7 +2446,7 @@ const usageOfCur = computed(() => {
 }
 .sm-step-row-t b {
   margin-left: 3px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text);
 }
@@ -2475,7 +2475,7 @@ const usageOfCur = computed(() => {
   color: var(--text);
 }
 .sm-band-s {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--muted-3);
 }
@@ -2501,7 +2501,7 @@ const usageOfCur = computed(() => {
 }
 .sm-newrow-t {
   flex: none;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sm-newrow-name {
@@ -2509,19 +2509,19 @@ const usageOfCur = computed(() => {
   flex: none;
 }
 .sm-newrow-hit {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--accent-ink);
 }
 .sm-newrow-ctx {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 .sm-newrow-miss {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--warn-ink);
 }
 .sm-newrow-alias {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sm-newrow-alias button {
@@ -2529,8 +2529,10 @@ const usageOfCur = computed(() => {
   color: var(--accent);
   background: transparent;
   border: 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   text-decoration: underline;
+  text-underline-offset: 2px;
   cursor: pointer;
 }
 
@@ -2560,11 +2562,11 @@ const usageOfCur = computed(() => {
   background: var(--accent-soft);
 }
 .sm-batch b {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--text);
 }
 .sm-batch-n {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sm-batch-sp {
@@ -2579,7 +2581,7 @@ const usageOfCur = computed(() => {
 }
 .sm-batch-hint {
   flex-basis: 100%;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--muted-3);
 }
@@ -2592,23 +2594,28 @@ const usageOfCur = computed(() => {
   background: var(--panel-3);
 }
 .sm-seg-b {
-  padding: 2px 10px;
-  font-size: 11.5px;
+  padding: 2px 11px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 18px;
-  color: var(--muted);
+  color: var(--label);
   background: transparent;
   border: 0;
   border-radius: 5px;
   cursor: pointer;
 }
+.sm-seg-b:hover {
+  color: var(--accent-ink);
+}
 .sm-seg-b.on {
   background: var(--panel);
-  color: var(--text);
+  color: var(--accent-ink);
+  font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 .sm-seg-n {
   margin-left: 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   opacity: 0.8;
 }
 
@@ -2629,7 +2636,7 @@ const usageOfCur = computed(() => {
   margin-bottom: 7px;
 }
 .sm-grp-t {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text);
 }
@@ -2637,35 +2644,36 @@ const usageOfCur = computed(() => {
   padding: 0 6px;
   border-radius: var(--r-pill);
   background: var(--panel-3);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--muted);
 }
 .sm-grp-s {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .sm-grp-add {
-  padding: 1px 8px;
-  font-size: 11px;
+  padding: 1px 9px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 18px;
-  color: var(--muted);
-  background: transparent;
-  border: 1px dashed var(--line-strong);
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px dashed var(--click-line);
   border-radius: 5px;
   cursor: pointer;
 }
 .sm-grp-add:hover {
-  color: var(--accent);
-  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  border-color: var(--accent);
   background: var(--accent-soft);
 }
 .sm-grp-empty {
   padding: 4px 2px 8px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 
@@ -2700,12 +2708,12 @@ const usageOfCur = computed(() => {
   padding: 0 5px;
   border-radius: 4px;
   background: var(--panel-3);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--muted);
 }
 .sm-pend-src {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--muted-3);
 }
@@ -2714,7 +2722,7 @@ const usageOfCur = computed(() => {
 }
 .sm-pend-hit {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--warn-ink);
 }
 .sm-pend-name {
@@ -2726,7 +2734,7 @@ const usageOfCur = computed(() => {
   white-space: nowrap;
 }
 .sm-pend-desc {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.55;
   color: var(--muted-3);
   display: -webkit-box;
@@ -2746,7 +2754,7 @@ const usageOfCur = computed(() => {
   padding: 0 5px;
   border-radius: 4px;
   background: var(--panel-3);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   color: var(--muted);
 }
@@ -2756,7 +2764,7 @@ const usageOfCur = computed(() => {
   border-left: 2px solid var(--line-strong);
   border-radius: 0 4px 4px 0;
   background: var(--panel-3);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.55;
   color: var(--muted-3);
   display: -webkit-box;
@@ -2775,25 +2783,28 @@ const usageOfCur = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  font-size: 11.5px;
-  color: var(--muted);
-  background: transparent;
-  border: 1px solid var(--line);
+  padding: 2px 9px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px solid var(--click-line);
   border-radius: 999px;
   cursor: pointer;
 }
 .sm-chip:hover {
-  color: var(--text);
-  border-color: var(--line-strong);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
 }
 .sm-chip.on {
-  color: var(--accent);
+  color: var(--accent-ink);
   background: var(--accent-soft);
-  border-color: var(--accent-line);
+  border-color: var(--accent);
+  font-weight: 600;
 }
 .sm-chip-n {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   opacity: 0.75;
 }
 .sm-item.on::before {
@@ -2827,13 +2838,13 @@ const usageOfCur = computed(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
   flex: none;
 }
 .sm-kind-off {
   padding: 1px 7px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
   background: var(--panel-2);
   border: 1px solid var(--line);
@@ -2869,7 +2880,7 @@ const usageOfCur = computed(() => {
   color: var(--text);
 }
 .sm-default-s {
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   margin-top: 2px;
 }
@@ -2924,14 +2935,14 @@ const usageOfCur = computed(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 .sm-pv-row + .sm-pv-row {
   margin-top: 8px;
 }
 .sm-pv-label {
   color: var(--label);
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 /* 卡片内部的分段标题（声音描述 / 音色包 / 备注）：不是卡头，是卡内的一道分隔，
    和交付页 .fieldset-head 同一套：小字 + 前面一道模块色短横。 */
@@ -2942,7 +2953,7 @@ const usageOfCur = computed(() => {
   margin: 14px 0 6px;
   padding-top: 10px;
   border-top: 1px dashed var(--line);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 600;
   letter-spacing: 0.3px;
   color: var(--label);
@@ -2976,7 +2987,12 @@ const usageOfCur = computed(() => {
   overflow: hidden;
   background: var(--panel-3);
   cursor: pointer;
-  border: 1px dashed var(--line-strong);
+  border: 1px dashed var(--click-line);
+  transition: border-color 0.12s, background 0.12s;
+}
+.sm-sd-img:hover {
+  border-color: var(--accent);
+  background: var(--click-bg);
 }
 .sm-sd-img.is-thumb {
   border-style: solid;
@@ -2994,7 +3010,7 @@ const usageOfCur = computed(() => {
   bottom: 6px;
   padding: 1px 6px;
   border-radius: 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   background: rgba(0, 0, 0, 0.55);
   color: #fff;
@@ -3007,12 +3023,12 @@ const usageOfCur = computed(() => {
   gap: 8px;
 }
 .sm-sd-tip {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.65;
 }
 /* 卡头右边那句灰字：说清这一类和角色的差别 */
 .sm-card-note {
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 400;
   color: var(--muted-3);
 }
@@ -3030,7 +3046,7 @@ const usageOfCur = computed(() => {
   padding: 12px;
 }
 .sm-img-empty-sub {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 .sm-foot {
@@ -3046,7 +3062,7 @@ const usageOfCur = computed(() => {
 .sm-del-sub {
   max-width: 260px;
   margin-top: 4px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   font-weight: 400;
   color: var(--muted);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   aggregate,
+  countsText,
   detailText,
   durationLabel,
   isActiveStatus,
@@ -8,6 +9,7 @@ import {
   phaseText,
   recentFinish,
   sinceLabel,
+  stageText,
   statusOf,
   type RunJobLike
 } from './runStatus'
@@ -72,6 +74,50 @@ describe('runStatus', () => {
       detailText(job({ progress: { segment: 1, segmentTotal: 4, framesLabel: '24 帧' } as never }))
     ).toBe('第 1/4 段 · 24 帧')
     expect(detailText(job({ progress: { segment: 1, segmentTotal: 4 } as never }))).toBe('第 1/4 段')
+  })
+
+  it('阶段名和阶段内百分比一起给，总进度才不会看着像卡死', () => {
+    const j = job({
+      progress: { stage: 'second_pass', phaseLabel: '二采采样', stagePercent: 62 } as never
+    })
+    expect(stageText(j)).toBe('二采采样 · 本阶段 62%')
+    // 阶段走完 / 还没开始时只报名字，不挂一个 100% / 0%
+    expect(stageText(job({ progress: { phaseLabel: '完成', stagePercent: 100 } as never }))).toBe('完成')
+    expect(stageText(job({ progress: {} as never }))).toBe('')
+  })
+
+  it('个数把段 / 已完成 / 采样步 / 剩余拼成一句，只拼有的项', () => {
+    const j = job({
+      progress: {
+        segment: 2,
+        segmentTotal: 4,
+        segmentsDone: 1,
+        step: 12,
+        stepTotal: 30,
+        remainingSegments: 2
+      } as never
+    })
+    expect(countsText(j)).toBe('第 2/4 段 · 已完成 1 段 · 采样 12/30 步 · 还剩 2 段')
+    expect(countsText(job())).toBe('')
+  })
+
+  it('有阶段时详情 = 阶段 + 个数 + 帧数，不重复段号', () => {
+    const j = job({
+      progress: {
+        phaseLabel: '一采采样',
+        stagePercent: 40,
+        segment: 2,
+        segmentTotal: 4,
+        segmentsDone: 1,
+        step: 12,
+        stepTotal: 30,
+        remainingSegments: 2,
+        framesLabel: '17k 帧'
+      } as never
+    })
+    expect(detailText(j)).toBe(
+      '一采采样 · 本阶段 40% · 第 2/4 段 · 已完成 1 段 · 采样 12/30 步 · 还剩 2 段 · 17k 帧'
+    )
   })
 
   it('耗时按 时长 / 分秒 / 时分 分档', () => {

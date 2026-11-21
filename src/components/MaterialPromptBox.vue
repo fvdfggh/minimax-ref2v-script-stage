@@ -320,7 +320,7 @@ const title = computed(() => {
   gap: 8px;
 }
 .mpx-tag {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   padding: 0 4px;
   border-radius: 3px;
@@ -338,21 +338,28 @@ const title = computed(() => {
 .mpx-mode {
   border: none;
   background: var(--panel, #fff);
-  color: var(--muted);
-  font-size: 10.5px;
-  line-height: 1.7;
-  padding: 1px 8px;
+  color: var(--label);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 1.8;
+  padding: 1px 9px;
   cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.mpx-mode:hover {
+  color: var(--accent-ink);
+  background: var(--click-bg);
 }
 .mpx-mode.on {
   background: var(--accent);
   color: #fff;
+  font-weight: 600;
 }
 .mpx-mode:disabled {
   cursor: progress;
 }
 .mpx-note {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   min-width: 0;
   overflow: hidden;
@@ -363,10 +370,12 @@ const title = computed(() => {
   border: none;
   background: none;
   padding: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
   color: var(--accent);
   cursor: pointer;
   flex: none;
+  text-underline-offset: 2px;
 }
 .mpx-link:hover {
   text-decoration: underline;
@@ -378,7 +387,7 @@ const title = computed(() => {
   flex-wrap: wrap;
 }
 .mpx-refs-lb {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   flex: none;
 }
@@ -386,23 +395,29 @@ const title = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 10.5px;
-  line-height: 1.7;
-  padding: 0 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 1.8;
+  padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  color: var(--muted);
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
   cursor: pointer;
   max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.mpx-ref:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
 .mpx-ref.on {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-ink);
   background: var(--accent-soft, var(--accent-soft));
+  font-weight: 600;
 }
 /* 没有 Picture 编号的候选：虚线圈起来，点也能点，但先把预期说清 */
 .mpx-ref.bare {
@@ -415,14 +430,14 @@ const title = computed(() => {
   background: var(--panel-2, var(--panel-2));
 }
 .mpx-preview-h {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   margin-bottom: 2px;
 }
 .mpx-preview-body {
   margin: 0;
   font-family: inherit;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.55;
   color: var(--text-2);
   white-space: pre-wrap;
@@ -432,14 +447,14 @@ const title = computed(() => {
 }
 .mpx-warn {
   margin-top: 2px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--warn-ink);
 }
 .mpx-acts {
   gap: 8px;
 }
 .mpx-hint {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   flex: 1;
   min-width: 0;

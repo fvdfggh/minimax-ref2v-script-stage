@@ -1159,11 +1159,11 @@ onBeforeUnmount(stopTimer)
   min-width: 8px;
 }
 .bkd-lb {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
 }
 .bkd-sub {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
 }
 .bkd-channel b {
@@ -1179,7 +1179,7 @@ onBeforeUnmount(stopTimer)
   flex: 0 0 auto;
 }
 .bkd-hint {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
   line-height: 1.45;
   margin-bottom: 10px;
@@ -1239,7 +1239,7 @@ onBeforeUnmount(stopTimer)
   gap: 4px;
 }
 .bkd-tag {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--warn-ink);
   background: var(--warn-soft);
   border-radius: 4px;
@@ -1262,7 +1262,7 @@ onBeforeUnmount(stopTimer)
   background: var(--ok-line);
 }
 .bkd-view {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--accent, var(--accent));
   background: var(--accent-soft);
   border-radius: 4px;
@@ -1283,29 +1283,35 @@ onBeforeUnmount(stopTimer)
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
-  color: var(--muted, var(--muted));
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--label, var(--muted));
   cursor: pointer;
 }
 .bkd-auto input {
   accent-color: var(--accent);
 }
 .bkd-note {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
 }
 .bkd-del {
   margin-left: auto;
-  border: none;
-  background: transparent;
-  color: var(--muted, var(--muted));
-  font-size: 16px;
-  line-height: 1;
-  padding: 0 2px;
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .bkd-del:hover {
-  color: var(--err);
+  color: #fff;
+  background: var(--err);
+  border-color: var(--err);
 }
 .bkd-why {
   margin-top: 2px;
@@ -1322,17 +1328,20 @@ onBeforeUnmount(stopTimer)
   align-items: center;
   gap: 4px;
   padding: 1px 6px 1px 1px;
-  border: 1px solid var(--line, var(--line-strong));
+  border: 1px solid var(--click-line);
   border-radius: 999px;
   background: #fff;
   cursor: pointer;
-  opacity: 0.5;
-  font-size: 11px;
+  opacity: 0.85;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 1;
-  color: inherit;
+  color: var(--label);
+  transition: opacity 0.12s, border-color 0.12s;
 }
 .bkd-ref:hover {
-  opacity: 0.8;
+  opacity: 1;
+  border-color: var(--accent);
 }
 .bkd-ref.is-on {
   opacity: 1;
@@ -1353,7 +1362,7 @@ onBeforeUnmount(stopTimer)
   white-space: nowrap;
 }
 .bkd-why :deep(.n-input__placeholder) {
-  font-size: 11px;
+  font-size: var(--fs-base);
   opacity: 0.8;
 }
 .bkd-add {

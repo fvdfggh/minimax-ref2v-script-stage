@@ -383,7 +383,7 @@ const mediaNote = computed(() =>
   border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--panel-2);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   white-space: nowrap;
   opacity: 0.85;
 }
@@ -399,7 +399,7 @@ const mediaNote = computed(() =>
   flex: 1;
 }
 .sb-state {
-  font-size: 11px;
+  font-size: var(--fs-base);
   opacity: 0.6;
   white-space: nowrap;
 }
@@ -413,7 +413,7 @@ const mediaNote = computed(() =>
   border-radius: 5px;
   background: var(--panel-2);
   color: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -422,17 +422,19 @@ const mediaNote = computed(() =>
   color: var(--accent, #4c8bf5);
 }
 .sb-ai {
-  padding: 3px 8px;
+  padding: 3px 9px;
   border: 1px solid var(--accent, #4c8bf5);
   border-radius: 5px;
-  background: var(--panel-2);
-  color: var(--accent, #4c8bf5);
-  font-size: 11.5px;
+  background: var(--accent-soft, var(--panel-2));
+  color: var(--accent-ink, #4c8bf5);
+  font-size: var(--fs-base);
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 .sb-ai:hover:not(:disabled) {
-  background: rgba(76, 139, 245, 0.12);
+  background: rgba(76, 139, 245, 0.18);
+  color: var(--accent, #4c8bf5);
 }
 .sb-ai:disabled {
   opacity: 0.4;
@@ -440,7 +442,7 @@ const mediaNote = computed(() =>
 }
 .sb-progress {
   margin-bottom: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   opacity: 0.75;
 }
 .sb-error {
@@ -449,7 +451,7 @@ const mediaNote = computed(() =>
   border-radius: 5px;
   background: rgba(208, 48, 80, 0.1);
   color: #d03050;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
 }
 .sb-list {
@@ -476,7 +478,7 @@ const mediaNote = computed(() =>
   border-radius: 4px;
   background: var(--accent, #4c8bf5);
   color: #fff;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 18px;
   text-align: center;
 }
@@ -484,18 +486,20 @@ const mediaNote = computed(() =>
   width: 18px;
   height: 18px;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--click-line);
   border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  font-size: 12px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 600;
   line-height: 16px;
   cursor: pointer;
-  opacity: 0.7;
+  opacity: 0.85;
 }
 .sb-ico:hover:not(:disabled) {
   opacity: 1;
   border-color: var(--accent, #4c8bf5);
+  color: var(--accent, #4c8bf5);
 }
 .sb-ico:disabled {
   opacity: 0.25;
@@ -506,7 +510,7 @@ const mediaNote = computed(() =>
   border-color: #d03050;
 }
 .sb-len {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   opacity: 0.55;
   white-space: nowrap;
 }
@@ -548,7 +552,7 @@ const mediaNote = computed(() =>
   height: 100%;
   line-height: 60px;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--fs-base);
   opacity: 0.35;
 }
 .sb-slot-x {
@@ -583,19 +587,19 @@ const mediaNote = computed(() =>
 }
 .sb-tool {
   flex: 0 0 auto;
-  padding: 2px 6px;
-  border: 1px solid var(--line);
+  padding: 2px 8px;
+  border: 1px solid var(--click-line);
   border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  font-size: 10.5px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
   cursor: pointer;
-  opacity: 0.8;
 }
 .sb-tool:hover:not(:disabled) {
-  opacity: 1;
   border-color: var(--accent, #4c8bf5);
   color: var(--accent, #4c8bf5);
+  background: var(--accent-soft, var(--click-bg));
 }
 .sb-tool:disabled {
   opacity: 0.35;
@@ -622,7 +626,7 @@ const mediaNote = computed(() =>
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   opacity: 0.7;
 }
 .sb-name.is-mute {
@@ -639,7 +643,7 @@ const mediaNote = computed(() =>
   flex-wrap: wrap;
 }
 .sb-assets-empty {
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   opacity: 0.65;
 }
@@ -650,10 +654,10 @@ const mediaNote = computed(() =>
   gap: 3px;
   width: 74px;
   padding: 3px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--click-line);
   border-radius: 5px;
-  background: transparent;
-  color: inherit;
+  background: var(--click-bg);
+  color: var(--click-ink);
   cursor: pointer;
 }
 .sb-asset:hover {
@@ -672,14 +676,14 @@ const mediaNote = computed(() =>
   justify-content: center;
   background: #101216;
   color: #fff;
-  font-size: 10px;
+  font-size: var(--fs-sm);
 }
 .sb-asset span:last-child {
   width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   text-align: center;
 }
 .sb-videos {
@@ -722,7 +726,7 @@ const mediaNote = computed(() =>
   border-radius: 3px;
   background: rgba(0, 0, 0, 0.68);
   color: #ffd166;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   line-height: 15px;
 }
 .sb-vid-name {
@@ -730,7 +734,7 @@ const mediaNote = computed(() =>
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   opacity: 0.75;
 }
 .sb-vid-tools {
@@ -741,7 +745,7 @@ const mediaNote = computed(() =>
 }
 .sb-vid-tools .sb-tool {
   padding: 1px 4px;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
 }
 .sb-ref-hint {
   margin-top: 6px;
@@ -749,7 +753,7 @@ const mediaNote = computed(() =>
   border-radius: 4px;
   background: rgba(208, 135, 0, 0.09);
   color: var(--warn-ink, #d08700);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
 }
 .sb-player {
@@ -774,10 +778,13 @@ const mediaNote = computed(() =>
   padding: 2px 0;
   border: 0;
   background: transparent;
-  color: inherit;
-  font-size: 10.5px;
-  opacity: 0.45;
+  color: var(--label);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  opacity: 0.75;
   cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .sb-insert:hover {
   opacity: 1;
@@ -788,7 +795,7 @@ const mediaNote = computed(() =>
 }
 .sb-note {
   margin-top: 8px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   opacity: 0.6;
 }

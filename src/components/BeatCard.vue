@@ -489,12 +489,12 @@ function onDrop(e: DragEvent) {
 .sp-grip {
   color: var(--muted);
   cursor: grab;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1;
 }
 .sp-idx {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   min-width: 18px;
 }
 .sp-kind {
@@ -512,7 +512,7 @@ function onDrop(e: DragEvent) {
 }
 .sp-auto-tag {
   flex: none;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   padding: 0 6px;
   border-radius: 4px;
@@ -521,7 +521,7 @@ function onDrop(e: DragEvent) {
 }
 .sp-issue {
   flex: none;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   padding: 0 7px;
   border-radius: 999px;
@@ -551,7 +551,7 @@ function onDrop(e: DragEvent) {
   gap: 3px;
 }
 .sp-dlg-hint {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   align-self: flex-end;
 }
@@ -577,14 +577,14 @@ function onDrop(e: DragEvent) {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 16px;
   white-space: nowrap;
 }
 .sp-need {
   font-style: normal;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   padding: 0 5px;
   color: var(--err-ink);
   background: var(--err-soft);
@@ -607,7 +607,7 @@ function onDrop(e: DragEvent) {
   border-radius: 5px;
   background: var(--panel-2);
   box-shadow: inset 0 0 0 1px var(--line);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   cursor: default;
 }
@@ -626,11 +626,11 @@ function onDrop(e: DragEvent) {
 }
 .sp-ref b {
   font-weight: 500;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted-2);
 }
 .sp-ref-hint {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--line-strong);
 }
 
@@ -657,16 +657,19 @@ function onDrop(e: DragEvent) {
   width: 20px;
   height: 22px;
   padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
+  border: 1px solid var(--click-line);
+  border-radius: 4px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 600;
   line-height: 1;
   cursor: pointer;
 }
 .sp-nudge:hover {
-  background: var(--panel-3);
-  color: var(--text);
+  background: var(--click-bg-hover);
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 .sp-frames {
   width: 50px;
@@ -675,28 +678,32 @@ function onDrop(e: DragEvent) {
 .sp-frames :deep(.n-input__input-el) {
   text-align: center;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-variant-numeric: tabular-nums;
 }
 .sp-dur {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   white-space: nowrap;
 }
 .sp-mode {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   line-height: 17px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 999px;
   background: var(--panel-3);
-  color: var(--muted-2);
-  border: none;
+  color: var(--label);
+  border: 1px solid var(--click-line);
   white-space: nowrap;
 }
 .sp-mode.is-manual {
   background: var(--warn-soft);
   color: var(--warn-ink);
   cursor: pointer;
+}
+.sp-mode.is-manual:hover {
+  border-color: var(--warn-ink);
 }
 
 /* ---------------------------- 窄卡降列 ---------------------------- */

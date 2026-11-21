@@ -87,7 +87,7 @@ function onUpdate(param: string, value: ParamValue) {
       </div>
 
       <div class="row" style="justify-content: space-between; margin-top: 14px">
-        <span class="muted" style="font-size: 12px">
+        <span class="muted" style="font-size: var(--fs-base)">
           {{ node.params.length }} 个参数<template v-if="selectable"> · {{ selectable }} 项可直接选</template>
           · 改完立即写入当前模板
           <template v-if="!schema.hasOnline && !local.ready">

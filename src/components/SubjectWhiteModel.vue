@@ -307,6 +307,6 @@ onBeforeUnmount(() => {
   justify-content: center;
   height: 100%;
   color: var(--muted, #8b93a1);
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 </style>

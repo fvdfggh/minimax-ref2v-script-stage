@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * ComfyUI 任务列表 + 单条运行详情。
+ * 出片任务列表（h3svc）+ 单条运行详情。
  *
  * ★ 这一页只碰 `stores/run.ts`（→ /api/run/* → server/runwatch.py）。
  *   聚合模型服务是另一条队列、另一个列表页（HubRunsView.vue），两边不共享
@@ -17,7 +17,15 @@ import { useRunStore } from '@/stores/run'
 import { useStorageStore } from '@/stores/storage'
 import RunOutputs from '@/components/run/RunOutputs.vue'
 import ServerFleet from '@/components/run/ServerFleet.vue'
-import { detailText, durationLabel, isActiveStatus, percentOf, statusOf } from '@/domain/runStatus'
+import {
+  countsText,
+  detailText,
+  durationLabel,
+  isActiveStatus,
+  percentOf,
+  stageText,
+  statusOf
+} from '@/domain/runStatus'
 import { isTemplateJob, type RunJob } from '@/domain/runJob'
 
 const run = useRunStore()
@@ -43,7 +51,7 @@ const shown = computed(() => {
 })
 const selected = computed(() => run.jobs.find((j) => j.id === selectedId.value) ?? null)
 
-/** 产物交给 RunOutputs 画：ComfyUI 这边多出来的是 subfolder，挂到文件名下面当备注 */
+/** 产物交给 RunOutputs 画：h3svc 这边多出来的是 subfolder，挂到文件名下面当备注 */
 const selOutputs = computed(() =>
   (selected.value?.outputs ?? []).map((o) => ({
     kind: o.kind,
@@ -110,7 +118,7 @@ function openEpisode(job: RunJob) {
       <n-button size="small" @click="refresh">立刻读一次</n-button>
     </div>
 
-    <!-- 几台 ComfyUI 各自的状态与队列：多机并行时，先看这里再决定打哪台 -->
+    <!-- 几台 h3svc 各自的状态与队列：多机并行时，先看这里再决定打哪台 -->
     <ServerFleet v-if="storage.ready" :active="active" />
 
     <div v-if="!storage.ready" class="jv-block">
@@ -147,7 +155,7 @@ function openEpisode(job: RunJob) {
         </div>
         <div v-if="run.jobs.length" class="jv-list-foot">
           <n-button size="tiny" quaternary @click="run.clearFinished()">清掉已结束的</n-button>
-          <span class="muted">只删剧本台的记录，ComfyUI 队列里该跑的还在跑</span>
+          <span class="muted">只删剧本台的记录，h3svc 队列里该跑的还在跑</span>
         </div>
       </div>
 
@@ -168,14 +176,17 @@ function openEpisode(job: RunJob) {
 
           <div class="jv-kv">
             <div><span>状态</span><b>{{ statusOf(selected).text }}</b></div>
-            <div><span>进度</span><b class="mono">{{ percentOf(selected) }}%</b></div>
-            <div><span>当前阶段</span><b>{{ detailText(selected) || selected.progress.phaseLabel || '—' }}</b></div>
+            <div><span>总进度</span><b class="mono">{{ percentOf(selected) }}%</b></div>
+            <div><span>当前阶段</span><b>{{ stageText(selected) || '—' }}</b></div>
+            <div><span>个数</span><b class="mono">{{ countsText(selected) || '—' }}</b></div>
+            <div v-if="selected.progress.message">
+              <span>阶段说明</span><b>{{ selected.progress.message }}</b>
+            </div>
             <div><span>耗时</span><b class="mono">{{ durationLabel(selected, now) }}</b></div>
-            <div><span>段进度</span><b class="mono">{{ selected.progress.segment }} / {{ selected.progress.segmentTotal || selected.segmentTotal || '—' }}</b></div>
             <div><span>提交时间</span><b class="mono">{{ ts(selected.submittedAt) }}</b></div>
             <div><span>开始 / 结束</span><b class="mono">{{ ts(selected.startedAt) }} → {{ ts(selected.endedAt) }}</b></div>
             <div><span>模板 / 配置</span><b>{{ selected.templateName || '—' }} / {{ selected.configName || '—' }}</b></div>
-            <div><span>ComfyUI 地址</span><b class="mono">{{ selected.baseUrl || '—' }}</b></div>
+            <div><span>h3svc 地址</span><b class="mono">{{ selected.baseUrl || '—' }}</b></div>
             <div><span>缓存分集</span><b class="mono">{{ selected.workflowName || '—' }}</b></div>
             <div><span>参数命中</span><b class="mono">{{ selected.applied }} 项</b></div>
             <div><span>prompt id</span><b class="mono">{{ selected.promptId || '—' }}</b></div>
@@ -241,7 +252,7 @@ function openEpisode(job: RunJob) {
 .jv-note {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -273,13 +284,16 @@ function openEpisode(job: RunJob) {
   cursor: pointer;
   margin-bottom: 4px;
   background: var(--panel);
+  transition: border-color 0.12s, background 0.12s;
 }
 .jv-row:hover {
-  border-color: var(--line);
+  border-color: var(--click-line);
+  background: var(--click-bg);
 }
 .jv-row.on {
   border-color: var(--accent);
   background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .jv-row-l1,
 .jv-row-l2 {
@@ -289,7 +303,7 @@ function openEpisode(job: RunJob) {
 }
 .jv-row-l2 {
   margin-top: 4px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   justify-content: space-between;
 }
 .jv-dot {
@@ -311,7 +325,7 @@ function openEpisode(job: RunJob) {
   font-size: 13px;
 }
 .jv-state {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   flex: 0 0 auto;
 }
@@ -322,7 +336,7 @@ function openEpisode(job: RunJob) {
   padding: 0 6px;
   line-height: 16px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   background: var(--warn-soft);
   color: var(--warn-ink);
 }
@@ -343,7 +357,7 @@ function openEpisode(job: RunJob) {
   flex-direction: column;
   gap: 4px;
   padding: 10px 4px;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .jv-detail-head {
   display: flex;
@@ -358,7 +372,7 @@ function openEpisode(job: RunJob) {
   font-weight: 600;
 }
 .jv-detail-head .mono {
-  font-size: 11px;
+  font-size: var(--fs-base);
   margin-top: 3px;
 }
 .jv-kv {
@@ -371,12 +385,12 @@ function openEpisode(job: RunJob) {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   min-width: 0;
 }
 .jv-kv span {
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .jv-kv b {
   font-weight: 500;
@@ -396,7 +410,7 @@ function openEpisode(job: RunJob) {
   color: var(--warn);
 }
 .jv-skip {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   word-break: break-all;
 }
@@ -405,14 +419,14 @@ function openEpisode(job: RunJob) {
   align-items: baseline;
   gap: 8px;
   padding: 4px 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   word-break: break-all;
 }
 .jv-log[data-level='error'] {
   color: var(--warn);
 }
 .jv-log .mono {
-  font-size: 11px;
+  font-size: var(--fs-base);
   flex: 0 0 auto;
 }
 .jv-acts {

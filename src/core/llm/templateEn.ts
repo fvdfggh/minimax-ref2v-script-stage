@@ -15,7 +15,7 @@
  */
 import type { AnyChatMessage } from './types'
 
-export type TermKind = 'name' | 'look' | 'wear' | 'voice' | 'line' | 'frame'
+export type TermKind = 'name' | 'look' | 'wear' | 'voice' | 'line' | 'frame' | 'brief'
 
 export interface TermInput {
   /** 稳定键：`p1.look` / `tpl.line` / `tpl.frame` */
@@ -31,7 +31,9 @@ const KIND_RULE: Record<TermKind, string> = {
   wear: '服装与身形，写成可直接拼接的名词短语（上装、下装、鞋、体型），不要整句',
   voice: '音色，写成名词短语（年龄性别 + 质感 + 语速），不要整句',
   line: '镜头指令，写成一句可执行的英文（摄影机怎么动、画面里发生什么），祈使或一般现在时',
-  frame: '画面构图描述，写成完整的一句话（谁在画面哪个位置、什么景别、占多大）'
+  frame: '画面构图描述，写成完整的一句话（谁在画面哪个位置、什么景别、占多大）',
+  brief:
+    '这一镜的画面与表演描述，可能有多行。逐行译成连贯的英文段落，保留换行；<Subject N> 这类占位符原样保留'
 }
 
 const SYSTEM = `你是影视视频提示词的中译英译者。输入是一个 JSON 对象（键 → 中文短语，

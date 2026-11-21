@@ -355,7 +355,7 @@ function scopeLabel(scope: 'field' | 'structure' | 'registry') {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
   letter-spacing: 0.4px;
   color: var(--text-2);

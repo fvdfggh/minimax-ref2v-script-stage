@@ -62,8 +62,8 @@ function setBase(value: string) {
 
 async function doProbe() {
   const ok = await run.probe(effectiveBase.value)
-  if (ok) message.success('ComfyUI 已连上')
-  else message.error(`连不上 ComfyUI：${run.onlineDetail || '未知原因'}`, { duration: 8000 })
+  if (ok) message.success('h3svc 已连上')
+  else message.error(`连不上 h3svc：${run.onlineDetail || '未知原因'}`, { duration: 8000 })
 }
 
 /** 缓存目录预览 —— 按集分缓存全靠这个值，必须让用户看见它落到哪 */
@@ -85,7 +85,7 @@ const devices = computed(() => {
   <div v-else class="sd">
     <section class="sd-sec">
       <div class="sd-head">
-        <span>ComfyUI 连接</span>
+        <span>h3svc 连接</span>
         <div class="row" style="gap: 6px">
           <n-tag v-if="run.online === true" size="small" type="success" :bordered="false">已连上</n-tag>
           <n-tag v-else-if="run.online === false" size="small" type="error" :bordered="false">未连上</n-tag>
@@ -98,7 +98,7 @@ const devices = computed(() => {
           <span class="f-label">
             用哪台服务
             <InfoTip
-              text="服务清单在「ComfyUI 任务」页维护。选一台之后，这条配置只记住「我在哪台」，地址跟着清单走 —— 那台换了 IP 只需改清单一处。运行时还可以临时换台，不会改这里的设置。"
+              text="服务清单在「出片任务」页（运行台）维护。选一台之后，这条配置只记住「我在哪台」，地址跟着清单走 —— 那台换了 IP 只需改清单一处。运行时还可以临时换台，不会改这里的设置。"
             />
           </span>
           <n-select
@@ -114,13 +114,13 @@ const devices = computed(() => {
           <span class="f-label">
             地址
             <InfoTip
-              text="请求经剧本台后端转发，不走浏览器直连 —— 否则会被 CORS 和本机代理拦掉。进度用 WebSocket 直连，所以这里填的地址要能被浏览器访问到。手填会脱离服务清单。"
+              text="请求与进度都由剧本台后端转给 h3svc，浏览器只连剧本台 —— 所以这里填的地址只要**后端**能访问到即可。手填会脱离服务清单。"
             />
           </span>
           <n-input
             :value="cfg.baseUrl"
             size="small"
-            placeholder="http://127.0.0.1:8188"
+            placeholder="http://127.0.0.1:8190"
             @update:value="setBase"
           />
         </label>
@@ -135,7 +135,7 @@ const devices = computed(() => {
     <section class="sd-sec">
       <div class="sd-head">
         <span>缓存分集</span>
-        <span class="muted mono" style="font-size: 12px">{{ workflowNamePreview }}</span>
+        <span class="muted mono" style="font-size: var(--fs-base)">{{ workflowNamePreview }}</span>
       </div>
       <div class="sd-body">
         <label class="f">
@@ -177,20 +177,6 @@ const devices = computed(() => {
       </div>
     </section>
 
-    <section class="sd-sec">
-      <div class="sd-head"><span>提交方式</span></div>
-      <div class="sd-body">
-        <label class="f f-switch">
-          <span class="f-label">
-            经 pack 导入
-            <InfoTip
-              text="开：把导演包 zip 交给 ComfyUI 的 /minimax/director_opt/import_pack，用对面解出来的时间线（参考图路径是它落盘的，最稳）。关：直接用剧本台自己生成的时间线（ComfyUI 没装导演包时用它）。"
-            />
-          </span>
-          <n-switch :value="cfg.usePackImport" @update:value="(v: boolean) => set('usePackImport', v)" />
-        </label>
-      </div>
-    </section>
   </div>
 </template>
 
@@ -233,11 +219,11 @@ const devices = computed(() => {
 .f-label {
   display: flex;
   align-items: center;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .f-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.7;
 }

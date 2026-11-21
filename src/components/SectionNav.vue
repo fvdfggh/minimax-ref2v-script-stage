@@ -190,7 +190,7 @@ watch(activeId, () => {
   flex-direction: column;
   border-left: 1px solid var(--line);
   background: var(--panel);
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 
 .sec-nav.is-rail {
@@ -210,7 +210,7 @@ watch(activeId, () => {
 
 .sec-nav-title {
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--text);
   flex: 1;
   min-width: 0;
@@ -225,9 +225,10 @@ watch(activeId, () => {
   padding: 0 5px;
   border-radius: 999px;
   background: var(--hover);
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  color: var(--label);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 18px;
   text-align: center;
   font-family: var(--mono);
 }
@@ -264,10 +265,11 @@ watch(activeId, () => {
 }
 
 .sec-nav-heading {
-  font-size: 11px;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  color: var(--label);
   padding: 8px 6px 4px;
   font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 /* 条目做成和交付页 .seg-item 一样的小卡片：白底 + 细边 + 圆角 */
@@ -282,7 +284,8 @@ watch(activeId, () => {
   background: var(--panel);
   border-radius: var(--radius);
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   font-family: inherit;
   color: var(--text);
   text-align: left;
@@ -291,14 +294,15 @@ watch(activeId, () => {
 }
 
 .sec-nav-item:hover {
-  border-color: var(--accent-line);
-  background: var(--panel-2);
+  border-color: var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 
 /* 当前区块：和交付页「正在编辑的段」同一种标记 —— 强调色边框 + 左侧色条 */
 .sec-nav-item.is-active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
   border-color: var(--accent);
   box-shadow: inset 3px 0 0 var(--accent);
@@ -336,14 +340,15 @@ watch(activeId, () => {
 }
 
 .sec-nav-hint {
-  color: var(--muted);
-  font-size: 11px;
+  color: var(--label);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   flex: 0 0 auto;
   font-family: var(--mono);
 }
 
 .sec-nav-item.is-active .sec-nav-hint {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .sec-nav-rail {

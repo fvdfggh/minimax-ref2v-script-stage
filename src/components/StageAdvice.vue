@@ -601,7 +601,7 @@ async function confirm() {
               >
                 选中的 {{ focusIndexes.length }} 块
               </button>
-              <span v-else class="muted" style="font-size: 11.5px">
+              <span v-else class="muted" style="font-size: var(--fs-base)">
                 在「勾选片段」里挑几块，这里就能只改它们
               </span>
             </div>
@@ -621,7 +621,7 @@ async function confirm() {
                 </button>
               </div>
               <div class="row" style="gap: 4px; margin-top: 6px">
-                <span class="muted" style="font-size: 11.5px">
+                <span class="muted" style="font-size: var(--fs-base)">
                   已勾 {{ blocks.size }} / {{ ADVICE_BEAT_BLOCKS.length }} 类
                 </span>
                 <n-button size="tiny" quaternary @click="blocks = new Set(ADVICE_BEAT_BLOCK_KEYS)">
@@ -643,7 +643,7 @@ async function confirm() {
           />
 
           <div v-if="presets?.length" class="stack" style="gap: 6px">
-            <div class="muted" style="font-size: 12px">常用说法</div>
+            <div class="muted" style="font-size: var(--fs-base)">常用说法</div>
             <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: flex-start">
               <button
                 v-for="(p, i) in presets"
@@ -672,7 +672,7 @@ async function confirm() {
           </n-alert>
 
           <div v-if="report.length" class="stack" style="gap: 4px">
-            <div class="muted" style="font-size: 12px">上次应用的结果</div>
+            <div class="muted" style="font-size: var(--fs-base)">上次应用的结果</div>
             <div v-for="(line, i) in report" :key="i" class="issue info">{{ line }}</div>
           </div>
         </div>
@@ -711,7 +711,7 @@ async function confirm() {
 
       <div v-if="!rows.length" class="empty" style="padding: 24px">
         <div>模型没有给出任何改动</div>
-        <div class="muted" style="font-size: 12px; margin-top: 6px">
+        <div class="muted" style="font-size: var(--fs-base); margin-top: 6px">
           {{
             activeFocus
               ? '选中的块里没有需要改的，或者模型给的改动落在范围外已被剔除'
@@ -748,7 +748,7 @@ async function confirm() {
               </span>
             </div>
 
-            <div v-if="r.reason" class="muted" style="font-size: 12px; margin-top: 5px">
+            <div v-if="r.reason" class="muted" style="font-size: var(--fs-base); margin-top: 5px">
               {{ r.reason }}
             </div>
 
@@ -757,7 +757,7 @@ async function confirm() {
                 v-for="(c, i) in r.changes"
                 :key="i"
                 class="row"
-                style="gap: 8px; font-size: 12px; align-items: flex-start"
+                style="gap: 8px; font-size: var(--fs-base); align-items: flex-start"
               >
                 <span class="muted" style="width: 64px; flex: 0 0 64px">{{ c.label }}</span>
                 <span
@@ -775,7 +775,7 @@ async function confirm() {
             <div
               v-else-if="r.kind !== '分段' && r.op !== 'delete'"
               class="muted"
-              style="font-size: 12px; margin-top: 5px"
+              style="font-size: var(--fs-base); margin-top: 5px"
             >
               没有实际变化，勾了也不会改
             </div>
@@ -786,13 +786,13 @@ async function confirm() {
       <n-alert v-if="result?.notes" type="warning" :bordered="false" style="margin-top: 10px">
         {{ result.notes }}
       </n-alert>
-      <div v-if="skippedRows.length" class="muted" style="font-size: 12px; margin-top: 8px">
+      <div v-if="skippedRows.length" class="muted" style="font-size: var(--fs-base); margin-top: 8px">
         其中 {{ skippedRows.length }} 条没有实际变化
       </div>
 
       <template #footer>
         <div class="row-between">
-          <span class="muted row" style="font-size: 12px; gap: 0; align-items: center">
+          <span class="muted row" style="font-size: var(--fs-base); gap: 0; align-items: center">
             {{
               stage === 'previs'
                 ? '预演改动直接写盘'
@@ -900,17 +900,18 @@ async function confirm() {
 }
 .advice-scope-head .muted,
 .advice-scope-label {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .advice-scope-chip,
 .advice-block-chip {
-  padding: 3px 10px;
-  border: 1px solid var(--line);
+  padding: 3px 11px;
+  border: 1px solid var(--click-line);
   border-radius: 999px;
-  background: var(--panel);
-  color: var(--muted);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 18px;
   cursor: pointer;
   transition: border-color 0.15s, color 0.15s, background 0.15s;
@@ -918,12 +919,13 @@ async function confirm() {
 .advice-scope-chip:hover,
 .advice-block-chip:hover {
   border-color: var(--accent);
+  color: var(--accent-ink);
 }
 .advice-scope-chip.on,
 .advice-block-chip.on {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .advice-scope-note {
@@ -936,21 +938,23 @@ async function confirm() {
 }
 
 .advice-preset {
-  padding: 3px 10px;
-  border: 1px solid var(--line);
+  padding: 3px 11px;
+  border: 1px solid var(--click-line);
   border-radius: 999px;
-  background: var(--panel);
-  color: var(--muted);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 18px;
   cursor: pointer;
-  transition: border-color 0.15s, color 0.15s;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
 }
 
 .advice-preset:hover {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent-soft);
 }
 
 /* ------------------------------------------------------------------ *
@@ -972,7 +976,7 @@ async function confirm() {
   border-radius: 5px;
   background: var(--panel);
   color: var(--label);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 500;
   box-shadow: none;
 }

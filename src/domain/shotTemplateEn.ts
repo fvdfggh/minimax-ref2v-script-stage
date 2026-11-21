@@ -17,6 +17,7 @@
 
 import { CAMERA_TEMPLATES } from '@/previs/core/cameraTemplates'
 import {
+  MANY_DEFAULT_N,
   castMemberOf,
   defaultFrame,
   picturePlan,
@@ -114,7 +115,7 @@ function cameraEn(move: string): [string, string] {
  * ------------------------------------------------------------------ */
 
 /** `defaultFrame` 的英文版。改中文那份时这里要跟上 —— 两句必须说的是同一件事 */
-export function defaultFrameEn(cast: TemplateCastType): string {
+export function defaultFrameEn(cast: TemplateCastType, groupN = MANY_DEFAULT_N): string {
   if (cast === 1) return '<Subject 1> stands centre of frame, medium shot, about a third of the frame, clean background with nobody else.'
   if (cast === 2)
     return '<Subject 1> stands left of centre, <Subject 2> about one step to their right; both in a medium two-shot, neither blocking the other face.'
@@ -123,7 +124,7 @@ export function defaultFrameEn(cast: TemplateCastType): string {
   if (cast === 4)
     return 'The four stand spread across the frame, <Subject 4> half a step further back at the far right; a medium full shot, no one overlapping.'
   if (cast === 'many')
-    return 'Two subjects in the foreground, about eight background people spread unevenly behind them; a full shot, the crowd never blocking the subjects.'
+    return `Two subjects in the foreground, about ${groupN} background people spread unevenly behind them; a full shot, the crowd never blocking the subjects.`
   return '<Subject 1> stands centre of frame, medium shot, about a third of the frame, clean background with nobody else.'
 }
 
@@ -203,7 +204,16 @@ export function composePromptEn(tpl: ShotTemplate, cast: TemplateCastMember[]): 
 
   /* ── 4. detailed_description ────────────────────────────────── */
   lines.push('', 'detailed_description:')
-  if (tpl.kind === 'prompt') {
+  const zhBrief = tpl.prompt.text.trim()
+  if (tpl.prompt.locked && zhBrief) {
+    /*
+     * 手改过的那一段是自由中文，没法再拆成「镜头一句 / 画面一句」——
+     * 整段作为一个词条译，指纹对不上就记为缺口，绝不交旧译文。
+     */
+    const fresh = tpl.prompt.briefFrom === promptDigest(zhBrief)
+    const briefEn = fresh ? pick(tpl.prompt.briefEn, zhBrief) : pick(undefined, zhBrief)
+    lines.push(...briefEn.split('\n'))
+  } else if (tpl.kind === 'prompt') {
     const zhLine = tpl.line.trim()
     /* 译文只认「译的就是现在这句中文」：改过字就作废，绝不交旧译文 */
     const lineFresh = zhLine !== '' && tpl.prompt.lineFrom === promptDigest(zhLine)
@@ -217,32 +227,33 @@ export function composePromptEn(tpl: ShotTemplate, cast: TemplateCastMember[]): 
      * 换人数档时 tpl.frame 会被重写成新一档的默认句，如果这里认不出来，
      * 每次换档都会平白多一条「待译」。
      */
-    const zhFrame = (tpl.frame || defaultFrame(tpl.cast)).trim()
+    const zhFrame = (tpl.frame || defaultFrame(tpl.cast, group?.n)).trim()
     const frameFresh = tpl.prompt.frameFrom === promptDigest(zhFrame)
     const frameEn =
-      zhFrame === defaultFrame(tpl.cast).trim()
-        ? defaultFrameEn(tpl.cast)
+      zhFrame === defaultFrame(tpl.cast, group?.n).trim()
+        ? defaultFrameEn(tpl.cast, group?.n)
         : frameFresh
           ? pick(tpl.prompt.frameEn, zhFrame)
           : pick(undefined, zhFrame)
     lines.push(`Shot: ${lineEn}`)
     lines.push(`Frame: ${frameEn}`)
   } else {
+    /*
+     * 与中文 briefWhite 逐句对应：主体只写 <Subject N>，不点名、不写人群
+     * 人数、不写时长 / 画幅 / 视角 —— 这些都是测试条件或工作流参数，
+     * 不是模板要表达的方向，写进来就会和换项目后的实际出片对不上。
+     */
     named.forEach((seed, index) => {
-      const member = castMemberOf(cast, seed.profileId)
-      const name = pick(member.nameEn, member.name)
       const face = seed.faceDeg === 0 ? 'the camera' : seed.faceDeg > 0 ? 'frame right' : 'frame left'
-      lines.push(`<Subject ${index + 1}> (${name}) stands ${positionEn(seed.x, seed.z)}, facing ${face}, ${MOTION_EN[seed.motion] ?? 'stands still'}.`)
+      lines.push(`<Subject ${index + 1}> stands ${positionEn(seed.x, seed.z)}, facing ${face}, ${MOTION_EN[seed.motion] ?? 'stands still'}.`)
     })
     if (group) {
       lines.push(
-        `About ${group.n} background people stand spread laterally behind <Subject 1>, only walking slowly or waiting, not drawing focus and not looking at the camera.`
+        'Background people stand spread laterally behind <Subject 1>, only walking slowly or waiting, not drawing focus and not looking at the camera.'
       )
     }
     const [camLabel, camDesc] = cameraEn(tpl.camera.move)
-    lines.push(
-      `Camera: ${camLabel}, ${camDesc}; ${tpl.stage.durationSec.toFixed(1)} s continuous take, ${tpl.stage.ratio} frame, ${Math.round(tpl.camera.fov)}\u00b0 vertical FOV.`
-    )
+    lines.push(`Camera: ${camLabel}, ${camDesc}; one continuous take, no cut and no camera reset.`)
     lines.push('Facing direction and blocking stay continuous for the whole shot; nobody teleports or passes through another person.')
   }
 
@@ -292,6 +303,9 @@ export function promptEnMissing(tpl: ShotTemplate, cast: TemplateCastMember[]): 
 export function promptEnState(tpl: ShotTemplate, cast: TemplateCastMember[]): PromptEnState {
   const { missing } = composePromptEn(tpl, cast)
   if (!missing.length) return 'ok'
-  const had = !!(tpl.prompt.lineEn ?? '').trim() || !!(tpl.prompt.frameEn ?? '').trim()
+  const had =
+    !!(tpl.prompt.lineEn ?? '').trim() ||
+    !!(tpl.prompt.frameEn ?? '').trim() ||
+    !!(tpl.prompt.briefEn ?? '').trim()
   return had ? 'stale' : 'missing'
 }

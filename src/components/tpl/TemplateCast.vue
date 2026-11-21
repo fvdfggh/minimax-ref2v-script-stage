@@ -18,19 +18,32 @@ import { useShotTemplateStore } from '@/stores/shotTemplates'
 import { useImageStore } from '@/stores/images'
 import { useRegistryStore } from '@/stores/registry'
 import { useProjectStore } from '@/stores/project'
+import { useProviderStore } from '@/stores/provider'
+import { cleanSingle } from '@/stores/pipeline'
+import { buildEntityWriteMessages, type EntityWriteField } from '@/core/llm/assist'
 import { CROWD_ID, type TemplateCastMember } from '@/domain/templateCast'
+import AiWrite from '@/components/common/AiWrite.vue'
 
 const cast = useTemplateCastStore()
 const templates = useShotTemplateStore()
 const images = useImageStore()
 const registry = useRegistryStore()
 const project = useProjectStore()
+const provider = useProviderStore()
 const message = useMessage()
 
 const CROWD = CROWD_ID
 
 onActivated(() => {
   void cast.load()
+  // 这一抽屉没有模型设置的其它入口：不自己读一次，AI 写会一直显示没配置
+  if (!provider.providers.length) void provider.load().catch(() => undefined)
+  /*
+   * 「从本集导入」列的是本集主体，而 registry 是**按集**读的。这个抽屉从模板页
+   * 打开时，没有任何别的地方保证那一集已经读过 —— 不读一次，列表永远是空的。
+   */
+  const pid = project.currentId
+  if (pid && registry.loadedProjectId !== pid) void registry.load(pid).catch(() => undefined)
 })
 
 /* ── 使用面：谁在哪些模板里出场 ─────────────────────────────────── */
@@ -63,48 +76,167 @@ function usageNames(member: TemplateCastMember): string {
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 
+type ZhField = 'name' | 'look' | 'wear' | 'voice'
+/** 中文原名 ↔ 英文词条：中文一改，那条英文就不再是同一件事 */
+const EN_OF: Record<ZhField, keyof TemplateCastMember> = {
+  name: 'nameEn',
+  look: 'lookEn',
+  wear: 'wearEn',
+  voice: 'voiceEn'
+}
+
+/**
+ * 每段连改只落一次库，但**要记住改的是哪几栏**。
+ *
+ * 以前这里直接把 `member.name` 改掉再整份 persist：主体英文（`nameEn` 等）
+ * 是跨模板复用的，中文改了它却还留着，提交时就会拿旧英文去跑 —— 界面上
+ * 明明改了，出片还是老样子。`patch()` 里那条「中文改了就清英文」的规则，
+ * 因为对象已经被改过、比较不出变化，一直没被触发。
+ */
+const pending = new Map<string, { member: TemplateCastMember; fields: Set<ZhField> }>()
+
 function commit(): void {
   if (saveTimer) clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     saveTimer = null
-    void recast()
+    void flushEdits()
   }, 320)
 }
 
-/** 班子变了 → 模板库里没手改过的提示词重拼一遍 */
-async function recast(): Promise<void> {
+function editZh(member: TemplateCastMember, field: ZhField, value: string): void {
+  member[field] = value
+  const entry = pending.get(member.id) ?? { member, fields: new Set<ZhField>() }
+  entry.fields.add(field)
+  pending.set(member.id, entry)
+  commit()
+}
+
+/** 班子变了 → 落库，并让模板库里没手改过的提示词重拼一遍 */
+async function flushEdits(): Promise<void> {
+  const changes = [...pending.values()]
+  pending.clear()
+  if (!changes.length) return
   try {
-    await cast.persist()
+    for (const { member, fields } of changes) {
+      const next: Partial<TemplateCastMember> = {}
+      const clearEn: Array<keyof TemplateCastMember> = []
+      for (const field of fields) {
+        next[field] = member[field]
+        clearEn.push(EN_OF[field])
+      }
+      // 显式作废旧英文：中文已经不是同一件事了，留着它只会让提交悄悄用旧描述
+      await cast.patch(member.id, next, { clearEn })
+    }
     templates.recomposeAll()
   } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e))
+    message.error(e instanceof Error ? e.message : String(e), { duration: 8000 })
   }
 }
 
 function patch(member: TemplateCastMember, key: keyof TemplateCastMember, value: string | number): void {
-  void cast.patch(member.id, { [key]: value } as Partial<TemplateCastMember>).then(() => {
-    templates.recomposeAll()
-  })
+  void cast
+    .patch(member.id, { [key]: value } as Partial<TemplateCastMember>)
+    .then(() => {
+      templates.recomposeAll()
+    })
+    .catch((e) => message.error(e instanceof Error ? e.message : String(e), { duration: 8000 }))
 }
 
 function setName(member: TemplateCastMember, value: string): void {
-  member.name = value
-  commit()
+  editZh(member, 'name', value)
 }
 
 function setLook(member: TemplateCastMember, value: string): void {
-  member.look = value
-  commit()
+  editZh(member, 'look', value)
 }
 
 function setWear(member: TemplateCastMember, value: string): void {
-  member.wear = value
-  commit()
+  editZh(member, 'wear', value)
 }
 
 function setVoice(member: TemplateCastMember, value: string): void {
-  member.voice = value
-  commit()
+  editZh(member, 'voice', value)
+}
+
+/* ── AI 写外观 / 服装 / 音色 ────────────────────────────────────────── */
+
+/*
+ * 和剧本台「主体」那一套完全同源：同一份提示词、同一条中文底稿规则。
+ * 班子测的是**模板**，人是谁不重要 —— 所以这里没有原文、没有项目里的
+ * 其他主体，只给同班子的人名避免互相写串。
+ *
+ * 写回来的仍是中文：英文词条由 editZh 一并作废，提交时统一重译。
+ */
+const AI_FIELD_LABEL: Record<EntityWriteField, string> = {
+  textDesc: '外观',
+  costumeDesc: '服装与身形',
+  voiceDesc: '音色'
+}
+
+const AI_FIELD_ZH: Record<EntityWriteField, ZhField> = {
+  textDesc: 'look',
+  costumeDesc: 'wear',
+  voiceDesc: 'voice'
+}
+
+const AI_PRESETS: Record<EntityWriteField, string[]> = {
+  textDesc: ['更具体：脸型 / 五官 / 发型', '加一个标志性细节', '别写穿着'],
+  costumeDesc: ['写全套：款式 / 颜色 / 材质 / 鞋', '换一套更旧的', '不写只属于某一拍的状态'],
+  voiceDesc: ['声音再低一点', '加一点沙哑', '语速慢，尾音压着']
+}
+
+/** `成员:字段` —— 一个页面里可能好几颗同时在跑，不能让它们共用一个忙状态 */
+const aiBusy = ref('')
+
+function aiBusyOf(member: TemplateCastMember, field: EntityWriteField): boolean {
+  return aiBusy.value === `${member.id}:${field}`
+}
+
+function aiDisabled(member: TemplateCastMember, field: EntityWriteField): boolean {
+  return !provider.ready || (!!aiBusy.value && !aiBusyOf(member, field))
+}
+
+function aiDisabledReason(member: TemplateCastMember, field: EntityWriteField): string {
+  if (!provider.ready) return '还没配置文本模型'
+  return `${AI_FIELD_LABEL[field]}正在生成`
+}
+
+async function aiWrite(member: TemplateCastMember, field: EntityWriteField, brief: string): Promise<void> {
+  if (aiBusy.value) return
+  if (!provider.ready) {
+    message.warning('AI 写班子要先在「设置 → 模型」里配一个供应商')
+    return
+  }
+  aiBusy.value = `${member.id}:${field}`
+  try {
+    const [system, user] = buildEntityWriteMessages({
+      field,
+      entity: {
+        name: member.name,
+        // 班子统一按「会说话的真人」写：外观 / 服装 / 音色三栏都对得上
+        type: 'character',
+        kind: 'speaking',
+        textDesc: member.look,
+        costumeDesc: member.wear,
+        voiceDesc: member.voice
+      },
+      peers: cast.people.filter((m) => m.id !== member.id).map((m) => m.name),
+      requirement: brief.trim() || undefined,
+      // 和剧本台一致：先落中文底稿，英文在提交那一刻统一译
+      language: 'zh'
+    })
+    const text = cleanSingle(await provider.callText([system, user], {
+      temperature: 0.55,
+      label: `写班子${AI_FIELD_LABEL[field]} · ${member.name}`
+    }))
+    if (!text) throw new Error('模型没写出内容，换一句要求再试一次')
+    editZh(member, AI_FIELD_ZH[field], text)
+    message.success(`${AI_FIELD_LABEL[field]}已写入；改过中文，旧英文词条作废，提交时会重译`)
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e), { duration: 9000 })
+  } finally {
+    aiBusy.value = ''
+  }
 }
 
 async function add(): Promise<void> {
@@ -237,13 +369,20 @@ async function importEntity(entityId: string): Promise<void> {
   const entity = registry.entities.find((x) => x.id === entityId)
   if (!entity) return
   const member = await cast.add()
-  await cast.patch(member.id, {
-    name: entity.name,
-    look: entity.textDesc || entity.textDescEn || '',
-    wear: entity.costumeDesc || entity.costumeDescEn || '',
-    voice: entity.voiceDesc || '',
-    ...(entity.previs?.heightM ? { heightM: entity.previs.heightM } : {})
-  })
+  try {
+    await cast.patch(member.id, {
+      name: entity.name,
+      look: entity.textDesc || entity.textDescEn || '',
+      wear: entity.costumeDesc || entity.costumeDescEn || '',
+      voice: entity.voiceDesc || '',
+      ...(entity.previs?.heightM ? { heightM: entity.previs.heightM } : {})
+    })
+  } catch (e) {
+    message.error(`成员建好了，但资料没存下来：${e instanceof Error ? e.message : String(e)}`, {
+      duration: 8000
+    })
+    return
+  }
   const asset = registry.subjectImageFor(entity.id)
   if (asset) {
     const url = registry.assetUrl(asset)
@@ -380,8 +519,21 @@ function openPreview(member: TemplateCastMember, refId: string): void {
           </div>
         </div>
 
-        <label class="field">
-          <span>外观</span>
+        <div class="field">
+          <div class="field-head">
+            <span>外观</span>
+            <AiWrite
+              title="写外观"
+              hint="只写长相，不写穿着；跨模板复用，别写只属于某一集的设定。"
+              :presets="AI_PRESETS.textDesc"
+              :busy="aiBusyOf(member, 'textDesc')"
+              :disabled="aiDisabled(member, 'textDesc')"
+              :disabled-reason="aiDisabledReason(member, 'textDesc')"
+              variant="chip"
+              label="AI"
+              @run="(brief: string) => aiWrite(member, 'textDesc', brief)"
+            />
+          </div>
           <n-input
             type="textarea"
             size="tiny"
@@ -390,9 +542,22 @@ function openPreview(member: TemplateCastMember, refId: string): void {
             placeholder="年龄、脸型、发型、肤色…"
             @update:value="(v: string) => setLook(member, v)"
           />
-        </label>
-        <label class="field">
-          <span>服装与身形</span>
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <span>服装与身形</span>
+            <AiWrite
+              title="写服装与身形"
+              hint="写这一套造型与体型；不重复长相，不写只属于某一拍的状态。"
+              :presets="AI_PRESETS.costumeDesc"
+              :busy="aiBusyOf(member, 'costumeDesc')"
+              :disabled="aiDisabled(member, 'costumeDesc')"
+              :disabled-reason="aiDisabledReason(member, 'costumeDesc')"
+              variant="chip"
+              label="AI"
+              @run="(brief: string) => aiWrite(member, 'costumeDesc', brief)"
+            />
+          </div>
           <n-input
             type="textarea"
             size="tiny"
@@ -401,17 +566,30 @@ function openPreview(member: TemplateCastMember, refId: string): void {
             placeholder="上衣、下装、鞋、体态…"
             @update:value="(v: string) => setWear(member, v)"
           />
-        </label>
+        </div>
         <div class="member-row">
-          <label class="field inline">
-            <span>音色</span>
+          <div class="field inline">
+            <div class="field-head">
+              <span>音色</span>
+              <AiWrite
+                title="写音色"
+                hint="一句给音色模型的描述；不是台词，也不是性格分析。"
+                :presets="AI_PRESETS.voiceDesc"
+                :busy="aiBusyOf(member, 'voiceDesc')"
+                :disabled="aiDisabled(member, 'voiceDesc')"
+                :disabled-reason="aiDisabledReason(member, 'voiceDesc')"
+                variant="chip"
+                label="AI"
+                @run="(brief: string) => aiWrite(member, 'voiceDesc', brief)"
+              />
+            </div>
             <n-input
               size="tiny"
               :value="member.voice"
               placeholder="这一镜说话时才写进提示词"
               @update:value="(v: string) => setVoice(member, v)"
             />
-          </label>
+          </div>
           <label class="field tight">
             <span>身高</span>
             <n-input-number
@@ -483,21 +661,24 @@ function openPreview(member: TemplateCastMember, refId: string): void {
 }
 .cast-title h3 {
   margin: 0;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--fs-xl);
+  font-weight: 600;
   color: var(--text);
 }
 .cast-count {
-  font-size: 11px;
-  color: var(--muted-2);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--label);
   font-variant-numeric: tabular-nums;
 }
 .cast-warn {
-  font-size: 11px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   color: var(--warn-ink);
 }
 .cast-ok {
-  font-size: 11px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   color: var(--ok-ink);
 }
 .cast-actions {
@@ -507,17 +688,17 @@ function openPreview(member: TemplateCastMember, refId: string): void {
 }
 .cast-hint {
   flex: 0 0 auto;
-  padding: 7px 10px;
+  padding: 8px 11px;
   border-radius: 8px;
   background: var(--panel-2);
   border: 1px solid var(--line);
-  font-size: 11px;
+  font-size: var(--fs-sm);
   line-height: 1.65;
-  color: var(--muted);
+  color: var(--text-2);
 }
 .cast-hint code {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--accent-ink);
 }
 .cast-body {
@@ -560,8 +741,8 @@ function openPreview(member: TemplateCastMember, refId: string): void {
 .member-name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--fs-lg);
+  font-weight: 600;
   color: var(--text);
   background: transparent;
   border: 1px solid transparent;
@@ -574,27 +755,29 @@ function openPreview(member: TemplateCastMember, refId: string): void {
 }
 .member-name:hover,
 .member-name:focus {
-  border-color: var(--line);
+  border-color: var(--click-line);
   background: var(--panel-inset);
 }
 .member-use {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--label);
   white-space: nowrap;
 }
 .member-del {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted-3);
-  font-size: 15px;
+  color: var(--label);
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
-  padding: 0 3px;
-  border-radius: 4px;
+  padding: 0 4px;
+  border-radius: 5px;
 }
 .member-del:hover {
-  color: var(--err);
-  background: var(--hover);
+  color: var(--err-ink);
+  background: var(--err-soft);
+  border-color: var(--err-line);
 }
 .refs {
   display: flex;
@@ -608,10 +791,15 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   height: 56px;
   border-radius: 8px;
   overflow: hidden;
-  border: 1px solid var(--line);
+  border: 1px solid var(--click-line);
   background: var(--panel-inset);
   cursor: pointer;
   flex: 0 0 auto;
+  transition: border-color 0.12s, background 0.12s;
+}
+.ref:hover {
+  border-color: var(--accent);
+  background: var(--click-bg);
 }
 .ref img {
   width: 100%;
@@ -623,21 +811,25 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   position: absolute;
   right: 1px;
   top: 1px;
-  width: 15px;
-  height: 15px;
+  width: 17px;
+  height: 17px;
   border: none;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.55);
+  background: rgba(0, 0, 0, 0.6);
   color: #fff;
-  font-size: 11px;
-  line-height: 15px;
+  font-size: var(--fs-base);
+  line-height: 17px;
   padding: 0;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s;
+  opacity: 0.55;
+  transition: opacity 0.12s, background 0.12s;
 }
-.ref:hover .ref-del {
+.ref:hover .ref-del,
+.ref-del:focus-visible {
   opacity: 1;
+}
+.ref-del:hover {
+  background: var(--err);
 }
 .ref-src {
   position: absolute;
@@ -645,44 +837,52 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   bottom: 2px;
   padding: 0 4px;
   border-radius: 999px;
-  font-size: 9.5px;
-  line-height: 13px;
-  background: rgba(0, 0, 0, 0.5);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 14px;
+  background: rgba(0, 0, 0, 0.55);
   color: #fff;
 }
 .ref-add {
-  border-style: dashed;
-  color: var(--muted-2);
+  border: 1px dashed var(--click-line);
+  color: var(--click-ink);
+  background: var(--click-bg);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .ref-add:hover {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   color: var(--accent-ink);
-  background: var(--accent-soft);
+  background: var(--click-bg-hover);
 }
 .ref-plus {
-  font-size: 17px;
+  font-size: 19px;
+  font-weight: 600;
   line-height: 1;
 }
 .ref-ai {
-  border: 1px dashed var(--accent-line);
+  border: 1px solid var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 10.5px;
-  padding: 2px 7px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  padding: 3px 9px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
+}
+.ref-ai:hover {
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
 }
 .ref-ai:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 .refs-note {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
   margin-left: 2px;
 }
 .refs-note code {
@@ -692,8 +892,18 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 10.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--label);
+}
+.field-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+.field-head > span {
+  flex: 1 1 auto;
 }
 .field.inline {
   flex: 1 1 auto;
@@ -718,9 +928,9 @@ function openPreview(member: TemplateCastMember, refId: string): void {
 }
 .crowd-note {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   line-height: 1.65;
-  color: var(--muted-2);
+  color: var(--text-2);
 }
 .import {
   display: flex;
@@ -731,9 +941,9 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   overflow-y: auto;
 }
 .import-label {
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   line-height: 1.55;
-  color: var(--muted-3);
+  color: var(--muted-2);
   padding-bottom: 4px;
   border-bottom: 1px solid var(--line);
   margin-bottom: 3px;
@@ -744,17 +954,19 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   gap: 8px;
   border: 1px solid transparent;
   background: transparent;
-  padding: 4px 5px;
+  padding: 5px 6px;
   border-radius: 6px;
   cursor: pointer;
   text-align: left;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: var(--text);
   font-family: inherit;
 }
 .import-row:hover {
-  background: var(--hover);
-  border-color: var(--line);
+  background: var(--click-bg);
+  border-color: var(--click-line);
+  color: var(--click-ink);
 }
 .import-thumb {
   width: 28px;
@@ -771,12 +983,12 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   white-space: nowrap;
 }
 .import-kind {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
 }
 .import-empty {
-  font-size: 11px;
-  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  color: var(--muted-2);
   padding: 6px 2px;
 }
 .hidden-file {
@@ -801,7 +1013,8 @@ function openPreview(member: TemplateCastMember, refId: string): void {
   background: #111;
 }
 .lightbox-label {
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.86);
+  font-size: var(--fs-lg);
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.92);
 }
 </style>

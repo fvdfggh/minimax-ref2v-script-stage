@@ -7,16 +7,15 @@
 from __future__ import annotations
 
 import json
-import socket
 import sys
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import app  # noqa: E402
+import transfer  # noqa: E402
 
 
 class FakeResp:
@@ -117,56 +116,44 @@ class LlmModelsRouteTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 400)
 
 
-class RaisingOpener:
-    def __init__(self, exc: Exception) -> None:
-        self.exc = exc
-        self.requests: list = []
-
-    def open(self, req, timeout=None):
-        self.requests.append((req, timeout))
-        raise self.exc
-
-
 class HubCallErrorTest(unittest.TestCase):
     """读超时 ≠ 连不上。
 
     现场故障里 8790 一直在线，只是加载卡死；错误却写成
     「连不上 ComfyUI（http://127.0.0.1:8790/v1/images/generations）」，
     把排查方向直接带偏。这里把服务名和原因都钉死。
+
+    超时 / 连不上的**分类**在 `transfer._net_error`（那里有单测）；这一层守的是
+    出口把这层意思翻成哪句人话、指向哪个服务。
     """
 
     URL = "http://127.0.0.1:8790"
     PATH = "/v1/images/generations"
 
     def _call(self, exc: Exception, *, fn=None):
-        opener = RaisingOpener(exc)
-        with patch.object(app, "_LOCAL_OPENER", opener):
+        with patch.object(app.transfer, "request", side_effect=exc):
             with self.assertRaises(app.ApiError) as ctx:
                 (fn or app.hub_call)(self.URL, "POST", self.PATH,
                                      body={"prompt": "x"}, timeout=420)
         return ctx.exception
 
-    def test_裸_TimeoutError_说清是聚合服务没返回(self):
-        err = self._call(TimeoutError("timed out"))
+    def test_读超时_说清是聚合服务没返回(self):
+        err = self._call(transfer.TransferError("等待超时（420s）：TimeoutError: timed out", 504))
         self.assertEqual(err.status, 504)
         self.assertIn("聚合模型服务", err.message)
         self.assertIn("420s", err.message)
         self.assertIn("/v1/status", err.message)
         self.assertNotIn("连不上", err.message)
 
-    def test_URLError_包着_socket_timeout_也按超时算(self):
-        err = self._call(urllib.error.URLError(socket.timeout("timed out")))
-        self.assertEqual(err.status, 504)
-        self.assertIn("没返回", err.message)
-
     def test_真的连不上仍是_502_且指对服务(self):
-        err = self._call(urllib.error.URLError(ConnectionRefusedError()))
+        err = self._call(transfer.TransferError("连接失败（ConnectionRefusedError）", 502))
         self.assertEqual(err.status, 502)
         self.assertIn("连不上 聚合模型服务", err.message)
         self.assertIn(self.PATH, err.message)
 
     def test_ComfyUI_那条路仍叫_ComfyUI(self):
-        err = self._call(TimeoutError("timed out"), fn=app.comfy_call)
+        err = self._call(transfer.TransferError("等待超时（420s）：TimeoutError", 504),
+                         fn=app.comfy_call)
         self.assertEqual(err.status, 504)
         self.assertIn("ComfyUI 等了", err.message)
         self.assertNotIn("聚合模型服务", err.message)

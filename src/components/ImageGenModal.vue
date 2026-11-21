@@ -1051,11 +1051,11 @@ const pickedAssetIds = computed<ID[]>(() =>
   margin-bottom: 10px;
 }
 .igm-channel-lb {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
 }
 .igm-tip {
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.4;
   flex: 1 1 240px;
 }
@@ -1085,7 +1085,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   border-radius: 999px;
   background: rgb(0 0 0 / 55%);
   color: #fff;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 18px;
 }
 .igm-result img {
@@ -1128,7 +1128,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   justify-content: space-between;
 }
 .igm-pane-cap {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
 }
 /* 「已隐藏 N 张 · 恢复」：候选删不掉，只能藏 */
@@ -1137,12 +1137,15 @@ const pickedAssetIds = computed<ID[]>(() =>
   padding: 0;
   border: none;
   background: none;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   color: var(--accent, var(--accent));
+  text-underline-offset: 2px;
   cursor: pointer;
 }
 .igm-restore:hover {
   text-decoration: underline;
+  color: var(--accent-ink, var(--accent));
 }
 
 /* 参考图宫格：三个一行，往下排 */
@@ -1174,7 +1177,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   justify-content: center;
   width: 100%;
   height: 100%;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted, var(--muted));
 }
 /* 原图那格描边亮一点，和"照着谁画"的参考图分开 */
@@ -1196,11 +1199,15 @@ const pickedAssetIds = computed<ID[]>(() =>
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--muted, var(--muted));
+  border-color: var(--click-line, var(--line-strong));
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-weight: 600;
   cursor: pointer;
 }
 .igm-tile.is-add:hover {
   border-color: var(--accent, var(--accent));
+  background: var(--click-bg-hover);
   color: var(--accent, var(--accent));
 }
 .igm-add-plus {
@@ -1220,7 +1227,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   border-radius: 50%;
   background: rgb(0 0 0 / 38%);
   color: transparent;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 14px;
   text-align: center;
   cursor: pointer;
@@ -1244,7 +1251,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   border-radius: 50%;
   background: rgb(0 0 0 / 55%);
   color: #fff;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 17px;
   text-align: center;
   cursor: pointer;
@@ -1269,7 +1276,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   border-radius: 8px;
   background: rgb(0 0 0 / 58%);
   color: #fff;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   text-align: center;
 }
@@ -1282,7 +1289,7 @@ const pickedAssetIds = computed<ID[]>(() =>
   border-radius: 8px;
   background: var(--accent, var(--accent));
   color: #fff;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
 }
 /* hover：上半「查看」，下半左右「上传 / 选择」 */
@@ -1306,12 +1313,13 @@ const pickedAssetIds = computed<ID[]>(() =>
   border: none;
   background: none;
   color: #fff;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   letter-spacing: 0.5px;
   cursor: pointer;
 }
 .igm-tile-view:hover {
-  background: rgb(255 255 255 / 16%);
+  background: rgb(255 255 255 / 24%);
 }
 .igm-tile-acts {
   display: grid;
@@ -1327,14 +1335,15 @@ const pickedAssetIds = computed<ID[]>(() =>
   background: none;
   padding: 0;
   color: #fff;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   cursor: pointer;
 }
 .igm-tile-acts button + button {
   border-left: 1px solid rgb(255 255 255 / 26%);
 }
 .igm-tile-acts button:hover {
-  background: rgb(255 255 255 / 16%);
+  background: rgb(255 255 255 / 24%);
 }
 
 /* 查看大图 */

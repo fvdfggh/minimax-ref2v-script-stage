@@ -90,10 +90,11 @@ const waiting = computed(() => active.value && !props.job.progress.max)
   padding: 8px 4px;
   border-radius: 8px;
   cursor: pointer;
-  transition: background 0.12s;
+  transition: background 0.12s, box-shadow 0.12s;
 }
 .rjr:hover {
-  background: var(--panel-2);
+  background: var(--click-bg);
+  box-shadow: inset 3px 0 0 var(--click-line);
 }
 .rjr-dot {
   flex: 0 0 auto;
@@ -142,12 +143,13 @@ const waiting = computed(() => active.value && !props.job.progress.max)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: var(--fs-md);
+  font-weight: 600;
   color: var(--text);
 }
 .rjr-pct {
   flex: 0 0 auto;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .rjr[data-tone='err'] .rjr-pct {
@@ -158,7 +160,7 @@ const waiting = computed(() => active.value && !props.job.progress.max)
   justify-content: space-between;
   gap: 8px;
   margin-top: 1px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .rjr-phase {
@@ -174,11 +176,11 @@ const waiting = computed(() => active.value && !props.job.progress.max)
 }
 .rjr-l3 {
   margin-top: 1px;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .rjr-err {
   margin-top: 3px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--err);
   line-height: 1.5;
   display: -webkit-box;

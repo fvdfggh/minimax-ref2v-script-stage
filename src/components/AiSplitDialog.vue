@@ -181,7 +181,7 @@ function apply() {
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--panel-2);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .asd-kind {
@@ -196,7 +196,7 @@ function apply() {
   gap: 6px;
 }
 .asd-err {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--err-ink);
 }
 .asd-list {
@@ -207,7 +207,7 @@ function apply() {
   overflow: auto;
 }
 .asd-lb {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .asd-item {
@@ -224,7 +224,7 @@ function apply() {
   border-radius: 50%;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 18px;
   text-align: center;
 }
@@ -241,12 +241,12 @@ function apply() {
   align-items: center;
   gap: 6px;
   margin-top: 3px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   flex-wrap: wrap;
 }
 .asd-warn {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--warn-ink);
 }
 .asd-foot {

@@ -15,7 +15,6 @@ import {
   NProgress,
   NSelect,
   NSpin,
-  NSwitch,
   NTag,
   useMessage
 } from 'naive-ui'
@@ -36,6 +35,7 @@ import {
   type PackBuildInput
 } from '@/domain/pack'
 import { resolveWorkflowName } from '@/domain/run'
+import { countsText, stageText } from '@/domain/runStatus'
 import { serverById, serverByUrl } from '@/domain/comfyServer'
 
 /**
@@ -318,7 +318,7 @@ const canSubmit = computed(
   () =>
     !!episodeId.value &&
     !!views.value.length &&
-    !!template.value?.api &&
+    !!template.value &&
     !!runCfg.value &&
     !!serverId.value &&
     !submitting.value &&
@@ -329,16 +329,16 @@ const submitBlockers = computed(() => {
   const out: string[] = []
   if (!episodeId.value) out.push('还没选集')
   if (episodeId.value && !views.value.length) out.push('这一集还没有可交付的段')
-  if (!template.value?.api) out.push('选用的模板还没导入 API 工作流')
+  if (!template.value) out.push('选用的模板找不到了')
   if (!runCfg.value) out.push('没有运行配置')
-  if (!serverId.value) out.push('没有选 ComfyUI 服务')
+  if (!serverId.value) out.push('没有选出片服务（h3svc）')
   return out
 })
 
 async function submit() {
   const tpl = template.value
   const rc = runCfg.value
-  if (!episodeId.value || !tpl?.api || !rc) return
+  if (!episodeId.value || !tpl || !rc) return
   // 按钮已按门禁禁用，这里再挡一次：快捷键 / 回车重放也不能绕过
   if (contentBlockers.value.length) {
     message.error(`还不能出片：${contentBlockers.value[0]}`, { duration: 9000 })
@@ -357,11 +357,9 @@ async function submit() {
       episodeId: episodeId.value,
       episodeName: project.current?.name ?? '',
       templateName: tpl.name,
-      api: tpl.api,
-      values: tpl.values,
       timeline: built.timeline,
-      packBlob: rc.usePackImport ? built.blob : null,
-      packFilename: built.filename,
+      // 素材本体永远要传：时间线里只有文件名，对面磁盘上没有就找不到
+      packBlob: built.blob,
       config: rc,
       // 这一跑打在哪台上：只换落点，参数还是这套配置的
       serverId: serverId.value
@@ -435,7 +433,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
     <section class="panel">
       <div class="panel-head">
         <span>发起运行</span>
-        <span class="muted" style="font-size: 12px">
+        <span class="muted" style="font-size: var(--fs-base)">
           {{ run.jobs.length }} 个任务 · {{ run.running.length }} 个在跑
         </span>
       </div>
@@ -481,7 +479,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
           style="margin-top: 10px"
         >
           这台现在连不上（{{ targetLive.detail || '没有响应' }}），提交会失败。
-          换一台，或者去「ComfyUI 任务」页点一下探活。
+          换一台，或者去「出片任务」页点一下探活。
         </n-alert>
 
         <div v-if="loadingEp" class="row" style="gap: 8px; padding: 10px 0">
@@ -533,11 +531,11 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
             >
               把这套配置绑到这一集
             </n-button>
-            <span v-if="pack" class="muted" style="font-size: 12px">
+            <span v-if="pack" class="muted" style="font-size: var(--fs-base)">
               已编 {{ pack.filename }}（{{ (pack.blob.size / 1024 / 1024).toFixed(2) }} MB）
             </span>
           </div>
-          <div v-if="submitBlockers.length" class="muted" style="font-size: 12px; margin-top: 8px">
+          <div v-if="submitBlockers.length" class="muted" style="font-size: var(--fs-base); margin-top: 8px">
             {{ submitBlockers.join(' · ') }}
           </div>
         </template>
@@ -560,14 +558,14 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
             {{ STATUS_LABEL[job.status]?.text ?? job.status }}
           </n-tag>
           <span>{{ job.episodeName || job.episodeId }}</span>
-          <span class="muted" style="font-size: 11.5px">{{ job.configName }}</span>
+          <span class="muted" style="font-size: var(--fs-base)">{{ job.configName }}</span>
           <!-- 部分运行：不标出来，事后只会觉得"这次怎么这么快就完了" -->
           <n-tag v-if="job.onlySegments?.length" size="tiny" type="info" :bordered="false">
             只跑 {{ job.onlySegments.length }}/{{ job.segmentTotal ?? '?' }} 段
           </n-tag>
         </div>
         <div class="row" style="gap: 4px">
-          <span class="muted mono" style="font-size: 11.5px">{{ job.promptId.slice(0, 8) }}</span>
+          <span class="muted mono" style="font-size: var(--fs-base)">{{ job.promptId.slice(0, 8) }}</span>
           <n-button
             v-if="job.status === 'running' || job.status === 'queued'"
             size="tiny"
@@ -589,19 +587,32 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
       </div>
 
       <div class="panel-body" style="padding: 10px 14px 12px">
-        <div class="row-between" style="font-size: 12px; margin-bottom: 4px">
+        <!-- 一行阶段、一行个数：总进度按阶段权重分摊，阶段内百分比单独给，
+             否则用户看到 40% 卡着不动会以为服务死了 -->
+        <div class="row-between" style="font-size: var(--fs-base); margin-bottom: 2px">
           <span>
-            <template v-if="job.progress.segment">
-              第 {{ job.progress.segment }}/{{ job.progress.segmentTotal || '?' }} 段
+            <template v-if="stageText(job)">
+              {{ stageText(job) }}
+              <span v-if="job.status === 'done' || job.status === 'error'" class="muted">
+                · {{ job.outputs.length }} 个产物
+              </span>
             </template>
-            <template v-else-if="job.progress.phaseLabel">{{ job.progress.phaseLabel }}</template>
             <template v-else-if="job.status === 'running' || job.status === 'queued'">
               排队 / 准备中（已 {{ waited(job) }}）
             </template>
             <template v-else>{{ job.outputs.length }} 个产物</template>
-            <span v-if="job.progress.framesLabel" class="muted"> · {{ job.progress.framesLabel }}</span>
           </span>
           <span class="muted mono">{{ duration(job) }}</span>
+        </div>
+        <div
+          v-if="countsText(job) || job.progress.framesLabel"
+          class="muted"
+          style="font-size: var(--fs-base); margin-bottom: 4px"
+        >
+          {{ countsText(job) }}
+          <template v-if="job.progress.framesLabel">
+            <span v-if="countsText(job)"> · </span>{{ job.progress.framesLabel }}
+          </template>
         </div>
         <n-progress
           v-if="job.status === 'running' || job.status === 'queued'"
@@ -613,13 +624,17 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
         <div
           v-if="job.status === 'running' || job.status === 'queued'"
           class="muted"
-          style="font-size: 11.5px; margin-top: 4px"
+          style="font-size: var(--fs-base); margin-top: 4px"
         >
           {{ job.progress.max ? `${pct(job)}%` : '还没收到进度上报' }}
           · 更新于 {{ sinceLabel(job.progress.updatedAt) }}
-          <template v-if="job.progress.remainingSegments">
-            · 还剩 {{ job.progress.remainingSegments }} 段
-          </template>
+        </div>
+        <div
+          v-if="job.progress.message && job.status !== 'done'"
+          class="muted"
+          style="font-size: var(--fs-base); margin-top: 2px"
+        >
+          {{ job.progress.message }}
         </div>
 
         <div v-if="job.error" class="err">{{ job.error }}</div>
@@ -653,7 +668,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
             {{ openPrompts[job.id] ? '收起最终提示词' : '最终提交提示词' }}
           </n-button>
           <n-button size="tiny" quaternary @click="copyPrompt(job.prompt || '')">复制</n-button>
-          <span v-if="job.templateTitle" class="muted" style="font-size: 11.5px">
+          <span v-if="job.templateTitle" class="muted" style="font-size: var(--fs-base)">
             {{ job.templateSet }} · {{ job.templateTitle }}
           </span>
         </div>
@@ -664,7 +679,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
           <n-button size="tiny" quaternary @click="openLogs[job.id] = !openLogs[job.id]">
             {{ openLogs[job.id] ? '收起日志' : `日志（${job.logs.length}）` }}
           </n-button>
-          <span v-if="job.skipped.length" class="muted" style="font-size: 11.5px">
+          <span v-if="job.skipped.length" class="muted" style="font-size: var(--fs-base)">
             {{ job.skipped.length }} 个参数未命中
           </span>
         </div>
@@ -709,11 +724,11 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
   gap: 4px;
 }
 .f-label {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .summary {
-  font-size: 12px;
+  font-size: var(--fs-base);
   margin-top: 10px;
   line-height: 1.6;
 }
@@ -722,7 +737,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
 }
 .err {
   margin-top: 8px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--err);
   line-height: 1.7;
   word-break: break-all;
@@ -764,7 +779,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
 .out-name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -772,7 +787,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
 }
 .out-open {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--accent);
   text-decoration: none;
 }
@@ -783,7 +798,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
   margin-top: 6px;
   max-height: 240px;
   overflow-y: auto;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   background: var(--panel-2);
   border-radius: 8px;
@@ -799,7 +814,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
   white-space: pre-wrap;
   word-break: break-word;
   max-height: 360px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.65;
 }
 </style>

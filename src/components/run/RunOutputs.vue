@@ -156,7 +156,7 @@ function closePreview() {
   gap: 10px;
 }
 .outs-empty {
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 .out {
   min-width: 0;
@@ -212,7 +212,8 @@ function closePreview() {
   border: none;
   border-radius: 5px;
   padding: 2px 7px;
-  font-size: 11px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: #fff;
   background: rgb(0 0 0 / 55%);
   cursor: pointer;
@@ -231,7 +232,7 @@ function closePreview() {
   bottom: 6px;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: #fff;
   background: rgb(0 0 0 / 52%);
@@ -261,7 +262,7 @@ function closePreview() {
   border-radius: 7px;
   background: var(--ok-line, var(--accent-soft));
   color: var(--ok-ink, var(--accent));
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 .audio-main {
@@ -269,14 +270,14 @@ function closePreview() {
   min-width: 0;
 }
 .audio-name {
-  font-size: 12px;
+  font-size: var(--fs-base);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .audio-hint {
   margin-top: 1px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .media.is-audio audio {
@@ -291,7 +292,7 @@ function closePreview() {
   gap: 6px;
   padding: 5px 9px 6px;
   border-top: 1px solid var(--line);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .bar .name {
   flex: 1 1 auto;
@@ -312,7 +313,7 @@ function closePreview() {
 .bar .size {
   flex: 0 0 auto;
   color: var(--muted-2);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
 }
 .bar .open {
   flex: 0 0 auto;
@@ -368,7 +369,7 @@ function closePreview() {
   gap: 12px;
 }
 .pv-foot a {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--accent);
   text-decoration: none;
 }

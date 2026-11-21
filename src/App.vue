@@ -70,8 +70,8 @@ const themeOverrides: GlobalThemeOverrides = {
       "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
     textColorBase: '#1f2430',
     textColor1: '#1f2430',
-    textColor2: '#4b5565',
-    textColor3: '#8b93a1',
+    textColor2: '#3d4555',
+    textColor3: '#74808f',
     // 线 / hover 底
     borderColor: '#e5e7eb',
     dividerColor: '#e5e7eb',
@@ -102,31 +102,50 @@ const themeOverrides: GlobalThemeOverrides = {
     borderRadiusTiny: '6px',
     borderRadiusSmall: '6px',
     borderRadiusMedium: '8px',
-    fontWeight: '500',
+    fontWeight: '600',
+    /* 2026-11-17：按钮文字整体上调半号、tiny 加高 2px。
+       界面上 90% 的操作是 size="tiny"，原来 12px/22px 在同一行正文旁边
+       读起来像注释而不像按钮。加高不会把工具条挤爆（都允许折行）。 */
+    fontSizeTiny: '12px',
+    fontSizeSmall: '12.5px',
+    fontSizeMedium: '13.5px',
+    heightTiny: '24px',
+    heightSmall: '30px',
 
     /* 普通按钮（没有 type 的那些） */
     color: '#f6f8fc',
     colorHover: '#e7eefc',
     colorPressed: '#d8e4fa',
     colorFocus: '#f6f8fc',
-    border: '1px solid #d3dbe8',
+    border: '1px solid #c6d2e4',
     borderHover: '1px solid #3b6ef5',
     borderPressed: '1px solid #2f5cd6',
     borderFocus: '1px solid #b6c6e6',
-    textColor: '#2b3444',
-    textColorHover: '#23448f',
-    textColorPressed: '#1c3a7a',
+    textColor: '#232a38',
+    textColorHover: '#1d3f9e',
+    textColorPressed: '#173889',
 
     /* 行内小操作（quaternary / tertiary / secondary） */
-    colorQuaternary: '#dde6f5',
-    colorQuaternaryHover: '#ccddf9',
-    colorQuaternaryPressed: '#bdd0f7',
-    colorTertiary: '#dde6f5',
-    colorTertiaryHover: '#ccddf9',
-    colorTertiaryPressed: '#bdd0f7',
-    colorSecondary: '#dde6f5',
-    colorSecondaryHover: '#ccddf9',
-    colorSecondaryPressed: '#bdd0f7'
+    colorQuaternary: '#d8e3f9',
+    colorQuaternaryHover: '#c3d6fa',
+    colorQuaternaryPressed: '#b0c8f7',
+    colorTertiary: '#d8e3f9',
+    colorTertiaryHover: '#c3d6fa',
+    colorTertiaryPressed: '#b0c8f7',
+    colorSecondary: '#d8e3f9',
+    colorSecondaryHover: '#c3d6fa',
+    colorSecondaryPressed: '#b0c8f7',
+    /* 这几档以前字色跟着 naive 默认走（接近正文黑），压在蓝灰底上分不出
+       "这是一颗按钮"；统一收到 click-ink（#1d3f9e）。 */
+    textColorQuaternary: '#1d3f9e',
+    textColorQuaternaryHover: '#173889',
+    textColorQuaternaryPressed: '#12306f',
+    textColorTertiary: '#1d3f9e',
+    textColorTertiaryHover: '#173889',
+    textColorTertiaryPressed: '#12306f',
+    textColorSecondary: '#1d3f9e',
+    textColorSecondaryHover: '#173889',
+    textColorSecondaryPressed: '#12306f'
   },
   Input: {
     borderRadius: '8px'

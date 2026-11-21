@@ -21,22 +21,24 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
-
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from store import COLLECTIONS, Workspace, WorkspaceError  # noqa: E402
 import auth as auth_service  # noqa: E402
+import h3svc  # noqa: E402
 import hubwatch  # noqa: E402
 import medialib  # noqa: E402
 import preview  # noqa: E402
 import products  # noqa: E402
 import runwatch  # noqa: E402
 import sheet as sheet_service  # noqa: E402
+import transfer  # noqa: E402
 import voice as voice_service  # noqa: E402
 
 CONFIG_DIR = Path(os.environ.get("SCRIPTSTAGE_HOME") or (Path.home() / ".scriptstage"))
@@ -212,6 +214,8 @@ def fs_children(path: str) -> dict:
 # ------------------------------ ComfyUI 转发 ------------------------------
 
 DEFAULT_COMFY = "http://127.0.0.1:8188"
+#: 独立视频服务 h3svc 的默认监听地址（它的 `--port` 默认就是 8190）。
+DEFAULT_H3 = "http://127.0.0.1:8190"
 _COMFY_TIMEOUT = 30.0
 
 # ★ 本机设了 HTTPS_PROXY=127.0.0.1:60155，urllib 默认会读环境变量，
@@ -270,14 +274,19 @@ def _blocked_target(host: str) -> str | None:
     return None
 
 
-def comfy_base(raw: str) -> str:
+def comfy_base(raw: str, label: str = "ComfyUI") -> str:
     base = (raw or DEFAULT_COMFY).strip().rstrip("/")
     if not base.lower().startswith(("http://", "https://")):
         base = "http://" + base
     reason = _blocked_target(urlparse(base).hostname or "")
     if reason:
-        raise ApiError(400, f"不接受这个 ComfyUI 地址：{reason}")
+        raise ApiError(400, f"不接受这个 {label} 地址：{reason}")
     return base
+
+
+def h3_base(raw: str) -> str:
+    """h3svc 地址：留空就用 8190，其余校验同 ComfyUI（只准本机）。"""
+    return comfy_base((raw or "").strip() or DEFAULT_H3, label="h3svc")
 
 
 def comfy_call(
@@ -300,40 +309,15 @@ def comfy_call(
     HTTPError 不是异常场景 —— 对面用它报"队列已满""节点校验失败"，
     状态码和响应体都要原样带回给前端，否则用户只看到一句 502。
     """
-    url = comfy_base(base) + (path if path.startswith(("/")) else "/" + path)
-    headers: dict[str, str] = {}
-    data: bytes | None = None
-    if raw is not None:
-        data = raw
-        headers["Content-Type"] = content_type or "application/octet-stream"
-    elif body is not None:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-
-    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+    base = comfy_base(base)
+    url = base + (path if path.startswith(("/")) else "/" + path)
     try:
-        with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
-            return resp.status, resp.headers.get("Content-Type", "application/octet-stream"), resp.read()
-    except urllib.error.HTTPError as exc:
-        ct = ""
-        try:
-            ct = exc.headers.get("Content-Type", "") or ""
-        except Exception:  # noqa: BLE001
-            ct = ""
-        payload = b""
-        try:
-            payload = exc.read()
-        except Exception:  # noqa: BLE001
-            payload = b""
-        return exc.code, ct or "application/json", payload
-    except Exception as exc:  # noqa: BLE001
-        reason = getattr(exc, "reason", None)
-        timed_out = (
-            isinstance(exc, TimeoutError)
-            or isinstance(reason, TimeoutError)
-            or "timed out" in str(exc).lower()
+        return transfer.request(
+            base, method, path, body=body, raw=raw,
+            content_type=content_type, timeout=timeout,
         )
-        if timed_out:
+    except transfer.TransferError as exc:
+        if exc.status == 504:
             # 读超时 ≠ 连不上：服务在线，只是这一跑没在时限内回来。
             # 说清楚「还在执行 / 多半卡在装模型」，比让人去检查网线有用。
             raise ApiError(
@@ -341,7 +325,7 @@ def comfy_call(
                 f"{label} 等了 {timeout:.0f}s 没返回（{url}）：请求可能仍在执行，"
                 "多半卡在装模型或 worker 没响应。先查 /v1/status，不是网络断开",
             ) from exc
-        raise ApiError(502, f"连不上 {label}（{url}）：{type(exc).__name__}: {exc}") from exc
+        raise ApiError(502, f"连不上 {label}（{url}）：{exc.message}") from exc
 
 
 def hub_call(
@@ -451,6 +435,23 @@ def clip_filename(key: str) -> str:
     return f"clip_{clip_key(key)}.mp4"
 
 
+def stored_clips(ws: Any, pid: str) -> list[dict]:
+    """留档清单里**磁盘上真有文件**的那些。
+
+    `clips.json` 只是登记：文件可能被手工删掉，上一次也可能没收全。列表一旦
+    把这种条目摆出去，面板上就是一个永远播不了的播放器 —— 剧本台里能播的，
+    必须是剧本台里存着的。
+    """
+    out: list[dict] = []
+    for row in ws.get_clips(pid):
+        key = str(row.get("key") or "")
+        if not key:
+            continue
+        if ws.asset_path(pid, clip_filename(key)).is_file():
+            out.append(row)
+    return out
+
+
 # --------------------------- 模板试拍留档 ---------------------------
 
 #: 试次 id → 磁盘文件名。id 本来就只有 `tr_` + 时间戳 + 随机尾，这里仍然过一遍：
@@ -483,35 +484,44 @@ def looks_like_mp4(path: Path) -> bool:
 
 
 def download_comfy_media(url: str, target: Path) -> int:
-    """把 ComfyUI 上的一个产物**流式**落到本地文件，返回字节数。
+    """把远端的一个产物**流式**落到本地文件，返回字节数。
 
     为什么不用 `comfy_call` 再 `write_bytes`：整片动辄几百兆，读进内存再落盘
     在这台机器上会直接把后端顶到内存峰值；而且它一旦超时，写了一半的文件会
-    留在目录里被当成"已经留好了"。这里先写 `.part`，完整收完才 `os.replace`，
-    中途失败就把临时文件删掉 —— 留档这件事不能有"看起来有"的中间态。
+    留在目录里被当成"已经留好了"。`transfer.stream_to_file` 先写 `.part`，
+    完整收完才 `os.replace`，中途失败就把临时文件删掉 —— 留档这件事不能有
+    "看起来有"的中间态。
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".part")
-    req = urllib.request.Request(url, method="GET")
-    total = 0
-    try:
-        with _LOCAL_OPENER.open(req, timeout=180) as resp, open(tmp, "wb") as fh:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                total += len(chunk)
-        if total <= 0:
-            raise ValueError("对方返回了 0 字节")
-        os.replace(tmp, target)
-        return total
-    except Exception:
+    return transfer.stream_to_file(url, target, timeout=transfer.DOWNLOAD_TIMEOUT)
+
+
+def _download_many(tasks: list[tuple[str, str, Path]],
+                   *, workers: int = transfer.DOWNLOAD_WORKERS) -> dict[str, dict]:
+    """并发收片：``(key, url, target)`` → ``key`` 对应的结果。
+
+    段片段几兆一个，串行收是一段一段等往返；并发收齐再一次性入库。
+    结果里要么 ``{"size": n}``，要么 ``{"error": exc}`` —— 分类交给调用方，
+    这里不吞错误，也不替调用方决定哪个失败算哪种状态。
+    """
+    out: dict[str, dict] = {}
+    if not tasks:
+        return out
+
+    def one(job: tuple[str, str, Path]) -> tuple[str, dict]:
+        key, url, target = job
         try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+            return key, {"size": download_comfy_media(url, target)}
+        except Exception as exc:  # noqa: BLE001 —— 交给调用方分拣
+            return key, {"error": exc}
+
+    if len(tasks) == 1:
+        key, result = one(tasks[0])
+        out[key] = result
+        return out
+    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+        for key, result in pool.map(one, tasks):
+            out[key] = result
+    return out
 
 
 # ------------------------------ 本机目录扫描 ------------------------------
@@ -730,6 +740,41 @@ def local_gpus() -> dict:
     return out
 
 
+def h3_gpu_view(base: str) -> dict:
+    """h3svc 侧：几个副本、各自绑在哪个设备上。
+
+    h3svc 的 ``/v1/health`` 只给设备串（``cuda:0``），没有显存与利用率 ——
+    那部分由 :func:`local_gpus` 从 nvidia-smi 补。服务没起时返回 online=False，
+    前端退化成只列本机卡 + 手填。
+    """
+    info: dict[str, Any] = {"online": False, "visible": 0, "devices": []}
+    try:
+        status, _, data = comfy_call(base, "GET", "/v1/health", timeout=8)
+        if status >= 400:
+            return info
+        snapshot = json.loads(data.decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return info
+    devices = snapshot.get("devices") if isinstance(snapshot, dict) else None
+    replicas = snapshot.get("replicas") if isinstance(snapshot, dict) else None
+    rows: list[dict[str, Any]] = []
+    if isinstance(devices, list) and devices:
+        rows = [
+            {"index": i, "name": str(d), "vramTotal": 0}
+            for i, d in enumerate(devices)
+        ]
+    elif isinstance(replicas, list):
+        rows = [
+            {"index": i, "name": str((r or {}).get("device") or f"cuda:{i}"), "vramTotal": 0}
+            for i, r in enumerate(replicas)
+            if isinstance(r, dict)
+        ]
+    info["online"] = True
+    info["devices"] = rows
+    info["visible"] = len(rows)
+    return info
+
+
 def comfy_gpu_view(base: str) -> dict:
     """ComfyUI 侧：可见了几张卡，以及节点此刻真实的选卡枚举。
 
@@ -819,6 +864,107 @@ def _watcher() -> runwatch.RunWatcher:
     if watcher is None:
         raise ApiError(503, "后端运行看守还没起来（重启剧本台后端即可）")
     return watcher
+
+
+def _h3_target(job_id: str, query: dict) -> tuple[str, str]:
+    """剧本台任务 / h3svc 任务 id → ``(h3svc 地址, h3svc 任务 id)``。
+
+    产物地址里记的是 h3svc 的任务 id；任务表还在就用它带出地址，任务被清档
+    了就得带 ``?base=``（导出/取片的 URL 里已经带上）。
+    """
+    wanted = str(job_id or "").strip()
+    if not wanted:
+        raise ApiError(400, "缺少任务 id")
+    watcher = _watcher()
+    rows = watcher.list_jobs()
+    for row in rows:
+        if row.get("id") == wanted:
+            return h3_base(str(row.get("baseUrl") or "")), str(row.get("promptId") or wanted)
+    for row in rows:
+        if wanted in (row.get("promptId"), row.get("h3JobId")):
+            return h3_base(str(row.get("baseUrl") or "")), str(row.get("promptId") or wanted)
+    raw = query.get("base", [""])[0]
+    if raw:
+        return h3_base(raw), wanted
+    raise ApiError(404, f"找不到任务 {job_id} 对应的 h3svc 地址（可带 base 参数）")
+
+
+def _h3_clip_source(item: dict) -> dict[str, Any]:
+    """把一条「要收的产物」解析成 h3svc 上的取片地址。
+
+    优先按任务 id（``jobId`` / ``h3JobId``）定位；模板试拍这类只给了
+    「base + 段号」的调用，退回到已完成任务里找最近一条含该段的。
+    """
+    base = h3_base(str(item.get("base") or ""))
+    index = int(item.get("index") or 0)
+    watcher = runwatch.instance()
+    rows = watcher.list_jobs() if watcher else []
+    job_id = str(item.get("jobId") or "").strip()
+    h3id = str(item.get("h3JobId") or "").strip()
+
+    job: dict[str, Any] | None = None
+    for row in rows:
+        if job_id and row.get("id") == job_id:
+            job = row
+            break
+        if h3id and h3id in (row.get("promptId"), row.get("h3JobId")):
+            job = row
+            break
+    if job is None and not job_id and not h3id:
+        for row in rows:
+            if str(row.get("status") or "") != "done":
+                continue
+            if base and h3_base(str(row.get("baseUrl") or "")) != base:
+                continue
+            if any(
+                isinstance(entry, dict)
+                and isinstance(entry.get("segments"), list)
+                and index in [int(x) for x in entry["segments"] if str(x).lstrip("-").isdigit()]
+                for entry in row.get("outputs") or []
+            ):
+                job = row
+                break
+    if job is None:
+        raise ApiError(404, "找不到这条产物对应的 h3svc 任务（可能任务已被清理）")
+
+    hid = str(job.get("h3JobId") or job.get("promptId") or "")
+    base = h3_base(str(job.get("baseUrl") or "")) or base
+    filename = str(item.get("filename") or "").strip()
+    if not filename:
+        for entry in job.get("outputs") or []:
+            if not isinstance(entry, dict) or str(entry.get("kind") or "") != "video":
+                continue
+            segs = entry.get("segments")
+            if isinstance(segs, list) and index in [int(x) for x in segs if str(x).lstrip("-").isdigit()]:
+                filename = str(entry.get("filename") or "")
+                break
+    if not filename:
+        raise ApiError(404, f"这次任务还没有第 {index + 1} 段的片段")
+    return {
+        "base": base,
+        "h3JobId": hid,
+        "filename": filename,
+        "url": base + h3svc.file_path(hid, filename),
+        "source": {"base": base, "job": hid, "filename": filename},
+    }
+
+
+def _indices_of(value: Any) -> list[int]:
+    if isinstance(value, str):
+        parts: list[Any] = [p for p in value.split(",") if p.strip()]
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        return []
+    out: list[int] = []
+    for item in parts:
+        try:
+            n = int(str(item).strip())
+        except (TypeError, ValueError):
+            continue
+        if n >= 0 and n not in out:
+            out.append(n)
+    return out
 
 
 def _products() -> products.ProductsHub:
@@ -1021,7 +1167,7 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
     # `clips.json`。这里按**键**取，不按文件名：键是稳定的（seg01 / full），
     # 而文件名带 clip_ 前缀与固定扩展名，属于实现细节，别让前端记住它。
     if len(parts) == 3 and parts[0] == "projects" and parts[2] == "clips":
-        return 200, {"items": ws.get_clips(parts[1])}
+        return 200, {"items": stored_clips(ws, parts[1])}
 
     if len(parts) == 4 and parts[0] == "projects" and parts[2] == "clips":
         key = clip_key(unquote(parts[3]))
@@ -1134,6 +1280,57 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
         # 控制台要显示"后端到底连没连上 ComfyUI"，光看任务状态看不出来
         return 200, _watcher().status()
 
+    if parts == ["run", "health"]:
+        # h3svc 探活：前端连点前先确认服务在线，报错也直说
+        base = h3_base(query.get("base", [""])[0])
+        try:
+            return 200, h3svc.health(comfy_call, base)
+        except h3svc.H3Error as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if parts == ["run", "gpus"]:
+        # 选卡：本机物理卡（nvidia-smi）+ h3svc 此刻看得见的副本。
+        # 不再问 ComfyUI —— 剧本台只连 h3svc。
+        base = h3_base(query.get("base", [""])[0])
+        payload = local_gpus()
+        payload["h3"] = h3_gpu_view(base)
+        payload["base"] = base
+        return 200, payload
+
+    if len(parts) == 5 and parts[:2] == ["run", "jobs"] and parts[3:5] == ["export", "status"]:
+        base, remote = _h3_target(unquote(parts[2]), query)
+        try:
+            return 200, h3svc.export_status(
+                comfy_call, base, remote,
+                source=query.get("source", [""])[0] or None,
+                indices=_indices_of(query.get("indices", [""])[0]),
+            )
+        except h3svc.H3Error as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "second-sample":
+        base, remote = _h3_target(unquote(parts[2]), query)
+        try:
+            return 200, h3svc.second_sample_status(comfy_call, base, remote)
+        except h3svc.H3Error as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
+    if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "recipe":
+        # 「沿用配方」的真相源：**提交时翻译好的那份 series 请求体**。
+        # 不用 h3svc 的 `params`：那是校验后的成品（带 reference_drops 这类
+        # 只给渲染看的键），原样再交回去会 unsupported field(s)。
+        job = _watcher().get(unquote(parts[2]))
+        if job is None:
+            raise ApiError(404, f"没有这个运行任务：{parts[2]}")
+        recipe = _watcher().recipe(str(job.get("id") or ""))
+        if not recipe:
+            raise ApiError(404, "这次提交的配方已经不在了（任务被清理过）")
+        return 200, {
+            "baseUrl": job.get("baseUrl") or "",
+            "h3JobId": job.get("promptId") or "",
+            "params": recipe,
+        }
+
     # ---- 段产物台账 ----
     #
     # 结果由后台同步（多台 ComfyUI 各自检测变化），浏览器只读这里。
@@ -1184,6 +1381,28 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
 
     if len(parts) == 3 and parts[:2] == ["templates", "assets"]:
         path = ws.template_asset_path(unquote(parts[2]))
+        # 白模预演录像的卡片动图：请求 `xxx.gif` 时从同名的 mp4 / webm 现压一张。
+        # 与试拍成片（templates/clips）同一条规矩 —— 动图只给卡片看，原片另走一条，
+        # 压不出来时前端退回首帧静图。录像可能是 webm（浏览器录屏），所以不写死 mp4。
+        if path.suffix.lower() == ".gif":
+            if not path.is_file():
+                src = next(
+                    (p for ext in STORY_VIDEO_EXTS if (p := path.with_suffix(ext)).is_file()),
+                    None,
+                )
+                if src is None:
+                    raise ApiError(404, "这条白模预演还没有录像")
+                try:
+                    path = preview.ensure_gif(src)
+                except preview.NoFFmpeg as exc:
+                    raise ApiError(
+                        503,
+                        "压不出预览图：本机没找到 ffmpeg。装一份、或用 SCRIPTSTAGE_FFMPEG "
+                        "指到 ffmpeg.exe 之后刷新即可 —— 录像本身已经存好了，不缺东西。",
+                    ) from exc
+                except preview.PreviewFailed as exc:
+                    raise ApiError(502, f"压预览失败：{exc}") from exc
+            return 200, {"__media__": str(path)}
         if not path.is_file():
             raise ApiError(404, "模板资产不存在")
         # 预演录像（白模自己演的那一段）也落在这个目录里。视频要走 __media__：
@@ -1313,15 +1532,12 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
             if not trial_id:
                 failed.append({"key": "", "reason": "没有试次 id，收了也无处挂"})
                 continue
-            base = comfy_base(str(item.get("base") or ""))
-            ident = medialib.clip_ident(
-                base,
-                str(item.get("nodeId") or ""),
-                str(item.get("workflowName") or ""),
-                item.get("index") or 0,
-                str(item.get("variant") or "1st"),
-                str(item.get("episodeId") or ""),
-            )
+            try:
+                src = _h3_clip_source(item)
+            except ApiError as exc:
+                failed.append({"id": trial_id, "key": "", "reason": exc.message})
+                continue
+            ident = src["source"]
             name = template_clip_name(trial_id)
             target = ws.templates_clips_dir() / name
             meta_path = target.with_suffix(".json")
@@ -1344,7 +1560,7 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
                 unchanged.append({"id": trial_id, "fileName": name})
                 continue
 
-            url = medialib.clip_url(base, ident)
+            url = src["url"]
             try:
                 size = download_comfy_media(url, target)
                 if not looks_like_mp4(target):
@@ -1352,7 +1568,7 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
                     failed.append({"id": trial_id, "key": name, "reason": "对方回的不是视频（片段可能还没出）"})
                     continue
             except urllib.error.HTTPError as exc:
-                failed.append({"id": trial_id, "key": name, "reason": f"ComfyUI 回 {exc.code}"})
+                failed.append({"id": trial_id, "key": name, "reason": f"h3svc 回 {exc.code}"})
                 continue
             except ApiError as exc:
                 failed.append({"id": trial_id, "key": name, "reason": exc.message})
@@ -1415,21 +1631,22 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         saved: list[dict] = []
         failed: list[dict] = []
         unchanged: list[str] = []
+        # 先把「不用下的」和「要下的」分拣开，再并发收。单个请求里可能有十来个
+        # 段，串行收就是十来次往返排队；幂等判断仍是逐条做的，语义不变。
+        prepared: list[tuple[dict, str, dict, Path]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
             key = clip_key(str(item.get("key") or item.get("label") or ""))
-            filename = str(item.get("filename") or "").strip()
-            subfolder = str(item.get("subfolder") or "").strip()
-            type_ = str(item.get("type") or "output").strip() or "output"
-            if not filename:
-                failed.append({"key": key, "reason": "没有文件名（ComfyUI 那边叫什么）"})
+            if not str(item.get("jobId") or item.get("h3JobId") or "").strip() and not item.get("filename"):
+                failed.append({"key": key, "reason": "没有 h3svc 任务 id（不知道去哪个任务取片）"})
                 continue
-            base = comfy_base(str(item.get("base") or ""))
-            source = {
-                "base": base, "filename": filename,
-                "subfolder": subfolder, "type": type_,
-            }
+            try:
+                src = _h3_clip_source(item)
+            except ApiError as exc:
+                failed.append({"key": key, "reason": exc.message})
+                continue
+            source = src["source"]
             target = ws.assets_dir(pid) / clip_filename(key)
 
             # ---- 幂等：这份已经留过了就别再搬一次 ----
@@ -1452,30 +1669,34 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
             ):
                 unchanged.append(key)
                 continue
+            prepared.append((item, key, src, target))
 
-            url = f"{base}/view?" + urlencode(
-                {"filename": filename, "subfolder": subfolder, "type": type_}
-            )
-            try:
-                size = download_comfy_media(url, target)
-            except urllib.error.HTTPError as exc:
-                failed.append({"key": key, "reason": f"ComfyUI 回 {exc.code}：{filename}"})
-                continue
-            except ApiError as exc:
-                failed.append({"key": key, "reason": exc.message})
-                continue
-            except Exception as exc:  # noqa: BLE001
-                failed.append({"key": key, "reason": f"{type(exc).__name__}: {exc}"})
+        # 同一 key 在一批里出现多次只收一次，再按原顺序逐条入库
+        jobs: dict[str, tuple[str, Path]] = {}
+        for _item, key, src, target in prepared:
+            jobs.setdefault(key, (src["url"], target))
+        results = _download_many([(key, url, target) for key, (url, target) in jobs.items()])
+
+        for item, key, src, target in prepared:
+            outcome = results.get(key) or {}
+            exc = outcome.get("error")
+            if exc is not None:
+                if isinstance(exc, urllib.error.HTTPError):
+                    failed.append({"key": key, "reason": f"h3svc 回 {exc.code}：{src['filename']}"})
+                elif isinstance(exc, (ApiError, transfer.TransferError)):
+                    failed.append({"key": key, "reason": exc.message})
+                else:
+                    failed.append({"key": key, "reason": f"{type(exc).__name__}: {exc}"})
                 continue
             row = {
                 "key": key,
                 "label": str(item.get("label") or key),
                 "kind": str(item.get("kind") or "segment"),
                 "filename": clip_filename(key),
-                "bytes": size,
+                "bytes": outcome["size"],
                 "at": int(time.time() * 1000),
                 # 留个出处：以后要"去 ComfyUI 找原件"还知道原文件名
-                "source": source,
+                "source": src["source"],
                 "note": str(item.get("note") or ""),
             }
             rows[key] = row
@@ -1490,7 +1711,8 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
             "saved": saved,
             "failed": failed,
             "unchanged": unchanged,
-            "items": ordered,
+            # 和列表接口同口径：登记里已经被删掉文件的旧条目不再摆给前端
+            "items": stored_clips(ws, pid),
         }
 
     # 设定图拼接：组头 + 三视图 → 1376×768 的 16:9 参考图（直接回 PNG 字节）
@@ -1650,13 +1872,26 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
 
     # ---- 运行任务：下单也归后端 ----
     #
-    # 浏览器把编译好的 API 工作流交给这里，由这里 POST /prompt。原因是 ComfyUI
-    # 只把进度推给**下单时那个 client_id**：前端下单就只能前端听，页面一关，
-    # 这一跑再没人收（产物也永远取不回来）。下单和监听同一个人做才治得了。
+    # 浏览器把「打包时间线 + 运行配置」交给这里，由后端翻译成 h3svc 的
+    # series 请求体并 POST /v1/generations。提交和轮询必须同一个人做：
+    # 页面一关，前端就没法再收产物。
+    #
+    # 素材包上传（`/api/run/pack`）不在这里：它要先溢写到磁盘再流式转发，
+    # 走 `Handler._stage_pack`，不经过「整份请求体读进 bytes」这条路。
+
+    if parts == ["run", "cache", "clear"]:
+        # 「提交前清缓存」：只清 h3svc 的临时缓存（宿主编码 latent / 临时文件），
+        # 不碰产物、段与已存 latent —— 那几样是这一集的交付物，不能顺手抹掉。
+        base = h3_base(query.get("base", [""])[0])
+        try:
+            return 200, h3svc.clear_cache(comfy_call, base, clear_all=False)
+        except h3svc.H3Error as exc:
+            raise ApiError(exc.status, exc.message) from exc
+
     if parts == ["run", "jobs"]:
         body = _json_of(raw)
         meta = dict(body)
-        meta["baseUrl"] = comfy_base(str(body.get("baseUrl") or ""))
+        meta["baseUrl"] = h3_base(str(body.get("baseUrl") or ""))
         try:
             job = _watcher().submit(meta)
         except runwatch.RunWatchError as exc:
@@ -1668,6 +1903,23 @@ def route_post(parts: list[str], query: dict, raw: bytes) -> tuple[int, Any]:
         except Exception as exc:  # noqa: BLE001
             print(f"[products] 提交登记失败（不影响本次运行）：{type(exc).__name__}: {exc}")
         return 200, job
+
+    if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "export":
+        # 导出是 h3svc 自己的活（分段 / 整条直拼）。产物落在 h3svc 的导出目录里，
+        # **不给浏览器播**：要播就先把文件留档进剧本台的 assets/（交付页导出后
+        # 会自动做这一步），播放器只认那一份。
+        body = _json_of(raw)
+        base, remote = _h3_target(unquote(parts[2]), body)
+        mode = str(body.get("mode") or "piecewise")
+        try:
+            data = h3svc.run_export(
+                comfy_call, base, remote, mode=mode,
+                source=str(body.get("source") or "") or None,
+                indices=_indices_of(body.get("indices")),
+            )
+        except h3svc.H3Error as exc:
+            raise ApiError(exc.status, exc.message) from exc
+        return 200, data
 
     if len(parts) == 4 and parts[:2] == ["run", "jobs"] and parts[3] == "interrupt":
         try:
@@ -2020,11 +2272,66 @@ class Handler(BaseHTTPRequestHandler):
 
         raise ApiError(404, "未知的鉴权接口")
 
-    def _proxy_comfy_media(self, query: dict[str, list[str]]) -> None:
-        """把 ComfyUI 的 `/view`（整片/图片产物）流式转给浏览器。
+    def _stage_pack(self, query: dict[str, list[str]]) -> None:
+        """把浏览器传来的素材包溢写到临时文件，再流式传给 h3svc。
 
-        视频（整片）先看剧本台自己那份媒资库：收过一次之后，播的就是本地文件
-        —— ComfyUI 关掉、缓存被清都不影响预览，拖进度条也不用再跨进程。
+        素材包动辄几百兆：以前是整份读进内存、再把每个条目解压成 bytes、
+        最后拼一份完整 multipart 请求体 —— 峰值内存是包体积的好几倍。
+        现在内存里只有一个分块，ZIP 条目按需解压。
+        """
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            base = h3_base(query.get("base", [""])[0])
+            tmp = transfer.spool(self.rfile, length)
+        except ApiError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
+        except transfer.TransferError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
+        try:
+            uploaded = h3svc.stage_pack_file(base, tmp, timeout=transfer.UPLOAD_TIMEOUT)
+        except h3svc.H3Error as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        self._send_json(200, {"ok": True, "base": base, "count": len(uploaded),
+                              "uploaded": sorted(uploaded)})
+
+    def _proxy_run_file(self, query: dict[str, list[str]]) -> None:
+        """h3svc 的段片段 / 整片：流式转发并透传 Range。
+
+        ``job`` 是 h3svc 的任务 id（产物 URL 里记的就是它），地址优先从任务表
+        反查，任务被清档了就靠 URL 里的 ``base``。
+        """
+        job_id = query.get("job", [""])[0]
+        name = query.get("name", [""])[0]
+        if not job_id or not name:
+            self._send_json(400, {"error": "缺少 job / name"})
+            return
+        try:
+            base, remote = _h3_target(job_id, query)
+        except ApiError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
+        url = base + h3svc.file_path(remote, name)
+        # 交付页会反复拖同一段：先给媒资库那一份，没有才现收（h3svc 渲染时
+        # 后台已经预取过一轮）。导出的成片不走这里，它们要先留档进剧本台。
+        ident = {"base": base, "job": remote, "name": name}
+        self._serve_media("clip", ident, url, Path(name).suffix.lower() or ".mp4")
+
+    def _proxy_comfy_media(self, query: dict[str, list[str]]) -> None:
+        """把 ComfyUI 的 `/view`（整片/图片产物）转给浏览器。
+
+        视频（整片）走剧本台自己那份媒资库：收进本地之后才播 —— ComfyUI 关掉、
+        缓存被清都不影响预览，拖进度条也不用再跨进程；收不到就报错，不转发。
         图片不走缓存（数量大、单张小，现取更划算），仍按原来的转发。
         """
         base = comfy_base(query.get("base", [""])[0])
@@ -2051,8 +2358,8 @@ class Handler(BaseHTTPRequestHandler):
 
         现在多一步：**段片段一律先落到剧本台自己的媒资库**（`medialib`），
         播放读本地文件。渲染时后台已经预取过一遍（见 `products._sync`），
-        所以正常点开就是本地秒开；没预取到的，这一下现收一次，收不下来才
-        退回转发。
+        所以正常点开就是本地秒开；没预取到的，这一下现收一次，收不下来就
+        明确报错 —— 不退回转发。
         """
         base = comfy_base(query.get("base", [""])[0])
         ident = medialib.clip_ident(
@@ -2066,26 +2373,29 @@ class Handler(BaseHTTPRequestHandler):
         self._serve_media("clip", ident, medialib.clip_url(base, ident), ".mp4")
 
     def _serve_media(self, kind: str, ident: dict[str, str], url: str, ext: str) -> None:
-        """先给剧本台自己那一份；收不下来才退回现取（播放不能因为缓存层变黑）。
+        """只给剧本台自己那一份；收不下来就明确报错，**不把远端流**转给播放器。
 
-        段片段（几兆）等得起：本地没有就现收一份再播，之后全是本地秒播。
-        整片（几百兆）等不起：本地没有就先转发、后台慢慢收 —— 一页十来个
-        `<video preload="metadata">` 不能让浏览器为"看一眼"先下 2 GB。
+        规矩：页面里能播的片子，字节一定来自剧本台自己的磁盘（``media/`` 或
+        项目的 ``assets/``）。以前收不到时会退回「现转发对方那份」—— 那样播的
+        是别人磁盘上的片：换台机器、对面清缓存、改一版工作流，这个播放器就
+        变黑，而用户看到的仍是"剧本台里的成片"。宁可这次播放失败并说清楚，
+        也不偷偷播远端。
+
+        收的时候等：段片段几兆，整片几百兆，首帧都要等一下 —— 换来的是
+        "能播就是本地的"。
         """
-        eager = kind != "view"
         try:
-            path = medialib.resolve(kind, ident, url, ext=ext, fetch=eager)
-        except Exception as exc:  # noqa: BLE001 —— 缓存层的任何问题都不该挡住播放
+            path = medialib.resolve(kind, ident, url, ext=ext, fetch=True)
+        except Exception as exc:  # noqa: BLE001 —— 缓存层的任何问题都不该露出栈
             print(f"[media] 取本地片子失败（{kind}）：{type(exc).__name__}: {exc}")
             path = None
-        if path is not None:
-            self._stream_local(path, source="media")
+        if path is None:
+            self._send_json(
+                502,
+                {"error": "还没收进剧本台：从 h3svc 取这一份失败（片子仍在对面的磁盘上）"},
+            )
             return
-        try:
-            medialib.warm(kind, ident, url, ext=ext)
-        except Exception:  # noqa: BLE001 —— 预取失败不影响这一帧
-            pass
-        self._stream_from_comfy(url)
+        self._stream_local(path, source="media")
 
     def _stream_local(self, path: Path, *, source: str = "local") -> None:
         """把磁盘上的留档视频流给浏览器，支持 Range。
@@ -2144,7 +2454,7 @@ class Handler(BaseHTTPRequestHandler):
                 fh.seek(start)
                 left = length
                 while left > 0:
-                    chunk = fh.read(min(1 << 20, left))
+                    chunk = fh.read(min(transfer.CHUNK, left))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
@@ -2153,7 +2463,7 @@ class Handler(BaseHTTPRequestHandler):
             # 用户拖进度条 = 主动掐断上一个响应，不是错误
             return
 
-    def _stream_from_comfy(self, url: str) -> None:
+    def _stream_from_comfy(self, url: str, label: str = "ComfyUI", source: str = "comfy") -> None:
         """把 ComfyUI 的媒体流式转给浏览器，并原样透传 Range。
 
         为什么要专门做这一层（而不是走通用 ``comfy_call``）：那条路会把整个
@@ -2169,9 +2479,8 @@ class Handler(BaseHTTPRequestHandler):
         if want_range:
             headers["Range"] = want_range
 
-        req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            resp = _LOCAL_OPENER.open(req, timeout=60)
+            stream = transfer.open_stream(url, headers=headers, timeout=60)
         except urllib.error.HTTPError as exc:
             # 404 / 416 这类要原样回传状态码：416 是"你请求的区间不存在"，
             # 浏览器据此重新协商，伪装成 200 反而会把它带进死路。
@@ -2187,33 +2496,38 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        except transfer.TransferError as exc:
+            self._send_json(502, {"error": f"连不上 {label}（{url}）：{exc.message}"})
+            return
         except Exception as exc:  # noqa: BLE001
-            self._send_json(502, {"error": f"连不上 ComfyUI（{url}）：{type(exc).__name__}: {exc}"})
+            self._send_json(502, {"error": f"连不上 {label}（{url}）：{type(exc).__name__}: {exc}"})
             return
 
-        with resp:
-            self.send_response(resp.status)
-            self.send_header("Content-Type", resp.headers.get("Content-Type") or "application/octet-stream")
+        with stream:
+            self.send_response(stream.status)
+            self.send_header("Content-Type", stream.headers.get("Content-Type") or "application/octet-stream")
             for name in ("Content-Length", "Content-Range", "Last-Modified", "ETag"):
-                value = resp.headers.get(name)
+                value = stream.headers.get(name)
                 if value:
                     self.send_header(name, value)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "private, max-age=60")
-            # 退路：这一份是现从 ComfyUI 取的（媒资库没收到 / 不是视频），
-            # 不是剧本台自己存的那份。
-            self.send_header("X-Media-Source", "comfy")
+            # 退路：这一份是现从远端取的（媒资库没收到 / 不是视频）。
+            self.send_header("X-Media-Source", source)
             self._cors()
             self.end_headers()
             try:
                 while True:
-                    chunk = resp.read(256 * 1024)
+                    chunk = stream.read(transfer.CHUNK)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 # 用户拖进度条会主动断开上一个请求，这是正常现象，不是错误
-                pass
+                stream.abort()
+            except OSError:
+                # 远端中途断流：头已经发出去了，只能截断，连接池里那条作废
+                stream.abort()
 
     def _dispatch(self, method: str) -> None:
         self._cookies = []
@@ -2285,6 +2599,14 @@ class Handler(BaseHTTPRequestHandler):
         # 导演台的段片段（一采/二采）同样要流式 + Range
         if method == "GET" and parts[:2] == ["comfy", "clip"]:
             self._proxy_comfy_clip(query)
+            return
+        # h3svc 的段片段 / 整片：同一条 Range 转发
+        if method == "GET" and parts[:2] == ["run", "file"]:
+            self._proxy_run_file(query)
+            return
+        # 素材包上传：几百兆的 zip 先溢写到临时文件，不能整份读进内存
+        if method == "POST" and parts == ["run", "pack"]:
+            self._stage_pack(query)
             return
         try:
             if method == "GET":

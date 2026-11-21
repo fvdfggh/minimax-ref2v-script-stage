@@ -814,7 +814,7 @@ function onNodeReset(nodeKey: string): void {
 }
 .urp-empty {
   margin: 8px 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -900,7 +900,7 @@ function onNodeReset(nodeKey: string): void {
   border-radius: 5px;
   background: var(--mod);
   color: #fff;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 700;
   line-height: 1;
   display: inline-flex;
@@ -922,7 +922,7 @@ function onNodeReset(nodeKey: string): void {
   background: rgba(255, 255, 255, 0.75);
   border: 1px solid var(--mod-line);
   color: var(--mod-ink);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 17px;
   white-space: nowrap;
 }
@@ -950,7 +950,7 @@ function onNodeReset(nodeKey: string): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   letter-spacing: 0.5px;
   color: var(--mod-ink);
@@ -987,7 +987,7 @@ function onNodeReset(nodeKey: string): void {
 }
 .param > span {
   color: var(--label);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.25;
 }
 .param-wide {
@@ -1003,7 +1003,7 @@ function onNodeReset(nodeKey: string): void {
   background: var(--mod-soft);
   border: 1px solid var(--mod-line);
   color: var(--mod-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 20px;
 }
 .param-hint {
@@ -1011,7 +1011,7 @@ function onNodeReset(nodeKey: string): void {
   padding: 3px 8px;
   border-radius: 6px;
   background: var(--mod-soft);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--muted);
 }
@@ -1033,7 +1033,7 @@ function onNodeReset(nodeKey: string): void {
 .canvas-arrow,
 .canvas-times {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .canvas-out {
   padding: 0 8px;
@@ -1066,7 +1066,7 @@ function onNodeReset(nodeKey: string): void {
   margin-left: auto;
 }
 .card-empty {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .card-unseen {
@@ -1075,7 +1075,7 @@ function onNodeReset(nodeKey: string): void {
   border-radius: 4px;
   background: var(--err-soft);
   color: var(--err);
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
 }
 .shared-grid {
   display: grid;
@@ -1085,17 +1085,19 @@ function onNodeReset(nodeKey: string): void {
 .shared-more {
   align-self: flex-start;
   margin-top: 2px;
-  padding: 2px 9px;
-  border: 1px dashed var(--line);
+  padding: 2px 10px;
+  border: 1px dashed var(--click-line);
   border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 10.5px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
   cursor: pointer;
 }
 .shared-more:hover {
-  color: var(--text);
-  border-color: var(--line-2, var(--line));
+  color: var(--accent-ink);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
 }
 .shared-card {
   min-width: 0;
@@ -1104,21 +1106,23 @@ function onNodeReset(nodeKey: string): void {
   background: var(--panel);
   padding: 8px 10px;
   cursor: pointer;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
 }
 .shared-card:hover {
-  border-color: var(--line-strong);
+  border-color: var(--accent-line);
+  background: var(--click-bg);
   box-shadow: 0 1px 3px rgba(16, 24, 40, 0.08);
 }
 .sc-title {
-  font-size: 12.5px;
+  font-size: var(--fs-md);
+  font-weight: 600;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .sc-type {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   margin-top: 3px;
   overflow: hidden;
@@ -1131,7 +1135,7 @@ function onNodeReset(nodeKey: string): void {
   justify-content: space-between;
   gap: 6px;
   margin-top: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sc-edit {
@@ -1155,12 +1159,12 @@ function onNodeReset(nodeKey: string): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--mod-ink);
 }
 .mm-label {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .mm-live {
@@ -1169,7 +1173,7 @@ function onNodeReset(nodeKey: string): void {
   background: var(--mod-soft);
   border: 1px solid var(--mod-line);
   color: var(--mod-ink);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   font-weight: 600;
 }

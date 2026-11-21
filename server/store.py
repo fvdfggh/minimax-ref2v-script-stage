@@ -525,6 +525,12 @@ class Workspace:
         path = self.template_asset_path(filename)
         if path.is_file():
             path.unlink()
+        # 白模录像的卡片预览图跟着录像走：只删视频对应的 gif，
+        # 不动同名的其它资产（参考图与录像不会撞 stem）
+        if path.suffix.lower() in {".mp4", ".webm", ".mov", ".m4v"}:
+            preview = path.with_suffix(".gif")
+            if preview.is_file():
+                preview.unlink()
 
     # ------------------------- 模板试拍产物 -------------------------
     #

@@ -146,7 +146,7 @@ async function submit(): Promise<void> {
 }
 .brand p {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 
 .stack {
@@ -166,7 +166,7 @@ async function submit(): Promise<void> {
 }
 .err code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   background: rgba(0, 0, 0, 0.05);
   padding: 1px 4px;
   border-radius: 4px;
@@ -176,13 +176,13 @@ async function submit(): Promise<void> {
   margin: 18px 0 0;
   padding-top: 14px;
   border-top: 1px solid var(--line);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.65;
   color: var(--muted);
 }
 .hint code {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--text);
   background: var(--panel-2);
   border: 1px solid var(--line);

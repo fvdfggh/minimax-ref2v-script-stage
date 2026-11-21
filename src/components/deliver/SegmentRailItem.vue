@@ -177,6 +177,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
   cursor: pointer;
   overflow: hidden;
   contain: layout paint;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 /* 上行仍坚守一行：折行会让"紧凑"直接失效 */
 .seg-main {
@@ -188,7 +189,8 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
   overflow: hidden;
 }
 .seg-item:hover {
-  border-color: var(--line-strong);
+  border-color: var(--click-line);
+  background: var(--click-bg);
 }
 /* 正在编辑的段：用本页的身份色（琥珀）标一条左边线 */
 .seg-item.on {
@@ -209,7 +211,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
 }
 .seg-no {
   flex: 0 0 auto;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 700;
   letter-spacing: -0.2px;
   color: var(--text);
@@ -217,7 +219,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
 .seg-frames {
   flex: 0 0 auto;
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-2);
   white-space: nowrap;
 }
@@ -225,7 +227,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
 .seg-frames-shift {
   margin-left: 2px;
   color: var(--warn-ink);
-  font-size: 10px;
+  font-size: var(--fs-sm);
 }
 /* 状态胶囊一行排开，不折行；挤不下时先截断最右边的（段号/帧数永远看得见） */
 .seg-tags {
@@ -241,7 +243,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
 .seg-item .tag-chip {
   flex: 0 0 auto;
   padding: 0 4px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
 }
 .seg-errc {
@@ -267,7 +269,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
   border-radius: 999px;
   background: var(--warn-soft);
   color: var(--warn-ink);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1;
   white-space: nowrap;
 }
@@ -278,7 +280,7 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1;
   white-space: nowrap;
 }
@@ -307,13 +309,13 @@ const alignRisk = computed(() => props.view.alignToNext === true && !props.nextP
   height: 18px;
 }
 .seg-opt-lb {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--text);
   white-space: nowrap;
 }
 .seg-opt-fam {
   flex: 0 0 auto;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   padding: 0 4px;
   border-radius: 999px;
   background: var(--panel);

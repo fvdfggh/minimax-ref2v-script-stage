@@ -15,7 +15,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { NButton, NInput, NInputNumber, NSelect, NSwitch } from 'naive-ui'
 import { useRunStore } from '@/stores/run'
-import { comfyGpus, type GpuSnapshot } from '@/core/comfy'
+import { runGpus, type RunGpuSnapshot } from '@/core/backend'
 import { resolveConfigBase } from '@/domain/comfyServer'
 import {
   CARD_OFF,
@@ -246,18 +246,18 @@ function onSelect(f: Field, v: string | null): void {
 /* ── 选卡 ───────────────────────────────────────────────────────── */
 
 /**
- * 候选来自 ComfyUI 的 /object_info（节点侧是全枚举，不能写死 0,1）；
+ * 候选来自本机 nvidia-smi（物理卡）+ h3svc 的 /v1/health（它看得见几张）；
  * 读不到就只留手填 —— 选卡框本来就是 tag 输入，手敲也能落值。
  */
-const gpuSnap = ref<GpuSnapshot | null>(null)
+const gpuSnap = ref<RunGpuSnapshot | null>(null)
 const gpuError = ref('')
 
 const base = computed(() => resolveConfigBase(cfg.value, run.servers))
 const machineGpus = computed(() => gpuSnap.value?.gpus ?? [])
-const comfyVisible = computed<number | null>(() => {
-  const c = gpuSnap.value?.comfy
-  if (!c?.online || !c.visible) return null
-  return c.visible
+const h3Visible = computed<number | null>(() => {
+  const v = gpuSnap.value?.h3
+  if (!v?.online || !v.visible) return null
+  return v.visible
 })
 
 const cardValues = computed<string[]>(() => parseCardList(cfg.value?.cards ?? '').map(String))
@@ -283,7 +283,7 @@ function onCards(vals: string[] | null): void {
 onMounted(async () => {
   if (!base.value) return
   try {
-    gpuSnap.value = await comfyGpus(base.value)
+    gpuSnap.value = await runGpus(base.value)
   } catch (err) {
     gpuError.value = err instanceof Error ? err.message : String(err)
   }
@@ -327,10 +327,10 @@ onMounted(async () => {
           />
           <div class="pf-card-foot">
             <span v-if="gpuError" class="pf-warn">显卡读取失败，只能手填卡号</span>
-            <span v-else-if="comfyVisible != null">
-              ComfyUI 可见 {{ comfyVisible }} 张 · 本机 {{ machineGpus.length }} 张
+            <span v-else-if="h3Visible != null">
+              h3svc 可见 {{ h3Visible }} 张 · 本机 {{ machineGpus.length }} 张
             </span>
-            <span v-else-if="machineGpus.length">本机 {{ machineGpus.length }} 张（ComfyUI 未连上）</span>
+            <span v-else-if="machineGpus.length">本机 {{ machineGpus.length }} 张（h3svc 未连上）</span>
             <span v-else>卡号可手填</span>
             <n-button size="tiny" quaternary @click="set('cards', CARD_OFF)">关闭多卡</n-button>
           </div>
@@ -403,7 +403,7 @@ onMounted(async () => {
 }
 .pf-empty {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   color: var(--muted);
 }
@@ -411,12 +411,16 @@ onMounted(async () => {
   overflow: hidden;
 }
 .pf-head {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 .pf-head.foldable {
   cursor: pointer;
   user-select: none;
+}
+.pf-head.foldable:hover .pf-title,
+.pf-head.foldable:hover .pf-caret {
+  color: var(--accent-ink);
 }
 .pf-title {
   display: flex;
@@ -425,7 +429,7 @@ onMounted(async () => {
   min-width: 0;
 }
 .pf-caret {
-  font-size: 9px;
+  font-size: var(--fs-xs);
   color: var(--muted-3);
   transition: transform 0.12s;
 }
@@ -435,14 +439,14 @@ onMounted(async () => {
 .pf-tag {
   padding: 0 6px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   font-weight: 400;
   color: var(--muted);
   background: var(--hover);
 }
 .pf-tail {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 400;
   color: var(--muted-3);
   overflow: hidden;
@@ -481,7 +485,7 @@ onMounted(async () => {
   display: none;
 }
 .compact .pf-head {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .pf-f {
   display: flex;
@@ -502,20 +506,20 @@ onMounted(async () => {
   padding: 4px 8px;
 }
 .pf-label {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .compact .pf-label {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
 }
 .pf-hint {
   grid-column: 1 / -1;
   margin: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--muted-3);
 }
@@ -524,7 +528,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
 }
 .pf-card-foot .n-button {

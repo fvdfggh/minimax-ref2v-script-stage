@@ -276,7 +276,7 @@ function episodeCount(s: { episodeIds?: string[] }): number {
           <div class="muted" style="margin-bottom: 6px">首集名称（可选，留空自动「第 01 集」）</div>
           <n-input v-model:value="newEpisode" placeholder="第 01 集" />
         </div>
-        <div class="muted row" style="font-size: 12px; gap: 0; align-items: center">
+        <div class="muted row" style="font-size: var(--fs-base); gap: 0; align-items: center">
           项目是顶层容器
           <InfoTip
             size="sm"
@@ -372,7 +372,7 @@ function episodeCount(s: { episodeIds?: string[] }): number {
   font-weight: 500;
 }
 .run-pct {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
@@ -404,8 +404,11 @@ function episodeCount(s: { episodeIds?: string[] }): number {
   background: transparent;
   color: var(--accent);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .run-idle-link:hover {
   text-decoration: underline;

@@ -77,11 +77,11 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
         <span v-else-if="row && !hasAnyClip" class="pb-none-inline">
           缓存里还没有成片 · 先跑一采
         </span>
-        <span class="muted mono" style="font-size: 11px">
+        <span class="muted mono" style="font-size: var(--fs-base)">
           {{ row.frames }}f · {{ row.seconds.toFixed(1) }}s
         </span>
       </template>
-      <span v-else class="muted" style="font-size: 11.5px">
+      <span v-else class="muted" style="font-size: var(--fs-base)">
         {{ loading ? '正在读缓存…' : hint || '这一段的缓存对不上当前段表' }}
       </span>
       <div class="row" style="gap: 4px; margin-left: auto">
@@ -175,7 +175,7 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
   margin-bottom: 0;
 }
 .pb-none-inline {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   white-space: nowrap;
 }
@@ -197,7 +197,7 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   margin-bottom: 4px;
 }
@@ -227,7 +227,7 @@ const hasAnyClip = computed(() => !!props.row && (props.row.first.hasClip || pro
   justify-content: center;
   text-align: center;
   padding: 0 10px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
   border: 1px dashed var(--line);
   border-radius: 6px;

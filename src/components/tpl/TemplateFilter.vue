@@ -28,7 +28,28 @@ const emit = defineEmits<{
 }>()
 
 type ZoneKey = 'shelf' | 'pool'
-const zone = ref<ZoneKey>(props.items.some((t) => t.listed) ? 'shelf' : 'pool')
+const zone = ref<ZoneKey>('pool')
+/** 用户自己点过区，就别再被载入结果改走 */
+let zonePicked = false
+
+/*
+ * 库是异步读后端的：挂载时 items 还是空的，只看初始值会把人放进「验证中」，
+ * 哪怕他其实有一架子模板。等第一次读到有收录的库再切过去；之后不再自动切，
+ * 免得后台刷新把用户刚点的区抢走。
+ */
+watch(
+  () => props.items.length,
+  () => {
+    if (zonePicked) return
+    if (props.items.some((t) => t.listed)) zone.value = 'shelf'
+  },
+  { immediate: true }
+)
+
+function pickZone(next: ZoneKey): void {
+  zonePicked = true
+  zone.value = next
+}
 const q = ref('')
 const kindFilter = ref<'all' | TemplateKind>('all')
 const castFilter = ref<'all' | TemplateCastKind>('all')
@@ -99,10 +120,10 @@ function create(): void {
   <aside class="filter">
     <div class="f-head">
       <div class="seg">
-        <button class="seg-btn" :class="{ on: zone === 'shelf' }" @click="zone = 'shelf'">
+        <button class="seg-btn" :class="{ on: zone === 'shelf' }" @click="pickZone('shelf')">
           模板<span class="seg-n">{{ counts.shelf }}</span>
         </button>
-        <button class="seg-btn" :class="{ on: zone === 'pool' }" @click="zone = 'pool'">
+        <button class="seg-btn" :class="{ on: zone === 'pool' }" @click="pickZone('pool')">
           验证中<span class="seg-n">{{ counts.pool }}</span>
         </button>
       </div>
@@ -215,24 +236,28 @@ function create(): void {
 .seg-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  border: none;
+  gap: 5px;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  padding: 3px 9px;
+  color: var(--text-2);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  padding: 4px 10px;
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
 }
 .seg-btn.on {
   background: var(--panel);
+  border-color: var(--click-line);
   color: var(--text);
+  font-weight: 600;
   box-shadow: var(--shadow-1);
 }
 .seg-n {
-  font-size: 10px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--label);
   font-variant-numeric: tabular-nums;
 }
 .f-search {
@@ -240,56 +265,63 @@ function create(): void {
 }
 .add {
   margin-left: auto;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 15px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: 17px;
+  font-weight: 600;
   line-height: 1;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
 }
 .add:hover {
-  border-color: var(--accent-line);
+  background: var(--click-bg-hover);
+  border-color: var(--accent);
   color: var(--accent);
 }
 .f-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
   flex: 0 0 auto;
 }
 .f-row-label {
   flex: 0 0 auto;
-  width: 20px;
-  font-size: 9.5px;
-  color: var(--muted-3);
+  width: 24px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--muted-2);
 }
 .chip {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted-2);
-  font-size: 11px;
-  padding: 2px 8px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  padding: 3px 9px;
   border-radius: 999px;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 .chip:hover {
-  background: var(--hover);
-  color: var(--text-2);
+  background: var(--click-bg);
+  color: var(--text);
 }
 .chip.on {
   background: var(--accent-soft);
+  border-color: var(--accent-line);
   color: var(--accent-ink);
-  font-weight: 500;
+  font-weight: 600;
 }
 .chip-n {
-  margin-left: 3px;
-  font-size: 9.5px;
-  color: var(--muted-3);
+  margin-left: 4px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  color: var(--label);
   font-variant-numeric: tabular-nums;
 }
 .chip.on .chip-n {
@@ -307,7 +339,7 @@ function create(): void {
 }
 .f-total {
   margin-top: auto;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
   font-variant-numeric: tabular-nums;
 }
@@ -319,12 +351,12 @@ function create(): void {
   padding: 2px;
 }
 .create-label {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-2);
 }
 .create-hint {
   margin: 0;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--muted-3);
 }
@@ -332,9 +364,14 @@ function create(): void {
   border: none;
   background: var(--accent);
   color: #fff;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   padding: 5px 0;
   border-radius: 6px;
   cursor: pointer;
+  transition: background 0.12s;
+}
+.create-go:hover {
+  background: var(--accent-ink);
 }
 </style>

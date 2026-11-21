@@ -3,6 +3,7 @@ import { emptyTemplate, type ShotTemplate, type TemplateTrial } from './shotTemp
 import {
   TEMPLATE_VIDEO_STRENGTH,
   applyGateOf,
+  beatSubjectsForTemplate,
   clipOfApply,
   isCopyMode,
   stripWhiteCaption,
@@ -15,8 +16,10 @@ import {
   whiteClipLabelOf,
   whiteFrameLabel,
   whiteLabelOf,
-  whiteRefCaption
+  whiteRefCaption,
+  whiteTextForBeat
 } from './templateApply'
+import type { Beat, Entity } from './types'
 
 function tpl(patch: Partial<ShotTemplate> = {}): ShotTemplate {
   return { ...emptyTemplate('prompt'), name: '环绕推近', line: '固定机位，中景，缓推', ...patch }
@@ -60,11 +63,9 @@ describe('门禁：没产物就说不清"卡在哪一步"', () => {
     expect(empty.reason).toContain('没有正文')
   })
 
-  it('白模模板的空正文给的是另一句原因：它本来就没有一句话', () => {
-    const white = tpl({ kind: 'white', line: '' })
-    const gate = applyGateOf(white, 'prompt')
-    expect(gate.ok).toBe(false)
-    expect(gate.reason).toContain('站位和机位是坐标')
+  it('白模模板的正文按槽位现拼，提示词方式照样能用', () => {
+    // 白模的 `line` 永远是空的，正文在 composeBrief 里现拼 —— 不能拿 line 判门禁
+    expect(applyGateOf(tpl({ kind: 'white', line: '' }), 'prompt').ok).toBe(true)
   })
 
   it('没有留档成片 → 不许当参考视频，并指到"出片 / 收留档"', () => {
@@ -280,5 +281,101 @@ describe('统计只数现在能点的', () => {
     expect(usableCountOf(list, 'prompt')).toBe(3)
     expect(usableCountOf(list, 'video')).toBe(1)
     expect(usableCountOf(list, 'white')).toBe(1)
+  })
+})
+
+/* ------------------- 白模正文落到具体这一拍 ------------------- */
+
+function beat(patch: Partial<Beat> = {}): Beat {
+  return {
+    id: 'b1',
+    projectId: 'p',
+    order: 0,
+    kind: 'action',
+    title: 't',
+    entities: [],
+    manualFrames: false,
+    locked: false,
+    enriched: true,
+    createdAt: 1,
+    updatedAt: 1,
+    ...patch
+  }
+}
+
+function entity(id: string, patch: Partial<Entity> = {}): Entity {
+  return {
+    id,
+    projectId: 'p',
+    name: id,
+    type: 'character',
+    kind: 'non_speaking',
+    subjectN: null,
+    sx: null,
+    pictureN: null,
+    voiceDesc: null,
+    textDesc: null,
+    createdAt: 1,
+    updatedAt: 1,
+    ...patch
+  }
+}
+
+function whiteTwo(): ShotTemplate {
+  const t = emptyTemplate('white', 2)
+  t.name = '双人对峙'
+  return t
+}
+
+describe('白模正文落到具体这一拍：槽位对主体、机位分栏', () => {
+  it('槽位依次换成名字；不写会随切段重排的 <Subject N>', () => {
+    const { stage } = whiteTextForBeat(whiteTwo(), ['苏禾', '陆行'])
+    expect(stage).toContain('苏禾 站在画面左侧中景')
+    expect(stage).toContain('陆行 站在画面右侧中景')
+    expect(stage).not.toContain('<Subject ')
+  })
+
+  it('本拍人少：多出来的槽位整行删掉，不留指向空气的站位', () => {
+    const { stage } = whiteTextForBeat(whiteTwo(), ['苏禾'])
+    expect(stage.split('\n').filter((l) => l.includes('画面右侧'))).toHaveLength(0)
+    expect(stage).not.toContain('<Subject 2>')
+  })
+
+  it('本拍没人：没有站位，机位照样能写', () => {
+    const { stage, camera } = whiteTextForBeat(whiteTwo(), [])
+    expect(stage).toBe('')
+    expect(camera).toContain('摄影机：')
+  })
+
+  it('机位单独成段落镜头描述，连续性与站位留在画面描述', () => {
+    const { stage, camera } = whiteTextForBeat(whiteTwo(), ['苏禾', '陆行'])
+    expect(camera.startsWith('摄影机：')).toBe(true)
+    expect(stage).not.toContain('摄影机：')
+    expect(stage).toContain('面朝方向与站位在整镜内保持连续')
+  })
+})
+
+describe('本拍哪些主体能顶替模板的槽位', () => {
+  const byId = new Map<string, Entity>([
+    ['s', entity('s', { name: '苏禾', kind: 'speaking', subjectN: 1 })],
+    ['f', entity('f', { name: '陆行', subjectN: 2 })],
+    ['v', entity('v', { name: '旁白', kind: 'speaking', voiceOnly: true })],
+    ['sc', entity('sc', { name: '仓库', type: 'scene' })]
+  ])
+
+  it('说话人排第一，聚焦主体次之，重复绑定与旁白、场景都不算', () => {
+    const b = beat({
+      kind: 'dialogue',
+      speakerId: 's',
+      focusEntityId: 'f',
+      entities: ['f', 's', 'v'],
+      sceneId: 'sc'
+    })
+    expect(beatSubjectsForTemplate(b, byId, 'zh')).toEqual(['苏禾', '陆行'])
+  })
+
+  it('英文工程取英文名', () => {
+    const en = new Map<string, Entity>([['e', entity('e', { name: '苏禾', nameEn: 'Su He' })]])
+    expect(beatSubjectsForTemplate(beat({ entities: ['e'] }), en, 'en')).toEqual(['Su He'])
   })
 })

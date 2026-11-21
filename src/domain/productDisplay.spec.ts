@@ -9,7 +9,18 @@ import {
 } from './productDisplay'
 import type { PassOutput } from '@/stores/outputs'
 
-const none: PassOutput = { hasClip: false, hasFrames: false, hasLatent: false, stale: false }
+const none: PassOutput = {
+  hasClip: false,
+  hasFrames: false,
+  hasLatent: false,
+  stale: false,
+  url: '',
+  filename: '',
+  bytes: 0,
+  jobId: '',
+  h3JobId: '',
+  base: ''
+}
 const clip: PassOutput = { ...none, hasClip: true }
 const frames: PassOutput = { ...none, hasFrames: true }
 const latent: PassOutput = { ...none, hasLatent: true }

@@ -92,3 +92,7 @@ _fix*.py
 
 # 后端后台进程的日志（重定向产生）
 server/.backend-*.log
+
+# 本机排障产物（沙箱测试数据 / 旧模板快照，不入库）
+_sandbox_data/
+_tpl_legacy/

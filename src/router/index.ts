@@ -45,18 +45,6 @@ const router = createRouter({
       component: () => import('@/views/TemplatesView.vue')
     },
     /**
-     * 角色预演台：与「镜头模板」分开的独立台子 —— 台上**只有角色，没有场景**。
-     *
-     * 模板台的白模舞台摆的是模板班子（固定替身），换不到本段真人；剧本台的
-     * 白模预演又必须带环境（它回答"这一拍在什么空间里发生"）。把模板机位套到
-     * 本段主体上、抽干净的参考白模帧，需要这个中间工作面。
-     */
-    {
-      path: '/previs',
-      name: 'previs',
-      component: () => import('@/views/PrevisView.vue')
-    },
-    /**
      * 运行台：ComfyUI 运行 / 聚合模型运行 两个并列任务列表，
      * 用 ?view= 指定当前块（见 views/StudioView.vue 顶部说明）。
      */

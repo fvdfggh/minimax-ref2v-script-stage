@@ -25,11 +25,11 @@
   --line-soft: #eef1f5;
   --line-strong: #d3d7de;
   --text: #1f2430;
-  --text-2: #4b5565; /* 正文里的次级信息 */
-  --label: #5b6273; /* 字段标签 */
-  --muted: #6b7280;
-  --muted-2: #8b93a1; /* 更弱的说明 */
-  --muted-3: #9aa3b2; /* 占位、禁用 */
+  --text-2: #3d4555; /* 正文里的次级信息 */
+  --label: #4d5464; /* 字段标签 */
+  --muted: #5b6474;
+  --muted-2: #74808f; /* 更弱的说明 */
+  --muted-3: #8c97a6; /* 占位、禁用 */
 
   /* ---------- 主色（品牌蓝） ---------- */
   --accent: #3b6ef5;
@@ -40,11 +40,16 @@
 
   /* ---------- 可点击件：小按钮 / 胶囊按钮的底与边 ---------- */
   /* 和 App.vue 里 Button.colorQuaternary 系列是同一组值（naive 只吃字面量，
-     那边没法引用变量），改色时两处一起改，否则原生按钮和 n-button 会差一档。 */
-  --click-bg: #dde6f5;
-  --click-bg-hover: #ccddf9;
-  --click-line: #cbd6e8;
-  --click-ink: #23448f;
+     那边没法引用变量），改色时两处一起改，否则原生按钮和 n-button 会差一档。
+     2026-11-17：整组加深一档 —— 之前压在白卡上只算"浅色块"，扫视时看不出这是
+     按钮；现在默认态就有明确的蓝灰底 + 蓝灰边，hover 再往主色走。 */
+  --click-bg: #d8e3f9;
+  --click-bg-hover: #c3d6fa;
+  --click-line: #b3c7ea;
+  --click-ink: #1d3f9e;
+  /* 纯文字型操作（链接、行内动作）专用：比正文深、比主色实 */
+  --link: #2453d6;
+  --link-hover: #1b3f9e;
 
   /* ---------- 状态：绿 / 黄 / 红 ---------- */
   --ok: #2f9e6f;
@@ -108,12 +113,15 @@
   --shadow: var(--shadow-2);
 
   /* ---------- 字号 / 间距 ---------- */
-  --fs-xs: 11px;
-  --fs-sm: 11.5px;
-  --fs-md: 12px;
-  --fs-base: 12.5px;
-  --fs-lg: 13.5px;
-  --fs-xl: 15px;
+  /* 2026-11-17：整体上调半号。之前 11/12.5 的正文和 10.5 的标签在 1080p 上
+     几乎要贴到屏幕前才分得清；这些名字是"层次"而不是"越小越好"。 */
+  --fs-xs: 11.5px;
+  --fs-sm: 12px;
+  --fs-md: 12.5px;
+  --fs-base: 13px;
+  --fs-lg: 14px;
+  --fs-xl: 15.5px;
+  --fs-2xl: 17px;
   --sp-1: 4px;
   --sp-2: 6px;
   --sp-3: 8px;
@@ -310,10 +318,11 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: var(--r-pill);
   font-size: var(--fs-md);
-  line-height: 18px;
+  line-height: 19px;
+  font-weight: 500;
   border: 1px solid transparent;
   white-space: nowrap;
 }
@@ -557,30 +566,31 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 11px;
+  padding: 6px 13px;
   border-radius: 7px;
   cursor: pointer;
-  font-weight: 500;
-  color: var(--muted);
+  font-weight: 600;
+  color: var(--text-2);
   border: 1px solid transparent;
   background: transparent;
-  font-size: 13px;
+  font-size: var(--fs-lg);
   font-family: inherit;
   white-space: nowrap;
   flex: 0 0 auto;
   line-height: 20px;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  transition: background 0.12s, color 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 
 .stage-tab:hover:not(.active) {
-  background: var(--hover);
+  background: var(--click-bg);
   color: var(--text);
 }
 
 .stage-tab.active {
   background: var(--panel);
   color: var(--stage-ink, var(--text));
-  box-shadow: var(--shadow);
+  border-color: var(--stage-line, var(--accent-line));
+  box-shadow: var(--shadow-2);
 }
 
 /* ------------------------------------------------------------------ *
@@ -606,7 +616,7 @@ body {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   font-weight: 700;
   line-height: 1;
   flex: 0 0 auto;
@@ -622,7 +632,7 @@ body {
   border-radius: 3px;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   line-height: 1;
   flex: 0 0 auto;
@@ -631,7 +641,7 @@ body {
 .stage-tab.t-ok {
   /* 通过的阶段保持中性色：一排全绿反而看不出哪里不对劲，
      绿色只留在那个 ✓ 上，说明「这关没事」就够了。 */
-  color: var(--muted);
+  color: var(--text-2);
 }
 
 .stage-tab.t-ok .stage-tab-mark {
@@ -698,7 +708,7 @@ body {
   background: var(--err-soft);
   color: var(--err-ink);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -714,7 +724,7 @@ body {
   border-radius: 50%;
   background: var(--err);
   color: #fff;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   line-height: 1;
 }
 
@@ -761,22 +771,28 @@ body {
   white-space: nowrap;
 }
 
-/* 提示条/说明文字里的"按钮"：看起来是链接，语义是按钮 */
+/* 提示条/说明文字里的"按钮"：看起来是链接，语义是按钮。
+   以前 opacity 0.78 + 下划线，混在正文里像被禁用的脚注；现在字重拉满、
+   下划线加粗到 1.5px，hover 再垫一层底色 —— 一眼能看出"这里能点"。 */
 .link-btn {
   margin: 0;
-  padding: 0 2px;
+  padding: 0 3px;
   border: 0;
+  border-radius: 4px;
   background: none;
   font: inherit;
+  font-weight: 600;
   color: inherit;
   text-decoration: underline;
-  text-underline-offset: 2px;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
   cursor: pointer;
-  opacity: 0.78;
   flex: 0 0 auto;
+  transition: background 0.12s, color 0.12s;
 }
 .link-btn:hover {
-  opacity: 1;
+  background: rgba(31, 36, 48, 0.08);
+  color: var(--text);
 }
 
 /* 「主体登记」已经并进流程（tab 上标「先」），不再用竖线和 ①~⑤ 隔开 */
@@ -846,7 +862,7 @@ body {
 
 .split-connector-label {
   white-space: nowrap;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 18px;
   padding: 0 9px;
   border-radius: 999px;
@@ -858,7 +874,7 @@ body {
 /* ---------------------- 片段编辑弹窗 ---------------------- */
 
 .beat-label {
-  font-size: 12px;
+  font-size: var(--fs-base);
   margin-bottom: 4px;
   display: flex;
   align-items: center;
@@ -955,11 +971,29 @@ body {
   gap: 6px;
   padding: 3px 9px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: var(--muted);
   background: var(--panel-2);
   border: 1px solid var(--line);
   white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.status-dot:hover {
+  border-color: var(--click-line);
+  background: var(--click-bg-hover);
+  color: var(--click-ink);
+}
+.status-dot.ok:hover {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+}
+.status-dot.bad:hover {
+  border-color: var(--err);
+  background: var(--err-soft);
+  color: var(--err-ink);
 }
 .status-dot::before {
   content: '';
@@ -1021,25 +1055,32 @@ body {
   padding: 0 8px 8px;
 }
 .side-item {
-  padding: 7px 10px;
+  padding: 8px 10px;
   border-radius: 8px;
   cursor: pointer;
   border: 1px solid transparent;
   margin-bottom: 3px;
+  transition: background 0.12s, border-color 0.12s;
 }
 .side-item:hover {
-  background: var(--hover);
+  background: var(--click-bg);
 }
 .side-item.on {
   background: var(--accent-soft);
   border-color: var(--accent-line);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .side-name {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--fs-lg);
+  font-weight: 500;
   color: var(--text);
+}
+.side-item.on .side-name {
+  font-weight: 600;
+  color: var(--accent-ink);
 }
 .side-name > span:first-child {
   overflow: hidden;
@@ -1047,7 +1088,7 @@ body {
   white-space: nowrap;
 }
 .side-meta {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   margin-top: 2px;
   display: flex;
@@ -1061,7 +1102,7 @@ body {
 .side-empty {
   padding: 18px 10px;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -1087,12 +1128,40 @@ body {
 .n-button:focus-visible,
 .n-base-selection:focus-visible,
 button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
 .stage-tab:focus-visible,
 .disclosure:focus-visible,
 .fold-head:focus-visible,
 .side-item:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* ---------- 原生可点件的地板 ----------
+ * 组件内各写各的颜色可以，但"手型光标、字体继承、链接不是黑字"这三件事
+ * 不该每个组件重复。scoped 样式不会覆盖这里的 cursor（它们多数也没写），
+ * font-family 也只在组件没声明时生效。 */
+button:not(:disabled):not([aria-disabled='true']),
+[role='button']:not([aria-disabled='true']),
+summary,
+label[for] {
+  cursor: pointer;
+}
+button {
+  font-family: inherit;
+}
+button:disabled,
+[aria-disabled='true'] {
+  cursor: not-allowed;
+}
+a {
+  color: var(--link);
+  font-weight: 500;
+}
+a:hover {
+  color: var(--link-hover);
 }
 
 /* ---------- 主按钮：轻投影，压过所有次按钮 ----------
@@ -1203,9 +1272,9 @@ button:focus-visible,
 /* "展开/收起"提示字：只在这一条里出现，别处不要再写一份 */
 .disclosure-hint {
   flex: 0 0 auto;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--muted);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--label);
 }
 .fold-head:hover .disclosure-hint,
 .disclosure:hover .disclosure-hint {
@@ -1220,7 +1289,7 @@ button:focus-visible,
 }
 
 .fold-summary {
-  font-size: 12px;
+  font-size: var(--fs-sm);
   font-weight: 400;
   color: var(--muted);
 }
@@ -1236,15 +1305,15 @@ button:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 8px;
+  padding: 2px 10px;
   border: 1px solid var(--click-line);
   border-radius: var(--r-pill);
   background: var(--click-bg);
   color: var(--text-2);
   font: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 16px;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 18px;
   white-space: nowrap;
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s, color 0.12s;
@@ -1256,12 +1325,7 @@ button:focus-visible,
 }
 .chip-btn.on {
   background: var(--accent-soft);
-  border-color: var(--accent-line);
-  color: var(--accent-ink);
-}
-.chip-btn.on {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   color: var(--accent-ink);
 }
 .chip-btn:disabled {
@@ -1279,7 +1343,7 @@ button:focus-visible,
   margin: 0 10px 8px;
   padding: 5px 9px;
   border-radius: 7px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--warn);
   background: var(--warn-soft);
   border: 1px solid var(--warn-line);
@@ -1352,11 +1416,12 @@ button:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: var(--sp-1);
-  padding: 0 7px;
+  padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--r-pill);
   font-size: var(--fs-md);
-  line-height: 18px;
+  font-weight: 500;
+  line-height: 19px;
   white-space: nowrap;
 }
 .chip.mute,
@@ -1404,7 +1469,7 @@ button:focus-visible,
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   letter-spacing: 0.5px;
   color: var(--label);
@@ -1442,7 +1507,7 @@ button:focus-visible,
   margin: 0;
   padding-left: var(--sp-3);
   border-left: 2px solid var(--line);
-  font-size: 10.8px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--muted);
 }
@@ -1478,13 +1543,13 @@ button:focus-visible,
   gap: 2px;
 }
 .pfp-name {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text);
 }
 .pfp-note {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
 }
 .pfp-body {
   max-height: min(62vh, 520px);

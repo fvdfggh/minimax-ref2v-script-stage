@@ -1823,14 +1823,14 @@ async function playCandidate(c: VoiceCandidate) {
   flex-wrap: wrap;
 }
 .sheet-h b { font-size: 13px; }
-.muted { color: var(--muted); font-size: 12px; }
+.muted { color: var(--muted); font-size: var(--fs-base); }
 
 .sheet-warn {
   border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
   background: color-mix(in srgb, var(--warn) 10%, transparent);
   border-radius: 6px;
   padding: 4px 8px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.5;
 }
 .sheet-warn.is-bad {
@@ -1943,17 +1943,19 @@ async function playCandidate(c: VoiceCandidate) {
 .voice-sample {
   flex: none;
   white-space: nowrap;
-  font-size: 10.5px;
-  padding: 2px 7px;
-  color: var(--muted);
-  background: var(--panel-3);
-  border: 1px solid var(--line);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  padding: 2px 8px;
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px solid var(--click-line);
   border-radius: 999px;
   cursor: pointer;
 }
 .voice-sample:hover {
-  color: var(--accent);
-  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
 }
 
 /* 音色包 */
@@ -1981,15 +1983,21 @@ async function playCandidate(c: VoiceCandidate) {
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 11px;
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 600;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
   flex: none;
+}
+.vp-play:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
 }
 .vp-play.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-ink); }
 .vp-play.busy { opacity: 0.6; }
@@ -2002,17 +2010,17 @@ async function playCandidate(c: VoiceCandidate) {
 }
 @keyframes pulse { 50% { opacity: 0.3; } }
 .vp-main { flex: 1; min-width: 0; }
-.vp-t { font-size: 11.5px; font-weight: 600; color: var(--text); }
-.vp-s { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vp-t { font-size: var(--fs-base); font-weight: 600; color: var(--text); }
+.vp-s { font-size: var(--fs-base); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vp-warn {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--warn-ink);
   padding: 4px 6px;
   background: var(--warn-soft);
   border-radius: 4px;
 }
 .vp-warn .bad { color: var(--err-ink); }
-.vp-err { font-size: 11px; color: var(--err-ink); }
+.vp-err { font-size: var(--fs-base); color: var(--err-ink); }
 .vp-cand {
   display: flex;
   align-items: center;
@@ -2036,7 +2044,7 @@ async function playCandidate(c: VoiceCandidate) {
   flex-wrap: wrap;
 }
 .newgrp-lb {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 /* 「直接用 / 合成」二选一：行首，说明文字跟在后面 */
@@ -2044,7 +2052,7 @@ async function playCandidate(c: VoiceCandidate) {
   flex: none;
 }
 .newgrp-tip {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .newgrp-variant {
@@ -2070,7 +2078,7 @@ async function playCandidate(c: VoiceCandidate) {
   display: block;
 }
 .newgrp-pick-t {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2109,7 +2117,7 @@ async function playCandidate(c: VoiceCandidate) {
 }
 .variant {
   margin-top: 4px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2149,7 +2157,7 @@ img.zoomable { cursor: zoom-in; }
   left: 4px;
   padding: 1px 5px;
   border-radius: 3px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: #fff;
   background: var(--accent);
@@ -2163,7 +2171,7 @@ img.zoomable { cursor: zoom-in; }
   align-items: center;
   justify-content: center;
   text-align: center;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--muted);
   padding: 6px;
@@ -2184,15 +2192,17 @@ img.zoomable { cursor: zoom-in; }
 .shot:focus-within .ops { opacity: 1; }
 .op {
   flex: 1;
-  border: none;
+  border: 1px solid var(--click-line);
   border-radius: 4px;
   padding: 3px 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   cursor: pointer;
-  background: rgba(255, 255, 255, 0.86);
-  color: var(--text);
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--click-ink);
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
-.op:hover { background: #fff; }
+.op:hover { background: #fff; border-color: var(--accent); color: var(--accent-ink); }
 .op-del { flex: none; width: 26px; color: var(--err-ink); }
 .op-edit { flex: none; width: 26px; color: var(--accent-ink, var(--accent)); }
 .op-up { flex: none; width: 26px; color: var(--accent-ink, var(--accent)); }
@@ -2210,14 +2220,14 @@ img.zoomable { cursor: zoom-in; }
   width: 100%;
   max-height: 120px;
   overflow: hidden;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--muted);
   text-align: left;
 }
 .view-prompt-t {
   font-weight: 600;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
   margin-bottom: 2px;
 }
@@ -2238,11 +2248,16 @@ img.zoomable { cursor: zoom-in; }
   justify-content: center;
   gap: 6px;
   border-style: dashed;
+  border-color: var(--click-line);
+  background: var(--click-bg);
   cursor: pointer;
-  color: var(--muted);
+  font-weight: 500;
+  color: var(--click-ink);
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .shot.view.add-view:hover {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
   color: var(--accent);
 }
 .shot.view.add-view.busy {
@@ -2255,7 +2270,7 @@ img.zoomable { cursor: zoom-in; }
   font-weight: 300;
 }
 .add-label {
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 
 /* 拼接参考图 */
@@ -2299,7 +2314,7 @@ img.zoomable { cursor: zoom-in; }
 
 .empty-all {
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--fs-base);
   border: 1px dashed var(--line);
   border-radius: 8px;
   padding: 14px;

@@ -612,7 +612,7 @@ async function confirmAllReady() {
         <n-tag v-if="missingCount" size="small" type="error" :bordered="false">
           {{ missingCount }} 个待补
         </n-tag>
-        <span class="muted" style="font-size: 12px">已确认 {{ confirmedCount }}</span>
+        <span class="muted" style="font-size: var(--fs-base)">已确认 {{ confirmedCount }}</span>
       </div>
       <div class="row" style="gap: 8px">
         <span class="muted" style="font-size: 12.5px">每批</span>
@@ -623,7 +623,7 @@ async function confirmAllReady() {
           :options="BATCH_OPTIONS"
           @update:value="setBatchSize"
         />
-        <span class="muted" style="font-size: 12px; white-space: nowrap">
+        <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">
           {{ fillBatches }} 批
         </span>
         <n-button size="small" @click="confirmAllReady">全部确认</n-button>
@@ -855,7 +855,7 @@ async function confirmAllReady() {
         <div class="en-progress">
           <n-progress type="line" :percentage="progress" :height="5" :show-indicator="false" />
         </div>
-        <span class="muted" style="font-size: 11.5px; white-space: nowrap">
+        <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">
           镜头描述 Enter / 画面描述 Ctrl+Enter 跳到下一段的同一栏
         </span>
       </div>
@@ -1027,7 +1027,7 @@ async function confirmAllReady() {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 .en-blocking-label {
   flex: 1;
@@ -1057,7 +1057,7 @@ async function confirmAllReady() {
   border-radius: 8px;
   background: var(--accent);
   color: #fff;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   font-weight: 700;
   line-height: 1;
 }
@@ -1066,7 +1066,7 @@ async function confirmAllReady() {
 }
 /* 批量勾选的计数：不是按钮，只是"勾了几段"的读数 */
 .en-picked {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--accent);
   background: rgba(47, 111, 237, 0.09);
   border-radius: 4px;
@@ -1077,26 +1077,30 @@ async function confirmAllReady() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 10px;
-  font-size: 12px;
-  color: var(--muted);
-  background: transparent;
-  border: 1px solid var(--line);
+  padding: 2px 11px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px solid var(--click-line);
   border-radius: 999px;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .en-chip > span {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   opacity: 0.8;
 }
 .en-chip:hover {
-  color: var(--text);
-  border-color: var(--line-strong);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+  background: var(--click-bg-hover);
 }
 .en-chip.on {
-  color: var(--accent);
+  color: var(--accent-ink);
   background: var(--accent-soft);
-  border-color: var(--accent-line);
+  border-color: var(--accent);
+  font-weight: 600;
 }
 .en-chip.err:hover {
   color: var(--err);
@@ -1129,16 +1133,23 @@ async function confirmAllReady() {
 }
 .en-seg button {
   padding: 1px 10px;
-  font-size: 12px;
-  color: var(--muted);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--label);
   background: transparent;
   border: 0;
   border-radius: 5px;
   cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.en-seg button:hover {
+  color: var(--accent-ink);
+  background: var(--panel-3);
 }
 .en-seg button.on {
-  color: var(--text);
-  background: var(--panel);
+  color: var(--accent-ink);
+  font-weight: 600;
+  background: var(--accent-soft);
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08);
 }
 

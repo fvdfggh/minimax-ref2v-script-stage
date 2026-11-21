@@ -2,16 +2,16 @@
  * 分段产物：**只读剧本台后台的台账**。
  *
  * 这里锁住的是架构边界，不是超时数字：
- *   · 进页面 / 切段 / 二采，都不得再向 ComfyUI 的状态端点发请求；
- *   · 多台 ComfyUI 的地址一次性登记给后台，由后台逐台检测变化；
+ *   · 进页面 / 切段 / 二采，都不得再向 ComfyUI 的端点发任何请求；
+ *   · 地址以台账回填的 servedBase 为准，取片 / 导出都跟着它走；
  *   · 后台没同步完、或台账读不到，都不能把整集画成「一段都没出片」；
- *   · 只有导出这种"动作"仍走 ComfyUI 转发。
+ *   · 导出走 h3svc 原生 `/api/run/jobs/{id}/export`，按任务分组。
  */
 import { setActivePinia, createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setBackendBase } from '@/core/backend'
-import { probeTimeoutSec, useOutputsStore, type ProductContext } from './outputs'
-import type { ProductScope } from '@/core/backend'
+import { useOutputsStore, type ProductContext } from './outputs'
+import type { ProductPassState, ProductScope } from '@/core/backend'
 
 /*
  * 桩要还原（文件级）：vitest 是 singleFork，同一个进程里串行跑所有测试文件，
@@ -26,22 +26,34 @@ const PLAN = [
   { frames: 141, beatCount: 3, refPrev: true }
 ]
 
-const A = 'http://10.0.0.2:8188'
-const B = 'http://127.0.0.1:8188'
+const A = 'http://10.0.0.2:8190'
+const B = 'http://127.0.0.1:8190'
+const BACKEND = 'http://127.0.0.1:8787'
 
 const CTX: ProductContext = {
   episodeId: 'ep1',
   baseUrl: A,
   fallbacks: [B],
-  nodeId: '39',
+  nodeId: 'h3svc',
   workflowName: 'ep1',
   timelineSource: 'binding',
   timeline: { segments: [] },
   fps: 24
 }
 
-function pass(hasClip: boolean): ProductScope['segments'][number]['first'] {
-  return { hasClip, hasFrames: false, hasLatent: true, stale: false }
+function pass(hasClip: boolean, job = 'job1'): ProductPassState {
+  return {
+    hasClip,
+    hasFrames: false,
+    hasLatent: true,
+    stale: false,
+    url: hasClip ? `/api/run/file?job=h3-${job}&name=seg_0001.mp4` : '',
+    filename: hasClip ? 'seg_0001.mp4' : '',
+    bytes: hasClip ? 1024 : 0,
+    jobId: hasClip ? job : '',
+    h3JobId: hasClip ? `h3-${job}` : '',
+    base: hasClip ? A : ''
+  }
 }
 
 function makeScope(patch: Partial<ProductScope> = {}): ProductScope {
@@ -51,11 +63,30 @@ function makeScope(patch: Partial<ProductScope> = {}): ProductScope {
     baseUrl: A,
     bases: [A, B],
     workflowName: 'ep1',
-    nodeId: '39',
+    nodeId: 'h3svc',
     timelineHash: 'abc',
+    segmentTotal: 2,
     segments: [
-      { index: 0, first: pass(true), second: pass(false), sample: { hasLatent: true, hasSecondLatent: true, canSecondSample: true } },
-      { index: 1, first: pass(false), second: pass(false), sample: { hasLatent: false, hasSecondLatent: false, canSecondSample: false } }
+      {
+        index: 0,
+        first: pass(true),
+        second: pass(false),
+        sample: { hasLatent: true, hasSecondLatent: true, canSecondSample: true },
+        jobId: 'job1',
+        h3JobId: 'h3-job1',
+        base: A,
+        secondStage: 'off'
+      },
+      {
+        index: 1,
+        first: pass(false),
+        second: pass(false),
+        sample: { hasLatent: false, hasSecondLatent: false, canSecondSample: false },
+        jobId: 'job1',
+        h3JobId: 'h3-job1',
+        base: A,
+        secondStage: 'off'
+      }
     ],
     revision: 1,
     syncedAt: 1700000000000,
@@ -102,10 +133,22 @@ function stubBackend() {
       }
       if (u.includes('/api/segment-products/sync')) return json({ queued: 1 })
       if (u.includes('/api/segment-products?')) {
-        if (pending) return json({ changed: false, revision: scope.revision, syncedAt: scope.syncedAt, syncing: true })
+        if (pending) {
+          return json({
+            changed: false,
+            revision: scope.revision,
+            syncedAt: scope.syncedAt,
+            syncing: true
+          })
+        }
         const since = Number(new URL(u).searchParams.get('since') ?? -1)
         if (since >= scope.revision) {
-          return json({ changed: false, revision: scope.revision, syncedAt: scope.syncedAt, syncing: false })
+          return json({
+            changed: false,
+            revision: scope.revision,
+            syncedAt: scope.syncedAt,
+            syncing: false
+          })
         }
         return json({
           changed: true,
@@ -115,30 +158,42 @@ function stubBackend() {
           scopes: [scope]
         })
       }
-      if (u.includes('/api/comfy/proxy')) {
-        // 导出动作：它才是唯一还该打 ComfyUI 的请求
-        return json({ status: 200, ok: true, json: { files: ['seg01.mp4'] } })
+      if (u.includes('/api/run/jobs/') && u.includes('/export')) {
+        // 原生导出：h3svc 只会导出它自己那一跑的段
+        const job = decodeURIComponent(u.split('/jobs/')[1].split('/export')[0])
+        const req = body as { indices?: number[] }
+        return json({
+          files: (req.indices ?? []).map((i) => ({
+            name: `seg_${String(i + 1).padStart(4, '0')}.mp4`,
+            bytes: 4,
+            content_type: 'video/mp4',
+            segments: [i]
+          })),
+          skipped: [],
+          export_dir: '/tmp/out',
+          mode: 'piecewise',
+          source: '1st'
+        })
       }
       return json({})
     })
   )
 }
 
-/** 所有发给 ComfyUI 状态端点的请求（正常情况下必须一个都没有） */
-function stateProbeCalls(): Sent[] {
-  return sent.filter((s) => String(s.body.path ?? '').includes('segment_export_status') ||
-    String(s.body.path ?? '').includes('second_sample_status'))
+/** 任何打到 ComfyUI / 节点端点的请求（正常情况下必须一个都没有） */
+function comfyCalls(): Sent[] {
+  return sent.filter((s) => s.url.includes('/api/comfy/') || s.url.includes('8188'))
 }
 
 describe('读后台台账', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
-    setBackendBase('http://127.0.0.1:8787')
+    setBackendBase(BACKEND)
     scope = makeScope()
     stubBackend()
   })
 
-  it('登记一次就够：多台 ComfyUI 一起交给后台，不碰状态端点', async () => {
+  it('登记一次就够：地址与时间线交给后台，不碰节点', async () => {
     const outputs = useOutputsStore()
     await outputs.load(CTX, PLAN)
 
@@ -147,7 +202,7 @@ describe('读后台台账', () => {
     expect(regs[0].body.bases).toEqual([A, B])
     expect(regs[0].body.episodeId).toBe('ep1')
     expect(String(regs[0].body.timeline)).toContain('segments')
-    expect(stateProbeCalls()).toEqual([])
+    expect(comfyCalls()).toEqual([])
     expect(outputs.probed).toBe(true)
     expect(outputs.rows[0].first.hasClip).toBe(true)
     expect(outputs.rows[1].first.hasClip).toBe(false)
@@ -158,15 +213,17 @@ describe('读后台台账', () => {
     await outputs.load(CTX, PLAN, { second: true })
     expect(outputs.secondProbedAt).toBeGreaterThan(0)
     expect(outputs.rows[0].canSecondSample).toBe(true)
-    expect(stateProbeCalls()).toEqual([])
+    expect(comfyCalls()).toEqual([])
   })
 
-  it('结果来自哪台就记哪台：取片地址跟着 servedBase 走', async () => {
+  it('结果来自哪台就记哪台：取片地址跟着台账走', async () => {
     const outputs = useOutputsStore()
     await outputs.load(CTX, PLAN)
     expect(outputs.ctx?.baseUrl).toBe(B)
     expect(outputs.servedBase).toBe(B)
-    expect(decodeURIComponent(outputs.rows[0].firstUrl)).toContain(B)
+    expect(outputs.rows[0].firstUrl).toBe(scope.segments[0].first.url)
+    expect(outputs.rows[0].first.jobId).toBe('job1')
+    expect(outputs.rows[0].first.h3JobId).toBe('h3-job1')
   })
 
   it('后台还没同步完：说"同步中"，不把整集画成没片', async () => {
@@ -188,9 +245,13 @@ describe('读后台台账', () => {
     expect(outputs.rows).toHaveLength(2)
   })
 
-  it('缺 nodeId / timeline / 地址时不发请求，也不假装探过', async () => {
+  it('缺地址 / 时间线时不发请求，也不假装探过', async () => {
     const outputs = useOutputsStore()
-    await outputs.load({ ...CTX, nodeId: '' }, PLAN)
+    await outputs.load({ ...CTX, baseUrl: '' }, PLAN)
+    expect(sent).toHaveLength(0)
+    expect(outputs.probed).toBe(false)
+
+    await outputs.load({ ...CTX, timeline: null }, PLAN)
     expect(sent).toHaveLength(0)
     expect(outputs.probed).toBe(false)
   })
@@ -199,7 +260,7 @@ describe('读后台台账', () => {
 describe('只检测变化', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
-    setBackendBase('http://127.0.0.1:8787')
+    setBackendBase(BACKEND)
     scope = makeScope()
     stubBackend()
   })
@@ -215,7 +276,7 @@ describe('只检测变化', () => {
     expect(u.searchParams.get('since')).toBe('1')
     expect(u.searchParams.get('key')).toBe('scope-1')
     expect(outputs.rows).toBe(before)
-    expect(stateProbeCalls()).toEqual([])
+    expect(comfyCalls()).toEqual([])
   })
 
   it('后台同步出新结果：按变化刷新，并把取片地址换到那台', async () => {
@@ -225,16 +286,34 @@ describe('只检测变化', () => {
       revision: 2,
       servedBase: A,
       segments: [
-        { index: 0, first: pass(true), second: pass(true), sample: { hasLatent: true, hasSecondLatent: true, canSecondSample: true } },
-        { index: 1, first: pass(true), second: pass(false), sample: { hasLatent: true, hasSecondLatent: false, canSecondSample: true } }
+        {
+          index: 0,
+          first: pass(true, 'job2'),
+          second: pass(true, 'job2'),
+          sample: { hasLatent: true, hasSecondLatent: true, canSecondSample: true },
+          jobId: 'job2',
+          h3JobId: 'h3-job2',
+          base: A,
+          secondStage: 'pair'
+        },
+        {
+          index: 1,
+          first: pass(true, 'job2'),
+          second: pass(false),
+          sample: { hasLatent: true, hasSecondLatent: false, canSecondSample: true },
+          jobId: 'job2',
+          h3JobId: 'h3-job2',
+          base: A,
+          secondStage: 'pair'
+        }
       ]
     })
     expect(await outputs.poll()).toBe(true)
     expect(outputs.firstCount).toBe(2)
     expect(outputs.secondCount).toBe(1)
     expect(outputs.ctx?.baseUrl).toBe(A)
-    expect(decodeURIComponent(outputs.rows[0].firstUrl)).toContain(A)
-    expect(stateProbeCalls()).toEqual([])
+    expect(outputs.rows[0].first.jobId).toBe('job2')
+    expect(comfyCalls()).toEqual([])
   })
 
   it('revision 变了但每段状态没变：行对象原样复用，段列表不必整列重渲', async () => {
@@ -259,7 +338,7 @@ describe('只检测变化', () => {
     sent = []
     await outputs.reload()
     expect(sent.some((s) => s.url.includes('segment-products/sync'))).toBe(true)
-    expect(stateProbeCalls()).toEqual([])
+    expect(comfyCalls()).toEqual([])
   })
 
   it('二采入口也只读台账', async () => {
@@ -267,7 +346,7 @@ describe('只检测变化', () => {
     await outputs.load(CTX, PLAN)
     sent = []
     expect(await outputs.probeSecond()).toBe(outputs.secondCount)
-    expect(stateProbeCalls()).toEqual([])
+    expect(comfyCalls()).toEqual([])
   })
 
   it('没有上下文时不轮询，不发任何请求', async () => {
@@ -277,55 +356,94 @@ describe('只检测变化', () => {
   })
 })
 
-describe('状态同步的超时预算（后端也在用同一口径）', () => {
-  it('小段数维持 30 秒', () => {
-    expect(probeTimeoutSec(0)).toBe(30)
-    expect(probeTimeoutSec(6)).toBe(30)
-  })
-  it('284 段按段数放大', () => {
-    expect(probeTimeoutSec(284)).toBeGreaterThanOrEqual(120)
-  })
-  it('再大也有上限', () => {
-    expect(probeTimeoutSec(5000)).toBe(240)
-  })
-})
-
-describe('导出仍是动作：只在真的导出时打 ComfyUI', () => {
+describe('导出走 h3svc 原生接口', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
-    setBackendBase('http://127.0.0.1:8787')
+    setBackendBase(BACKEND)
     scope = makeScope()
     stubBackend()
   })
 
-  it('导出用后台给的那台地址，且只发一次动作请求', async () => {
+  it('只导出有片的段，按任务发一次动作请求', async () => {
     const outputs = useOutputsStore()
     await outputs.load(CTX, PLAN)
     sent = []
-    const res = await outputs.exportSegments([0], 'piecewise', 'first')
-    expect(res.files.length).toBeGreaterThan(0)
-    const proxy = sent.filter((s) => s.url.includes('comfy/proxy'))
-    expect(proxy).toHaveLength(1)
-    expect(proxy[0].body.base).toBe(B)
-    expect(stateProbeCalls()).toEqual([])
+    const res = await outputs.exportSegments([0, 1], 'piecewise', 'first')
+    expect(res.files).toHaveLength(1)
+    expect(res.files[0].jobId).toBe('job1')
+    expect(res.files[0].h3JobId).toBe('h3-job1')
+    expect(res.files[0].segments).toEqual([0])
+    expect(res.skipped).toEqual([{ index: 1, reason: '第 2 段没有一采成片' }])
+    const exports = sent.filter((s) => s.url.includes('/export'))
+    expect(exports).toHaveLength(1)
+    expect(exports[0].url).toContain('/api/run/jobs/job1/export')
+    expect(exports[0].body).toMatchObject({ mode: 'piecewise', source: '1st', indices: [0] })
+    expect(comfyCalls()).toEqual([])
   })
 
-  it('首选那台关机了：导出换下一台，状态结论不动', async () => {
+  it('跨任务勾选时拒绝连段：拼不出先后关系', async () => {
+    scope = makeScope({
+      segments: [
+        {
+          index: 0,
+          first: pass(true, 'job1'),
+          second: pass(false),
+          sample: { hasLatent: true, hasSecondLatent: false, canSecondSample: true },
+          jobId: 'job1',
+          h3JobId: 'h3-job1',
+          base: A
+        },
+        {
+          index: 1,
+          first: pass(true, 'job2'),
+          second: pass(false),
+          sample: { hasLatent: true, hasSecondLatent: false, canSecondSample: true },
+          jobId: 'job2',
+          h3JobId: 'h3-job2',
+          base: A
+        }
+      ]
+    })
     const outputs = useOutputsStore()
     await outputs.load(CTX, PLAN)
-    const before = outputs.firstCount
-    const original = vi.mocked(fetch).getMockImplementation()
-    vi.mocked(fetch).mockImplementation(async (url: unknown, init: unknown) => {
-      const u = String(url)
-      if (u.includes('segment-products')) return original?.(url as never, init as never) as Promise<Response>
-      const body = (init as { body?: string })?.body
-      const req = body ? JSON.parse(body) : {}
-      if (req.base === B) return new Response(JSON.stringify({ status: 502, ok: false, text: 'down' }), { status: 200 })
-      return json({ status: 200, ok: true, json: { files: ['seg01.mp4'] } })
+    await expect(outputs.exportSegments([0, 1], 'continuous', 'first')).rejects.toThrow(
+      '连段只能拼同一次任务里的相邻段'
+    )
+  })
+
+  it('跨任务的逐段导出：各发各的，文件带上各自出处', async () => {
+    scope = makeScope({
+      segments: [
+        {
+          index: 0,
+          first: pass(true, 'job1'),
+          second: pass(false),
+          sample: { hasLatent: true, hasSecondLatent: false, canSecondSample: true },
+          jobId: 'job1',
+          h3JobId: 'h3-job1',
+          base: A
+        },
+        {
+          index: 1,
+          first: pass(true, 'job2'),
+          second: pass(false),
+          sample: { hasLatent: true, hasSecondLatent: false, canSecondSample: true },
+          jobId: 'job2',
+          h3JobId: 'h3-job2',
+          base: A
+        }
+      ]
     })
-    const res = await outputs.exportSegments([0], 'piecewise', 'first')
-    expect(res.files.length).toBeGreaterThan(0)
-    expect(outputs.ctx?.baseUrl).toBe(A)
-    expect(outputs.firstCount).toBe(before)
+    const outputs = useOutputsStore()
+    await outputs.load(CTX, PLAN)
+    sent = []
+    const res = await outputs.exportSegments([0, 1], 'piecewise', 'first')
+    expect(res.files.map((f) => f.jobId).sort()).toEqual(['job1', 'job2'])
+    const exports = sent.filter((s) => s.url.includes('/export'))
+    expect(exports).toHaveLength(2)
+    expect(exports.map((s) => s.url.split('/jobs/')[1].split('/export')[0]).sort()).toEqual([
+      'job1',
+      'job2'
+    ])
   })
 })

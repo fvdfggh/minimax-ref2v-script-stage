@@ -565,7 +565,7 @@ function submit(andRun: boolean): void {
   border-radius: 7px;
   background: var(--panel-2);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 17px;
 }
 .scd-tip b {
@@ -575,7 +575,7 @@ function submit(andRun: boolean): void {
 .scd-lb {
   margin-top: 3px;
   color: var(--muted-2);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 15px;
 }
 .scd-lb.is-gap {
@@ -597,7 +597,7 @@ function submit(andRun: boolean): void {
 }
 .scd-unit {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 16px;
 }
 .scd-ai {
@@ -611,9 +611,11 @@ function submit(andRun: boolean): void {
   border: none;
   background: none;
   color: var(--accent);
-  font-size: 11px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   line-height: 18px;
   cursor: pointer;
+  text-underline-offset: 2px;
 }
 .scd-link:hover {
   text-decoration: underline;
@@ -631,11 +633,17 @@ function submit(andRun: boolean): void {
   gap: 2px;
   width: 66px;
   padding: 3px 3px 4px;
-  border: 1px dashed var(--line-strong);
+  border: 1px dashed var(--click-line);
   border-radius: 6px;
-  background: transparent;
-  color: var(--muted-2);
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-weight: 500;
   cursor: pointer;
+  transition: border-color 0.12s, color 0.12s;
+}
+.scd-ref:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 .scd-ref img {
   width: 58px;
@@ -660,7 +668,7 @@ function submit(andRun: boolean): void {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 12px;
 }
 .scd-ref-pn {
@@ -671,7 +679,7 @@ function submit(andRun: boolean): void {
   border-radius: 3px;
   background: rgba(0, 0, 0, 0.55);
   color: #fff;
-  font-size: 9px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   line-height: 12px;
 }
@@ -686,7 +694,7 @@ function submit(andRun: boolean): void {
 }
 .scd-sub {
   color: var(--muted-3);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 15px;
 }
 .scd-sub.is-edit {
@@ -694,7 +702,7 @@ function submit(andRun: boolean): void {
 }
 .scd-err {
   color: var(--danger, #d03050);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 16px;
 }
 .scd-foot {

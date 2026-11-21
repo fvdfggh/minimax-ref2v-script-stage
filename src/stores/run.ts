@@ -5,11 +5,11 @@
  * 提交时两者合并 —— 先套模板（节点参数），再套运行配置（导演旋钮），
  * 顺序不能反：运行配置里有个 workflow_name，模板不会碰它。
  *
- * **进度、产物、对账都不归这里管了**：下单、连 ComfyUI 的 /ws、收产物、
+ * **进度、产物、对账都不归这里管了**：下单、轮询 h3svc 的任务、收产物、
  * 判失联，全在后端 `server/runwatch.py` 那条线程里。这里只把
  * `GET /api/run/jobs` 读回来显示。于是关页面、刷新、换标签都不影响这一跑
- * —— 以前浏览器一关，「executed → /history → 回收产物」这条唯一的路就断了，
- * ComfyUI 明明出了片，剧本台却永远停在最后一眼。
+ * —— 以前浏览器一关，进度与产出那条唯一的路就断了，对面明明出了片，
+ * 剧本台却永远停在最后一眼。
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
@@ -18,24 +18,19 @@ import { now, uid } from '@/core/id'
 import { uniqueName, dedupeBatch } from '@/core/naming'
 import { deepClone } from '@/core/plain'
 import {
+  runClearCache,
   runClearFinished,
   runForgetJob,
+  runGpus,
+  runHealth,
   runJobAction,
   runListJobs,
+  runRecipe,
+  runStagePack,
   runSubmitJob,
   runWatchStatus,
-  type RunSubmitBody
+  type RunGpuSnapshot
 } from '@/core/backend'
-import {
-  comfyClearCache,
-  comfyImportPack,
-  comfyPing,
-  comfyHasNodeType,
-  comfyPromptApi,
-  comfyPromptTimeline,
-  comfyQueueCounts,
-  type ComfyStats
-} from '@/core/comfy'
 import {
   emptyLive,
   enabledServers as enabledOf,
@@ -51,10 +46,8 @@ import {
   type ServerQueueRow
 } from '@/domain/comfyServer'
 import {
-  applyRunConfigToApi,
   defaultRunConfig,
-  DEFAULT_COMFY_URL,
-  directorNodeId,
+  DEFAULT_H3_URL,
   resolveWorkflowNameWithBound,
   runConfigFromApi,
   secondStageOf,
@@ -62,21 +55,7 @@ import {
   type RunConfig
 } from '@/domain/run'
 import {
-  applySecondSample,
-  applySigmasText,
-  applyUpscaleToApi,
-  secondSampleFor
-} from '@/domain/secondPass'
-import {
-  applyTemplateToApi,
-  disableDirectorLivePreview,
-  upgradeUint8CreateVideo,
-  UINT8_CREATE_VIDEO
-} from '@/domain/workflow'
-import {
   applyRunSelection,
-  patchPromptInputs,
-  patchPromptTimeline,
   timelineSegmentCount,
   withEpisodeId
 } from '@/domain/segmentOps'
@@ -103,17 +82,25 @@ function randomSeed(): number {
   return Math.floor(Math.random() * 0xffffffff)
 }
 
+/**
+ * 探活顺手带回来的显卡明细。
+ *
+ * 形状刻意保留 ComfyUI 时代那一套（`devices[].vram_total`，字节），因为设置
+ * 抽屉和配置页都按它渲染；数据现在来自本机 nvidia-smi，不再是 ComfyUI 的
+ * `/system_stats`。
+ */
+export interface GpuStats {
+  devices: Array<{ name: string; vram_total: number; memory_used?: number }>
+}
+
 export interface SubmitInput {
   episodeId: string
   episodeName: string
   templateName: string
-  /** 模板里的 API 基线 */
-  api: ApiWorkflow
-  values: Record<string, string | number | boolean>
-  /** 剧本台自己生成的 timeline（pack 导入失败或关闭时用它） */
+  /** 剧本台打包出来的 timeline（h3svc 原生链路只认这一份） */
   timeline: Record<string, unknown>
+  /** `.mmxpack.zip`：素材本体由后端转传到 h3svc，没传上去的会被剔掉 */
   packBlob?: Blob | null
-  packFilename?: string
   config?: RunConfig | null
   /**
    * 这一跑打到哪台机器（服务清单里的 id）。
@@ -141,12 +128,12 @@ export const useRunStore = defineStore('run', () => {
   const loaded = ref(false)
   const saving = ref(false)
 
-  /** ComfyUI 探活结果，配置页顶部那盏灯 */
+  /** h3svc 探活结果，配置页顶部那盏灯 */
   const online = ref<boolean | null>(null)
   const onlineDetail = ref('')
-  /** 每次探活顺手带回来的显卡明细，按地址存（配置页要列显卡名和显存） */
-  const statsByBase = ref<Record<string, ComfyStats | null>>({})
-  const stats = computed<ComfyStats | null>(() => statsByBase.value[probeBase.value] ?? null)
+  /** 每次探活顺手带回来的本机显卡明细，按地址存（配置页要列显卡名和显存） */
+  const statsByBase = ref<Record<string, GpuStats | null>>({})
+  const stats = computed<GpuStats | null>(() => statsByBase.value[probeBase.value] ?? null)
   const probing = ref(false)
   /**
    * 每台「看得见几张卡」。
@@ -158,7 +145,7 @@ export const useRunStore = defineStore('run', () => {
   const cardsByBase = ref<Record<string, number | null>>({})
   /** 上一次探活探的是哪台（配置页那盏灯跟着它走） */
   const probeBase = ref('')
-  /** ComfyUI 能看见几张卡；连不上时为 null（此时不校验选卡范围，别误报） */
+  /** h3svc 能看见几张卡；连不上时为 null（此时不校验选卡范围，别误报） */
   const visibleCards = computed<number | null>(() => {
     const key = normalizeServerUrl(probeBase.value)
     if (!key) return null
@@ -175,14 +162,12 @@ export const useRunStore = defineStore('run', () => {
 
   /** 后端看守的自述：连了哪几台、client_id 是什么、最后一次错在哪 */
   const watch = ref<RunWatchStatus | null>(null)
-  /** 读后端任务表本身的失败（后端没起 / 旧版没有 /api/run）—— 和 ComfyUI 探活是两件事 */
+  /** 读后端任务表本身的失败（后端没起 / 旧版没有 /api/run）—— 和 h3svc 探活是两件事 */
   const watchError = ref('')
 
   /** 轮询句柄；只在有活跃任务时读得勤 */
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let polling = false
-  /** 上一次读到的「任务 id → 状态」，用来认出"这条刚刚结束"，好去刷缓存绑定 */
-  let lastSeenStatus = new Map<string, string>()
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -229,7 +214,7 @@ export const useRunStore = defineStore('run', () => {
       const migrated = serversFromConfigs(stored, configs.value)
       const finalServers = migrated.servers.length
         ? migrated.servers
-        : [makeServer(DEFAULT_COMFY_URL, { name: '本机 ComfyUI' })]
+        : [makeServer(DEFAULT_H3_URL, { name: '本机 h3svc' })]
       const tgt = await kvGet<string | null>(KV_TARGET_SERVER, null)
       const nextTarget =
         tgt && finalServers.some((s) => s.id === tgt) ? tgt : (finalServers[0]?.id ?? null)
@@ -534,10 +519,10 @@ export const useRunStore = defineStore('run', () => {
   /* ------------------------------ 探活 ------------------------------ */
 
   /**
-   * 探一台：在线状态 + 显卡 + ComfyUI 自己的队列长度。
+   * 探一台 h3svc：在线状态 + 本机显卡 + 服务自己的队列。
    *
-   * 三个请求各自的失败互不牵连 —— 队列读不出来不该让「在线」变成「离线」，
-   * 那两件事完全不同（一个说明机器活着但接口老，一个是根本连不上）。
+   * 两个请求各自的失败互不牵连 —— 本机 `nvidia-smi` 读不出来（PATH 里没有、
+   * 容器里没有）不该让「在线」变成「离线」，那两件事完全不同。
    *
    * **同一台只探一次**：进一次页面可能有三处同时要状态（服务清单、选卡的
    * 「重新读取」、弹窗里那行提示）。机器是死的时候，这几处各打两条请求就等于
@@ -552,35 +537,61 @@ export const useRunStore = defineStore('run', () => {
     const running = probeInflight.get(key)
     if (running) return running
     const task = (async (): Promise<ServerLive> => {
-      const [ping, queue] = await Promise.all([
-        comfyPing(key),
-        comfyQueueCounts(key).catch(() => null)
-      ])
-      const devs = (ping.stats as ComfyStats | null)?.devices
-      const gpuNames = Array.isArray(devs) ? devs.map((d) => d.name) : []
-      const vramTotal = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_total || 0), 0) : 0
-      const vramFree = Array.isArray(devs) ? devs.reduce((s, d) => s + (d.vram_free || 0), 0) : 0
-      const cards = Array.isArray(devs) && devs.length ? devs.length : null
+      const [gpuRes, healthRes] = await Promise.allSettled([runGpus(key), runHealth(key)])
+      const gpu: RunGpuSnapshot | null = gpuRes.status === 'fulfilled' ? gpuRes.value : null
+      const health = healthRes.status === 'fulfilled' ? healthRes.value : null
+      const rows = gpu?.gpus ?? []
+      const devices = health?.devices ?? []
+      // 可见卡数以 h3svc 自己报的副本数为准；读不到就退回本机物理卡
+      const visible = gpu?.h3?.online ? gpu.h3.visible : devices.length
+      const cards = visible > 0 ? visible : (rows.length || null)
+      const gpuNames = rows.length ? rows.map((g) => g.name) : devices.map((d) => String(d))
+      const ok = !!health?.ok
+      const detail = ok
+        ? ''
+        : healthRes.status === 'rejected'
+          ? reasonOf(healthRes.reason)
+          : (gpu?.reason || 'h3svc 没响应')
       const snapshot: ServerLive = {
-        ok: ping.ok,
+        ok,
         at: Date.now(),
-        detail: ping.detail || (queue ? '' : '队列读不到（节点可能不是标准 ComfyUI）'),
+        detail,
         cards,
         gpuNames,
-        vramFree,
-        vramTotal,
-        queueRunning: queue?.running ?? 0,
-        queuePending: queue?.pending ?? 0
+        // 字节口径：nvidia-smi 报的是 MiB
+        vramTotal: rows.reduce((s, g) => s + (g.memoryTotal || 0), 0) * 1024 * 1024,
+        vramFree:
+          rows.reduce(
+            (s, g) => s + Math.max(0, (g.memoryTotal || 0) - (g.memoryUsed || 0)),
+            0
+          ) * 1024 * 1024,
+        queueRunning: (health?.replicas ?? []).filter((r) => !!r?.current).length,
+        queuePending: Number(health?.queue?.waiting ?? 0)
       }
       live.value = { ...live.value, [key]: snapshot }
       cardsByBase.value = { ...cardsByBase.value, [key]: cards }
-      statsByBase.value = { ...statsByBase.value, [key]: ping.stats ?? null }
+      statsByBase.value = {
+        ...statsByBase.value,
+        [key]: rows.length
+          ? {
+              devices: rows.map((g) => ({
+                name: g.name,
+                vram_total: (g.memoryTotal || 0) * 1024 * 1024,
+                memory_used: (g.memoryUsed || 0) * 1024 * 1024
+              }))
+            }
+          : null
+      }
       return snapshot
     })()
     probeInflight.set(key, task)
     return task.finally(() => {
       probeInflight.delete(key)
     })
+  }
+
+  function reasonOf(err: unknown): string {
+    return err instanceof Error ? err.message : String(err ?? '')
   }
 
   /** 探一台，并把配置页那盏灯切到它上面 */
@@ -653,12 +664,6 @@ export const useRunStore = defineStore('run', () => {
       jobs.value = list
       watch.value = st
       watchError.value = ''
-      // 观测到"活着 → 结束"的迁移才刷绑定：每次轮询都刷一遍等于白跑一次 /history
-      for (const j of list) {
-        const prev = lastSeenStatus.get(j.id)
-        if (prev && isActiveStatus(prev) && !isActiveStatus(j.status)) void bindAfterDone(j)
-      }
-      lastSeenStatus = new Map(list.map((j) => [j.id, j.status]))
     } catch (err) {
       // 后端没起 / 正在重启 / 还是旧版没有 /api/run：保留上一次读到的样子，
       // 别把界面刷成空白，但要把"读不到"这件事本身留个可见的把柄。
@@ -682,35 +687,6 @@ export const useRunStore = defineStore('run', () => {
   function startWatch() {
     if (pollTimer) return
     void pollJobs()
-  }
-
-  /**
-   * 任务跑完后，把绑定刷成这一次的时间线。
-   *
-   * 提交时已经绑过一次（那一刻只知道"要写进哪个目录"），但那次可能被中断；
-   * 真正落盘的缓存属于**成功完成**的这一份时间线，段位也以它为准。
-   */
-  async function bindAfterDone(job: RunJob) {
-    if (!job.episodeId || !job.directorNodeId) return
-    try {
-      const cacheBind = useCacheBindStore()
-      await cacheBind.load()
-      // 用户手动改绑到别的目录：那是明确意图，别抢
-      const prev = cacheBind.forEpisode(job.episodeId)
-      if (prev?.source === 'manual' && prev.workflowName !== job.workflowName) return
-      const tl = await comfyPromptTimeline(job.baseUrl, job.promptId, job.directorNodeId)
-      if (!tl) return
-      cacheBind.autoBind(job.episodeId, {
-        baseUrl: job.baseUrl,
-        workflowName: job.workflowName ?? '',
-        nodeId: job.directorNodeId,
-        promptId: job.promptId,
-        segmentTotal: timelineSegmentCount(tl),
-        timeline: tl
-      })
-    } catch {
-      // 刷绑定失败不影响任务本身：下一次提交/打开交付页还会再对齐一次
-    }
   }
 
   /* ------------------------------ 提交 ------------------------------ */
@@ -738,14 +714,16 @@ export const useRunStore = defineStore('run', () => {
     const dirName = resolveWorkflowNameWithBound(cfg, input.episodeName, bound?.workflowName ?? '')
     const cfgEff: RunConfig = { ...cfg, workflowNameExact: dirName }
 
-    const hasDirector = !!directorNodeId(input.api)
-    const hasUpscale = Object.values(input.api).some(
-      (n) => n?.class_type === 'MiniMaxH3LatentUpscaleModelOpt'
-    )
+    /*
+     * 自检按**原生链路**的口径：没有 API 工作流、没有导演节点、也没有放大节点
+     * —— ComfyUI 时代那三样在这里都不存在，拿它们拦提交只会每跑必拦。
+     * 选卡/步数/画布这些真参数照样校验。
+     */
     const problems = validateRunConfig(cfgEff, {
-      hasApi: true,
-      hasDirector,
-      hasUpscaleNode: hasUpscale,
+      native: true,
+      hasApi: false,
+      hasDirector: false,
+      hasUpscaleNode: false,
       episodeName: input.episodeName,
       // 按**要打的那台**的卡数校验：几台机器可见卡数常常不同，拿别人的卡数
       // 校验出来的结论（放过或拦住）都是错的
@@ -753,100 +731,46 @@ export const useRunStore = defineStore('run', () => {
     })
     if (problems.length) throw new Error(problems.join(' '))
 
-    // 1) 模板（节点参数）→ 2) 运行配置（导演旋钮）。顺序不可颠倒
-    const withTemplate = applyTemplateToApi(input.api, input.values)
-
-    // 2.5) 时间线：优先用 ComfyUI 解出来的那份（参考图路径是它落盘的）
-    let timeline = input.timeline
-    if (cfgEff.usePackImport && input.packBlob) {
-      const imported = await comfyImportPack(cfgEff.baseUrl, input.packBlob, input.packFilename || 'pack.zip')
-      if (imported.timeline && typeof imported.timeline === 'object') {
-        timeline = imported.timeline as Record<string, unknown>
-      } else if (imported.missing?.length) {
-        throw new Error(`pack 导入后缺素材：${imported.missing.join('、')}`)
-      }
+    // h3svc 只按 24 fps 出片；帧率不对先去改配置，别等对面 400
+    if (Number(cfgEff.frameRate) !== 24) {
+      throw new Error(
+        `h3svc 只按 24 fps 出片；当前帧率是 ${cfgEff.frameRate}。请把运行配置的帧率改成 24 再提交。`
+      )
     }
 
     /**
-     * 2.6) 「选择运行」：把勾选的段写进时间线。
+     * 「选择运行」：把勾选的段写进时间线，再写剧集身份。
      *
-     * 必须在 pack 导入**之后**：import_pack 会用它自己解出来的 timeline 覆盖
-     * 我们这份（并且把 runSelectEnabled 重置成 false），在导入前打标记等于白写。
-     * 也必须在 `frames` 之前/之后都不影响总量 —— 这里刻意放在算帧数之前，
-     * 但改的是选择开关而不是 segments，所以总帧数不变。
+     * h3svc 按 `scope` 分槽位表、按 `indices` 决定这次渲染哪几段。scope 必须
+     * 每跑都写 —— 不写就等于让这一集去读"全剧共用"的那张槽位表，那正是
+     * 「A 集读到 B 集一采二采」的成因。
      */
-    timeline = applyRunSelection(timeline, input.onlySegments ?? [])
+    let timeline = applyRunSelection(input.timeline, input.onlySegments ?? [])
     const onlySegments = Array.isArray(timeline.runSelection)
       ? (timeline.runSelection as number[])
       : []
-    const segmentTotal = timelineSegmentCount(timeline)
-
-    /**
-     * 2.65) 「二采直出」：时间线里的 `secondSample` 是**一次性触发块** ——
-     * 节点看到它就跳过一采，直接对已有缓存 latent 放大 + 重采样。
-     *
-     * 三档里只有 `direct` 需要它；另两档必须**显式清掉**：导入的包、绑定的
-     * 时间线都可能带着上一次留下的这一块，不清就等于每次都偷偷跳过一采。
-     */
-    const stage = secondStageOf(cfgEff)
-    timeline = applySecondSample(
-      timeline,
-      secondSampleFor(stage, onlySegments, segmentTotal)
-    )
-
-    /**
-     * 2.66) 剧集身份：节点按它给段缓存槽位表分文件。
-     *
-     * 只有 timeline_data 会到节点手里（运行时没有别的上下文），所以必须在这里
-     * 写进去；不写就等于让这一集去读"全剧共用"的那张槽位表 —— 那正是
-     * 「A 集读到 B 集一采二采」的成因。
-     */
     timeline = withEpisodeId(timeline, input.episodeId)
-
-    const frames = Number((timeline as Record<string, unknown>)?.totalFrames ?? 0) || 0
-    const runRes = applyRunConfigToApi(withTemplate.api, cfgEff, {
-      episodeName: input.episodeName,
-      timelineFrames: frames,
-      seedOverride: cfgEff.randomSeed ? randomSeed() : undefined
-    })
-
-    const nodeId = directorNodeId(runRes.api)
-    if (nodeId) {
-      const inputs = runRes.api[nodeId].inputs ?? (runRes.api[nodeId].inputs = {})
-      inputs.timeline_data = JSON.stringify(timeline)
-    }
+    const segmentTotal = timelineSegmentCount(timeline)
+    const seed = cfgEff.randomSeed ? randomSeed() : cfgEff.seed
 
     /**
-     * 2.65) 关掉采样实时预览。
+     * 素材包先落到 h3svc。
      *
-     * 那一路每步都要 TAE 解一张 x0 小图推给界面，而剧本台从来不看它 —— 从
-     * 这里提交的每一跑都在为一块没人看的画面付采样时间。写死成 false，只影响
-     * 这次提交（模板和 ComfyUI 里的界面状态都不动）。
+     * 必须无条件传：时间线里的参考图/关键帧只是文件名，本体不在对面磁盘上就
+     * 找不到。没传上去的素材由后端从请求体里剔掉（并记进 skipped），所以这里
+     * 只记落地数量，不因为个别文件失败就拦下整跑。
      */
-    const previewOff = disableDirectorLivePreview(runRes.api) > 0
-
-    /**
-     * 2.7) 建视频节点：原生 `CreateVideo` 拿到导演节点的 uint8 帧会整数溢出，
-     * 整片变成**负片**（段片段正常、合成完全对不上）。换成 H3 包自带的 U8 版
-     * 才能逐位一致；探测不到这个节点就保持原样，不让提交直接失败。
-     */
-    let submitApi: ApiWorkflow = runRes.api
-    let uint8Note = ''
-    if (await comfyHasNodeType(cfgEff.baseUrl, UINT8_CREATE_VIDEO)) {
-      const up = upgradeUint8CreateVideo(submitApi)
-      submitApi = up.api
-      if (up.upgraded) {
-        uint8Note = `建视频用 ${UINT8_CREATE_VIDEO}（原生 CreateVideo 会把 uint8 帧写成负片）`
-      }
+    let uploaded: string[] = []
+    if (input.packBlob) {
+      const staged = await runStagePack(cfgEff.baseUrl, input.packBlob)
+      uploaded = Array.isArray(staged.uploaded) ? staged.uploaded : []
     }
 
-    // 3) 清缓存（换 TE kernel / 量化之后必须清，否则旧条件继续命中）
+    // 「提交前清缓存」：只清 h3svc 的瞬态（宿主编码 latent / 临时文件），
+    // 产物、段与已存 latent 都是交付物，不能被顺手抹掉。
     if (cfgEff.clearCacheOnSubmit) {
       try {
-        await comfyClearCache(cfgEff.baseUrl, {
-          workflow_name: dirName,
-          clear_all: false
-        })
+        await runClearCache(cfgEff.baseUrl)
       } catch (err) {
         // 清缓存失败不该挡住出片：最坏是缓存没清，命中旧条目
         console.warn('清缓存失败', err)
@@ -854,51 +778,51 @@ export const useRunStore = defineStore('run', () => {
     }
 
     /**
-     * 4) 下单：交给后端。
+     * 下单：交给后端。
      *
-     * 不是"顺手绕一下"，是**必须**绕：ComfyUI 只把进度推给下单时的 client_id。
-     * 浏览器下单就只有浏览器听得见，页面一关这条任务再没人收（产物也永远取不回来）。
-     * 后端下单、后端听，任务表落在 run-jobs.json 里，关掉标签这一跑照样走完。
+     * 不是"顺手绕一下"，是**必须**绕：浏览器一关，进度和产物就没人收了。
+     * 后端下单、后端盯，任务表落在 run-jobs.json 里，关掉标签这一跑照样走完。
      */
-    const skipped = [...withTemplate.skipped, ...runRes.skipped]
+    const stage = secondStageOf(cfgEff)
     const noteLines = [
       `已提交 · 模板「${input.templateName}」· 配置「${cfg.name}」`,
-      `参数命中 ${withTemplate.applied + runRes.applied} 项，缓存目录 ${runRes.workflowName}`,
-      uint8Note,
-      previewOff ? '已关闭采样实时预览（它只给 ComfyUI 界面看，剧本台不消费）' : '',
+      `画布 ${cfgEff.width}×${cfgEff.height} · ${cfgEff.steps} 步 · 种子 ${seed} · 缓存目录 ${dirName}`,
+      uploaded.length ? `素材包已落到 h3svc：${uploaded.length} 个文件` : '',
+      stage === 'off' ? '只跑一采' : stage === 'pair' ? '一采 + 二采' : '二采直出（跳过一采）',
       onlySegments.length
         ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
-        : '',
-      skipped.length ? `${skipped.length} 个参数没找到落点：${skipped.slice(0, 6).join('、')}` : ''
+        : `全部 ${segmentTotal} 段`
     ].filter(Boolean)
 
     const job = await runSubmitJob({
       baseUrl: cfgEff.baseUrl,
-      prompt: submitApi,
+      timeline,
+      config: cfgEff as unknown as Record<string, unknown>,
+      uploaded,
+      seed,
       episodeId: input.episodeId,
       episodeName: input.episodeName,
       templateName: input.templateName,
       configName: cfgEff.name,
-      workflowName: runRes.workflowName,
-      directorNodeId: nodeId ?? '',
+      workflowName: dirName,
+      // h3svc 没有导演节点：占位串只用来标记"这条任务走的是原生链路"
+      directorNodeId: 'h3svc',
       onlySegments,
       segmentTotal,
-      applied: withTemplate.applied + runRes.applied,
-      skipped,
       logs: noteLines
     })
     /**
-     * 4.5) **生成即绑定**。
+     * **生成即绑定**。
      *
-     * 提交成功这一刻，"这一集的产物落在哪"已经确定了：地址、目录、节点、那份
-     * 时间线全在手上。顺手记下来，从此预览/导出都不需要用户再选一次目录；
+     * 提交成功这一刻，"这一集的产物落在哪"已经确定了：地址、目录、那份时间线
+     * 全在手上。顺手记下来，从此预览/导出都不需要用户再选一次目录；
      * 用户给剧集改名也不影响（目录名钉在这条记录里）。
      */
-    if (input.episodeId && nodeId) {
+    if (input.episodeId) {
       cacheBind.autoBind(input.episodeId, {
         baseUrl: cfgEff.baseUrl,
-        workflowName: runRes.workflowName,
-        nodeId,
+        workflowName: dirName,
+        nodeId: 'h3svc',
         promptId: job.promptId,
         segmentTotal,
         timeline
@@ -906,7 +830,6 @@ export const useRunStore = defineStore('run', () => {
     }
     // 先本地插一条让界面立刻有反应；下一次轮询会被后端同 id 的那条顶掉
     jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
-    lastSeenStatus.set(job.id, job.status)
     startWatch()
     return job
   }
@@ -916,11 +839,12 @@ export const useRunStore = defineStore('run', () => {
    *
    * 为什么要有这条路（而不是永远走 submit）：产物页看到的是缓存，缓存可能比
    * 本地段活得更久 —— 段被清空/重排之后，本地已经编不出当时那份导演包了。
-   * 这时候唯一可靠的输入是 history 里那份 prompt 原文（模型/步数/种子/参考图
-   * 路径/时间线全在里面），拿它改「选择运行」再提交，才是真的"就重跑这段"。
+   * 这时候唯一可靠的输入是后端记下的那份 series 请求体（模型/步数/种子/素材
+   * 路径/段提示词全在里面），拿它改「选择运行」再提交，才是真的"就重跑这段"。
    *
-   * 不做配置校验，也不套模板：这份 prompt 已经是当时提交的成品，再套一遍
-   * 等于拿今天的配置去改历史的参数，跑出来的东西和缓存对不上。
+   * 不做配置校验，也不重新翻时间线：这份请求体已经是当时提交的成品，再翻一遍
+   * 等于拿今天的配置去改历史的参数，跑出来的东西和缓存对不上。改动全部交给
+   * 后端 `h3svc.patch_series` 去做。
    */
   async function resubmit(
     source: RunJob,
@@ -928,184 +852,86 @@ export const useRunStore = defineStore('run', () => {
       onlySegments?: number[]
       secondOnly?: boolean
       /**
-       * 这一次要改的导演节点输入（seed / steps / cfg / pipeline_cards…）。
-       *
-       * 交付页想在"沿用配方"时也能调参数 —— 但绝不能拿今天的整份配置去覆盖
-       * 历史的 prompt（模型、参考图、时间线都会跟着变）。所以只允许点名改几个键，
-       * 其余一律照旧。
+       * 这一次点名要改的参数（seed / steps / cfg / 卡 / 切分…）。
+       * 口径同 `pipelinePromptInputs`，落不到请求体上的键由后端静默忽略。
        */
       inputs?: Record<string, unknown>
       /**
-       * 二采那一套（阶段 + 放大分辨率 + 两个 sigmas）。
-       *
-       * 这几样**不在导演节点上**：分辨率在放大节点、sigmas 在 ManualSigmas，
-       * 所以走不了 `inputs`（那个只会写导演节点的、且只写本来就有的键）。
-       * 传整份配置进来，由本函数按图去改对应节点。
+       * 二采整档（阶段 + 种子 + 采样器 + 两个 sigmas + 放大规格）。
+       * 它比 `inputs` / `secondOnly` 更权威 —— 后端按它一次性写全。
        */
       secondPass?: RunConfig
     } = {}
   ): Promise<RunJob> {
-    const api = await comfyPromptApi(source.baseUrl, source.promptId)
-    if (!api) {
+    const recipe = await runRecipe(source.id)
+    if (!recipe || !recipe.params) {
       throw new Error(
-        'ComfyUI 的 history 里已经没有这次提交的原始请求了（重启或被清理过），没法沿用它的配方。' +
+        '这次提交的配方已经不在了（任务被清理过 / 后端重启过），没法沿用。' +
           '请到「运行」用当前段重新提交一次。'
       )
     }
-    const nodeId =
-      source.directorNodeId || directorNodeId(api as unknown as ApiWorkflow) || ''
-    if (!nodeId) throw new Error('这份提交里没有导演节点，不能按段重跑')
-    let patched = patchPromptTimeline(api, nodeId, opts.onlySegments ?? [])
-    // 「二采只出」是节点上的一个开关，不是时间线字段：沿用配方时也得能改它
-    if (opts.secondOnly !== undefined) {
-      patched = patchPromptInputs(patched, nodeId, { second_only: opts.secondOnly })
-    }
-    // 参数只写"这份 prompt 里本来就有"的键：旧版本节点可能没有某个输入，
-    // 凭空加一个等于给节点塞未知字段，行为未定义。
-    let appliedParams: Record<string, unknown> = {}
-    if (opts.inputs) {
-      const exist = (patched[nodeId] as { inputs?: Record<string, unknown> }).inputs ?? {}
-      const safe: Record<string, unknown> = {}
-      for (const [k, v] of Object.entries(opts.inputs)) {
-        if (k in exist && v !== undefined) safe[k] = v
-      }
-      if (Object.keys(safe).length) {
-        patched = patchPromptInputs(patched, nodeId, safe)
-        appliedParams = safe
-      }
-    }
-    const inputs = (patched[nodeId] as { inputs?: Record<string, unknown> }).inputs ?? {}
-    // 老 prompt 的时间线里没有剧集 id —— 补上，否则沿用配方重跑会把产物写进
-    // 「全剧共用」那张槽位表，下一集探测时又会读到这一集的段。
-    const tl = withEpisodeId(
-      JSON.parse(String(inputs.timeline_data ?? '{}')) as Record<string, unknown>,
-      source.episodeId
-    )
-    if (source.episodeId) {
-      patched = patchPromptInputs(patched, nodeId, { timeline_data: JSON.stringify(tl) })
-    }
-    const onlySegments = Array.isArray(tl.runSelection) ? (tl.runSelection as number[]) : []
-    const segmentTotal = timelineSegmentCount(tl)
+    const params = recipe.params
+    const patch: Record<string, unknown> = {}
+    if (opts.onlySegments) patch.onlySegments = opts.onlySegments
+    if (opts.secondOnly !== undefined) patch.secondOnly = opts.secondOnly
+    if (opts.inputs && Object.keys(opts.inputs).length) patch.inputs = opts.inputs
+    if (opts.secondPass) patch.secondPass = opts.secondPass
 
-    /**
-     * 二采：沿用配方时同样要能选三档、改分辨率、改 sigmas。
-     *
-     * 顺序有讲究 —— 先把 `second_only`（导演节点）写掉，再改放大节点与
-     * ManualSigmas，最后把 `secondSample` 打进时间线（它会被写回 timeline_data）。
-     */
-    if (opts.secondPass) {
-      const sp = opts.secondPass
-      const stage = secondStageOf(sp)
-      const graph = patched as unknown as Record<
-        string,
-        { class_type?: string; inputs?: Record<string, unknown> }
-      >
-      if (opts.secondOnly === undefined) {
-        patched = patchPromptInputs(patched, nodeId, { second_only: stage === 'pair' })
-      }
-      if (stage !== 'off') {
-        applyUpscaleToApi(
-          graph,
-          {
-            mode: sp.secondUpscaleMode,
-            megapixels: sp.secondMegapixels,
-            p: sp.secondPTier,
-            scale: sp.secondScale,
-            width: sp.secondWidth,
-            height: sp.secondHeight,
-            align: sp.secondAlign
-          },
-          nodeId
-        )
-      }
-      applySigmasText(graph, nodeId, 'sigmas', sp.sigmas)
-      applySigmasText(graph, nodeId, 'second_sigmas', sp.secondSigmas)
-      const nextTl = applySecondSample(tl, secondSampleFor(stage, onlySegments, segmentTotal))
-      patched = patchPromptInputs(patched, nodeId, { timeline_data: JSON.stringify(nextTl) })
-    }
-
-    /**
-     * 沿用配方也要写回**这一集自己的目录**。
-     *
-     * 源 prompt 里的 workflow_name 是那次提交的目录，本来通常就等于绑定目录；
-     * 但用户手动改绑过的话就不一样了 —— 这时候还按源 prompt 写，等于把缓存
-     * 灌进另一个目录，回来又说"这些段没成片"。
-     */
     const cacheBind = useCacheBindStore()
     await cacheBind.load()
     const bound = source.episodeId ? cacheBind.forEpisode(source.episodeId) : null
-    const dirName = bound?.workflowName
-      ? bound.workflowName
-      : String(inputs.workflow_name ?? '')
-    if (bound?.workflowName && inputs.workflow_name !== bound.workflowName) {
-      patched = patchPromptInputs(patched, nodeId, { workflow_name: bound.workflowName })
-    }
+    const dirName = bound?.workflowName || source.workflowName || ''
 
-    // 同一处负片修复：老 prompt 里写的是原生 `CreateVideo`，沿用配方重跑
-    // 会再产出一条负片。这里按节点是否存在再换一次（幂等）。
-    if (await comfyHasNodeType(source.baseUrl, UINT8_CREATE_VIDEO)) {
-      patched = upgradeUint8CreateVideo(patched as unknown as ApiWorkflow)
-        .api as unknown as Record<string, unknown>
-    }
-
-    // 沿用配方 = 把上次那份 prompt 整份再提交一次，里面还带着
-    // ``liveTaePreview: true``。跟新起一跑同一条规矩：剧本台不看预览，关掉。
-    const previewOff = disableDirectorLivePreview(patched as unknown as ApiWorkflow) > 0
+    const segments = params.segments
+    const segmentTotal = Array.isArray(segments) ? segments.length : (source.segmentTotal ?? 0)
+    const picks = (opts.onlySegments?.length ? opts.onlySegments : (source.onlySegments ?? []))
+      .filter(
+        (n, i, arr) =>
+          Number.isInteger(n) && n >= 0 && n < segmentTotal && arr.indexOf(n) === i
+      )
+      .sort((a, b) => a - b)
 
     const job = await runSubmitJob({
-      baseUrl: source.baseUrl,
-      prompt: patched,
+      baseUrl: recipe.baseUrl || source.baseUrl,
+      body: params,
+      patch,
       episodeId: source.episodeId,
       episodeName: source.episodeName,
       templateName: source.templateName,
       configName: source.configName,
       workflowName: dirName,
-      directorNodeId: nodeId,
-      onlySegments,
+      directorNodeId: 'h3svc',
+      onlySegments: picks,
       segmentTotal,
+      timelineHash: source.timelineHash,
       logs: [
         `沿用 ${source.promptId.slice(0, 8)} 的配方重跑`,
-        onlySegments.length
-          ? `只跑选中的 ${onlySegments.length}/${segmentTotal} 段（其余段的缓存不动）`
+        picks.length
+          ? `只跑选中的 ${picks.length}/${segmentTotal} 段（其余段的缓存不动）`
           : `全部 ${segmentTotal} 段`,
-        previewOff ? '已关闭采样实时预览' : '',
-        Object.keys(appliedParams).length
-          ? `本次改参数：${Object.entries(appliedParams)
+        opts.secondPass ? `二采档位：${secondStageOf(opts.secondPass)}` : '',
+        opts.inputs && Object.keys(opts.inputs).length
+          ? `本次改参数：${Object.entries(opts.inputs)
+              .filter(([, v]) => v !== undefined)
               .map(([k, v]) => `${k}=${String(v)}`)
               .join(' · ')}`
           : ''
       ].filter(Boolean)
     })
-    // 重跑同样是一次生成：目录/时间线可能比上次更准（例如段被改过），跟着更新
-    if (source.episodeId) {
+    // 重跑同样是一次生成：任务号换成新的，目录/时间线沿用这条集已有的绑定
+    if (source.episodeId && bound?.timeline) {
       cacheBind.autoBind(source.episodeId, {
-        baseUrl: source.baseUrl,
+        baseUrl: recipe.baseUrl || source.baseUrl,
         workflowName: dirName,
-        nodeId,
+        nodeId: bound.nodeId || 'h3svc',
         promptId: job.promptId,
         segmentTotal,
-        timeline: tl
+        timeline: bound.timeline
       })
     }
     jobs.value = [job, ...jobs.value.filter((j) => j.id !== job.id)]
-    lastSeenStatus.set(job.id, job.status)
     startWatch()
     return job
-  }
-
-  /**
-   * 只读：取某次提交里导演节点的 inputs。
-   *
-   * 产物页要拿它把「二采只出」开关初始化成**那次提交真实的值** —— 沿用配方
-   * 却把开关盖成今天配置里的值，等于悄悄改了这次重跑的口径。
-   */
-  async function sourceInputs(source: RunJob): Promise<Record<string, unknown>> {
-    const api = await comfyPromptApi(source.baseUrl, source.promptId)
-    if (!api) return {}
-    const nodeId =
-      source.directorNodeId || directorNodeId(api as unknown as ApiWorkflow) || ''
-    const inputs = (api[nodeId] as { inputs?: Record<string, unknown> } | undefined)?.inputs
-    return inputs ?? {}
   }
 
   async function interrupt(jobId: string) {
@@ -1114,7 +940,7 @@ export const useRunStore = defineStore('run', () => {
   }
 
   async function refresh(jobId: string) {
-    // 让后端去拉 history：它连着的正是那条任务，产物也是它收的
+    // 让后端去问 h3svc：它连着的正是那条任务，产物也是它收的
     const job = await runJobAction(jobId, 'refresh')
     jobs.value = jobs.value.map((j) => (j.id === job.id ? job : j))
     void pollJobs()
@@ -1125,10 +951,9 @@ export const useRunStore = defineStore('run', () => {
     void runClearFinished()
   }
 
-  /** 从列表里去掉一条（不碰 ComfyUI，队列里该跑还跑） */
+  /** 从列表里去掉一条（不碰 h3svc，队列里该跑还跑） */
   async function forget(jobId: string) {
     jobs.value = jobs.value.filter((j) => j.id !== jobId)
-    lastSeenStatus.delete(jobId)
     await runForgetJob(jobId)
   }
 
@@ -1147,7 +972,7 @@ export const useRunStore = defineStore('run', () => {
     stats,
     visibleCards,
     probing,
-    // 服务清单（一台 ComfyUI = 一条队列）
+    // 服务清单（一台 h3svc = 一条队列）
     servers,
     usableServers,
     targetServerId,
@@ -1184,7 +1009,6 @@ export const useRunStore = defineStore('run', () => {
     probe,
     submit,
     resubmit,
-    sourceInputs,
     interrupt,
     refresh,
     forget,

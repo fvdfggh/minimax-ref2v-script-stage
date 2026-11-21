@@ -281,18 +281,18 @@ function clampClass(source: string): string {
 }
 
 .sf-lead {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--label);
 }
 
 .sf-count {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
 .sf-state {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 
@@ -313,14 +313,14 @@ function clampClass(source: string): string {
   min-width: 0;
   max-width: 340px;
   overflow: hidden;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--warn-ink);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .sf-sync {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--err-ink);
 }
 
@@ -338,7 +338,7 @@ function clampClass(source: string): string {
   background: var(--panel);
   color: var(--label);
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 500;
   line-height: 18px;
   cursor: pointer;
@@ -365,7 +365,7 @@ function clampClass(source: string): string {
   display: flex;
   gap: 8px;
   margin: 6px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.65;
 }
 
@@ -409,7 +409,7 @@ function clampClass(source: string): string {
 
 .fld-hint {
   margin-bottom: 2px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--err-ink);
   opacity: 0.9;
@@ -431,7 +431,7 @@ function clampClass(source: string): string {
   margin: 8px 0 2px;
   padding-top: 8px;
   border-top: 1px dashed var(--line);
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 

@@ -23,15 +23,27 @@ export type JobStatus =
 export interface RunProgress {
   value: number
   max: number
+  /** h3svc 报的阶段键（loading / first_pass / second_pass / decode / join / done） */
+  stage: string
+  /** 当前阶段内的百分比（0–100）；总进度是各阶段分摊后的 value */
+  stagePercent: number
   /** 第几段 / 共几段 */
   segment: number
   segmentTotal: number
+  /** 已完成几段 */
+  segmentsDone: number
+  /** 还剩几段 */
+  remainingSegments: number
+  /** 当前段采样：第几步 / 共几步 */
+  step: number
+  stepTotal: number
   /** 时间线里的段 id（seg03） */
   timelineSegment: string
   phase: string
   phaseLabel: string
   framesLabel: string
-  remainingSegments: number
+  /** 阶段自己带的一句话（缺省为空） */
+  message: string
   /** 最后一次收到进度事件的时间。用来判断"是卡住了还是只是没上报" */
   updatedAt: number
 }
@@ -43,12 +55,18 @@ export interface LogLine {
 }
 
 export interface RunOutput {
-  kind: 'image' | 'video'
+  kind: 'image' | 'video' | 'audio'
   filename: string
   subfolder: string
   type: string
   url: string
-  nodeId: string
+  /** h3svc 侧的相对取片路径（后端转发用） */
+  h3_path?: string
+  bytes?: number
+  /** 这一份成片覆盖哪些段（0 起）。空 = 整条时间线 */
+  segments?: number[]
+  /** 原生任务没有节点号；老产物（ComfyUI 时期）才有 */
+  nodeId?: string
 }
 
 export interface RunJob {
@@ -80,6 +98,13 @@ export interface RunJob {
   onlySegments?: number[]
   /** 时间线里一共几段（部分运行时显示 "2/4 段" 用） */
   segmentTotal?: number
+  /**
+   * 时间线内容指纹（后端 `h3svc.timeline_hash`）。
+   * 产物台账按它认「同一版时间线」；老任务没有这个字段，按集 + 段数兜底。
+   */
+  timelineHash?: string
+  /** 这一跑实际走的二采档（由翻译后的请求体反推，比配置开关可信） */
+  secondStage?: 'off' | 'pair' | 'direct'
   /** 后端最后一次收到这条任务相关消息的时间 */
   lastEventAt: number
   /**
@@ -112,13 +137,19 @@ export function emptyProgress(): RunProgress {
   return {
     value: 0,
     max: 0,
+    stage: '',
+    stagePercent: 0,
     segment: 0,
     segmentTotal: 0,
+    segmentsDone: 0,
+    remainingSegments: 0,
+    step: 0,
+    stepTotal: 0,
     timelineSegment: '',
     phase: '',
     phaseLabel: '',
     framesLabel: '',
-    remainingSegments: 0,
+    message: '',
     updatedAt: 0
   }
 }

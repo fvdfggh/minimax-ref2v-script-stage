@@ -162,6 +162,7 @@ const removeTip = computed(() => {
 }
 .sbc:hover {
   border-color: var(--accent-line);
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.1);
   transform: translateY(-1px);
 }
 .sbc.is-selected {
@@ -181,7 +182,7 @@ const removeTip = computed(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1;
   color: #fff;
   background: rgba(0, 0, 0, 0.32);
@@ -218,11 +219,12 @@ const removeTip = computed(() => {
 .sbc-n,
 .sbc-p {
   position: absolute;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 6px;
-  font-size: 10.5px;
-  line-height: 15px;
-  background: rgba(0, 0, 0, 0.55);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 18px;
+  background: rgba(0, 0, 0, 0.58);
   color: #fff;
 }
 .sbc-type {
@@ -249,7 +251,7 @@ const removeTip = computed(() => {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 13px;
+  font-size: var(--fs-lg);
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
@@ -258,18 +260,18 @@ const removeTip = computed(() => {
 }
 .sbc-talk {
   flex: none;
-  padding: 0 4px;
+  padding: 0 5px;
   border-radius: 4px;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 15px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 17px;
 }
 .sbc-desc {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   line-height: 1.55;
-  color: var(--muted);
+  color: var(--text-2);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   line-clamp: 2;
@@ -278,7 +280,7 @@ const removeTip = computed(() => {
   min-height: 34px;
 }
 .sbc-desc.empty {
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .sbc-meta {
   display: flex;
@@ -287,19 +289,20 @@ const removeTip = computed(() => {
   margin-top: 1px;
 }
 .sbc-tag {
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: 4px;
   background: var(--panel-3);
-  font-size: 10.5px;
-  line-height: 16px;
-  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--label);
 }
 .sbc-tag.is-text {
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .sbc-tag.is-dim {
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .sbc-tag.is-warn {
   background: var(--warn-soft, var(--panel-3));
@@ -315,14 +318,16 @@ const removeTip = computed(() => {
 .sbc-del {
   margin-left: auto;
   flex: none;
-  padding: 0 6px;
-  font-size: 10.5px;
-  line-height: 17px;
-  color: var(--muted);
-  background: var(--panel);
-  border: 1px solid var(--line);
+  padding: 1px 9px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px solid var(--click-line);
   border-radius: 5px;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .sbc-del:hover {
   color: var(--warn-ink);
@@ -331,12 +336,12 @@ const removeTip = computed(() => {
 }
 .sbc-del-tip {
   max-width: 240px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.7;
 }
 .sbc-del-sub {
   margin-top: 3px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--muted);
 }

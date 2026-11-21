@@ -243,21 +243,23 @@ export interface TemplateEvidence {
 
 /** 本地试次：自己跑出来的结论，与 evidence 严格分家 */
 /**
- * 产物出处：这一段片当初在 ComfyUI 哪个缓存槽里。
+ * 产物出处：这一段片当初是哪次 h3svc 任务出的。
  *
  * **它不是产物本身。** 试次要的是剧本台自己那份文件（`video`），这里只记
  * 「从哪儿收来的」，供后端幂等判断与以后回头找原件。不存拼好的 URL ——
- * base 会变（换机器、换端口、走隧道），存坐标才能重拼。
+ * base 会变（换机器、换端口、走隧道），存任务坐标才能重拼。
  *
- * 模板一镜一段，所以 index 恒为 0；留着这个字段是因为它决定缓存槽编号，
- * 将来模板允许拆成两镜时不用改结构。
+ * 模板一镜一段，所以 index 恒为 0；留着这个字段是因为将来模板允许拆成
+ * 两镜时不用改结构。
  */
 export interface TemplateClip {
   baseUrl: string
-  nodeId: string
-  workflowName: string
+  /** runwatch 任务 id：收片时后端靠它在任务表里定位这一跑 */
+  jobId: string
+  /** h3svc 任务 id：任务表被清档后仍能按它取片 */
+  h3JobId: string
   index: number
-  /** 模板不属于任何一集 ⇒ 空串：节点按「全剧共用」那张槽位表取 */
+  /** 模板不属于任何一集 ⇒ 空串：产物按任务归属，不落到某一集 */
   episodeId: string
 }
 
@@ -279,7 +281,7 @@ export interface TemplateTrial {
    */
   video?: string
   /**
-   * 产物出处（不是产物）：怎么从 ComfyUI 把这一段收回来。
+   * 产物出处（不是产物）：怎么从 h3svc 把这一段收回来。
    * 留档成功后仍然保留，供「重收一遍」和排查用。
    */
   clip?: TemplateClip
@@ -304,6 +306,25 @@ export interface TemplateTrial {
   note: string
   at: number
 }
+
+/**
+ * 试次归因词表。
+ *
+ * 人工判定与 AI 判片共用这一份：各写一套的话，AI 选出来的故障点会有人工
+ * 界面上根本没有的选项，判完还得再翻译一遍。
+ */
+export const TRIAL_FAULTS = [
+  '没动',
+  '方向错',
+  '幅度过火',
+  '中途变卦',
+  '人崩',
+  '多人粘连',
+  '手穿模',
+  '背景漂移'
+] as const
+
+export type TrialFault = (typeof TRIAL_FAULTS)[number]
 
 export interface ShotTemplate {
   id: string
@@ -331,30 +352,33 @@ export interface ShotTemplate {
   camera: { move: DirectorCameraMove; fov: number }
 
   /**
-   * 拼好的六段式全文 —— **给人看的那一份**（中文底稿）。
+   * 提示词 —— **只有这一镜真正要人改的一段**（中文底稿）。
    *
-   * 手改后 locked=true，结构再变也不覆盖。
+   * 模板不接导演台，界面不再摊开整份六段式全文：主体定义、参考图、声音段
+   * 都是系统按测试条件固定拼的，人只写「这一镜怎么演、怎么拍」。所以这里
+   * 存的是 `detailed_description` 的正文（见 `composeBrief`），手改后
+   * locked=true，结构再变也不覆盖；提交时它会被放回六段式的同一位置。
    *
    * 英文那份是**拼出来的**（见 domain/shotTemplateEn）：段名、句式、N/A 这些
    * 常量段落直接取英文常量，只有用户自己写的那几句需要译。所以这里存的是
-   * 词条级译文（`lineEn` / `frameEn`）而不是整篇译文 —— 换人数档、换班子、
-   * 改机位都不会让它们过期，也就不会平白多出一次「待译」。
+   * 词条级译文（`lineEn` / `frameEn` / `briefEn`）而不是整篇译文 —— 换人数档、
+   * 换班子、改机位都不会让它们过期，也就不会平白多出一次「待译」。
    *
-   * `en` 保留为整份缓存（展示 / 导出 / 提交都读它），由拼装刷新，不再手改。
-   * `lineFrom` / `frameFrom` 是译那一刻中文的指纹：中文一改，旧译文作废。
+   * `lineFrom` / `frameFrom` / `briefFrom` 是译那一刻中文的指纹：中文一改，
+   * 旧译文作废。
    */
   prompt: {
     text: string
     locked: boolean
-    /** 整份英文缓存，由拼装写入 */
-    en?: string
-    enFrom?: string
-    /** 镜头那一句的英文 —— 模板唯一必须译的部分 */
+    /** 镜头那一句的英文 —— 提示词模板必须译的部分 */
     lineEn?: string
     lineFrom?: string
     /** 画面描述被手改过时的英文；默认那几档直接拼，不走这里 */
     frameEn?: string
     frameFrom?: string
+    /** 手改过的那一段（`prompt.text`）的英文；白模与提示词模板共用 */
+    briefEn?: string
+    briefFrom?: string
   }
 
   status: TemplateStatus
@@ -696,6 +720,94 @@ function subjectLine(
   return `<Subject ${index + 1}> is ${member.name}, ${member.look}, ${member.wear}${voice}${lock} (S${index + 1})`
 }
 
+/**
+ * 这一镜的可编辑正文 —— 界面上唯一摊开给人改的一段。
+ *
+ * 模板不接导演台，所以不再把 subject_definitions / summary / retention /
+ * 声音段整份摊在界面上：那些段落由测试条件固定拼装，人改了反而对不上。
+ * 真正该人写的是「谁在哪、做什么、机位怎么走」，也就是六段式里
+ * `detailed_description` 的正文；手改后就把它放回原位（见 composePrompt）。
+ */
+export function composeBrief(tpl: ShotTemplate, cast: TemplateCastMember[] = CAST_SEED): string {
+  return tpl.kind === 'prompt' ? briefPrompt(tpl) : briefWhite(tpl)
+}
+
+/** 提示词模板：那句话是本体，画面描述是它的测试条件投影 */
+function briefPrompt(tpl: ShotTemplate): string {
+  return [
+    `镜头：${tpl.line.trim() || '（还没写指令）'}`,
+    `画面：${(tpl.frame || defaultFrame(tpl.cast, tpl.stage.group?.n)).trim()}`
+  ].join('\n')
+}
+
+export interface WhiteBriefParts {
+  /** 站位、动作与连续性：落到这一拍的「画面描述」 */
+  stage: string
+  /** 机位运动：落到这一拍的「镜头描述」 */
+  camera: string
+}
+
+/**
+ * 白模模板：槽位是唯一事实，这段是它的文字投影。
+ *
+ * 只写**这一镜怎么演、怎么拍**，不写这一条测试的条件：
+ *   - 主体用 `<Subject N>`，不写班子里的名字 —— 换项目、换人照样成立；
+ *   - 背景人群不写人数 —— 人数是白模预演的测试条件，不是模板的方向；
+ *   - 机位只写运动本身，不写时长 / 画幅 / 视角 —— 那三项由工作流参数与
+ *     时长折帧决定，写进正文只会和实际出片打架。
+ * 这样这段可以直接搬到任何环境、任何角色上使用。
+ *
+ * `labelOf` 让调用方把模板的槽位 1..k 对到**本拍**的主体：
+ * 返回字符串就替换掉 `<Subject N>`，返回 null 就连这一行一起删掉
+ * （本拍没有这么多主体，留着就是一句指向空气的话）。
+ */
+export function whiteBriefParts(
+  tpl: ShotTemplate,
+  labelOf?: (index: number) => string | null
+): WhiteBriefParts {
+  const seeds = seedsOf(tpl)
+  const named = seeds.filter((s) => s.role !== 'extra')
+  const group = tpl.cast === 'many' ? tpl.stage.group : null
+  const label = (index: number) => (labelOf ? labelOf(index) : `<Subject ${index + 1}>`)
+  const stage: string[] = []
+
+  named.forEach((seed, index) => {
+    const who = label(index)
+    if (who == null) return
+    const phrase = MOTION_PHRASE[seed.motion] ?? motionLabel(seed.motion)
+    stage.push(
+      `${who} 站在${positionLabel(seed.x, seed.z)}，朝向${seed.faceDeg === 0 ? '镜头' : seed.faceDeg > 0 ? '画面右侧' : '画面左侧'}，${phrase}。`
+    )
+  })
+  const first = named.length ? label(0) : null
+  if (group && first) {
+    stage.push(`背景人群在${first}身后横向散布，只做缓慢走动与等待，不抢主体、不看镜头。`)
+  }
+  if (stage.length) {
+    stage.push('面朝方向与站位在整镜内保持连续，人物不瞬移、不穿过彼此。')
+  }
+
+  const cam = cameraTemplate(tpl.camera.move)
+  return {
+    stage: stage.join('\n'),
+    camera: `摄影机：${cam.label}，${cam.description}；一镜到底，中途不切镜、不重置机位。`
+  }
+}
+
+/** 卡片上给人看的那一份：站位在前、机位在后，和剧本台的字段顺序一致 */
+function briefWhite(tpl: ShotTemplate): string {
+  const { stage, camera } = whiteBriefParts(tpl)
+  return [stage, camera].filter(Boolean).join('\n')
+}
+
+/** 旧库里的 `prompt.text` 存的是整份六段式：升级时只留下可编辑的那一段 */
+export function briefFromComposed(text: string): string {
+  const hit = text.match(
+    /detailed_description:\s*([\s\S]*?)(?:\n\s*overall_soundscape:|\n\s*non_diegetic_music:|$)/
+  )
+  return (hit ? hit[1] : text).trim()
+}
+
 export function composePrompt(tpl: ShotTemplate, cast: TemplateCastMember[] = CAST_SEED): string {
   return tpl.kind === 'prompt' ? composePromptTemplate(tpl, cast) : composePromptWhite(tpl, cast)
 }
@@ -733,22 +845,9 @@ function composePromptWhite(tpl: ShotTemplate, cast: TemplateCastMember[]): stri
     )
   })
 
-  lines.push('', 'detailed_description:')
-  named.forEach((seed, index) => {
-    const member = castMemberOf(cast, seed.profileId)
-    const phrase = MOTION_PHRASE[seed.motion] ?? motionLabel(seed.motion)
-    lines.push(
-      `<Subject ${index + 1}>（${member.name}）站在${positionLabel(seed.x, seed.z)}，朝向${seed.faceDeg === 0 ? '镜头' : seed.faceDeg > 0 ? '画面右侧' : '画面左侧'}，${phrase}。`
-    )
-  })
-  if (group) {
-    lines.push(`背景人群约 ${group.n} 人在<Subject 1>身后横向散布，只做缓慢走动与等待，不抢主体、不看镜头。`)
-  }
-  const cam = cameraTemplate(tpl.camera.move)
-  lines.push(
-    `摄影机：${cam.label}，${cam.description}；${tpl.stage.durationSec.toFixed(1)} 秒一镜到底，${tpl.stage.ratio} 画幅，${Math.round(tpl.camera.fov)}° 垂直视角。`
-  )
-  lines.push('面朝方向与站位在整镜内保持连续，人物不瞬移、不穿过彼此。')
+  // 人改过就用他写的那段；没改过就按槽位现拼（两份说的是同一件事）
+  const brief = tpl.prompt.locked && tpl.prompt.text.trim() ? tpl.prompt.text.trim() : briefWhite(tpl)
+  lines.push('', 'detailed_description:', ...brief.split('\n'))
 
   lines.push('', 'overall_soundscape:', 'N/A', '', 'non_diegetic_music:', 'N/A')
   const refSection = castReferenceSection(pictures, cast)
@@ -793,9 +892,9 @@ function composePromptTemplate(tpl: ShotTemplate, cast: TemplateCastMember[]): s
     )
   })
 
-  lines.push('', 'detailed_description:')
-  lines.push(`镜头：${tpl.line.trim() || '（还没写指令）'}`)
-  lines.push(`画面：${(tpl.frame || defaultFrame(tpl.cast)).trim()}`)
+  // 与白模同一条：手改过就用他写的那段，没改过就按指令 + 画面描述现拼
+  const brief = tpl.prompt.locked && tpl.prompt.text.trim() ? tpl.prompt.text.trim() : briefPrompt(tpl)
+  lines.push('', 'detailed_description:', ...brief.split('\n'))
 
   lines.push('', 'overall_soundscape:', 'N/A', '', 'non_diegetic_music:', 'N/A')
   const refSection = castReferenceSection(pictures, cast)
@@ -804,7 +903,7 @@ function composePromptTemplate(tpl: ShotTemplate, cast: TemplateCastMember[]): s
 }
 
 export function promptOf(tpl: ShotTemplate, cast: TemplateCastMember[] = CAST_SEED): string {
-  return tpl.prompt.locked ? tpl.prompt.text : composePrompt(tpl, cast)
+  return tpl.prompt.locked ? tpl.prompt.text : composeBrief(tpl, cast)
 }
 
 /* ------------------------------------------------------------------ *
@@ -843,7 +942,16 @@ export type PromptEnState = 'ok' | 'missing' | 'stale'
  * 各占多大。这不是模板的一部分（模板要跨项目复用），是测试条件的投影。
  * ------------------------------------------------------------------ */
 
-export function defaultFrame(cast: TemplateCastKind): string {
+/**
+ * 多人档的默认人数。
+ *
+ * 站位、白模人群、中英文画面描述都从 `stage.group.n` 取数 —— 这三处以前
+ * 各写各的（结构默认 6、画面文案 8），用户看到的是「背景约 8 人」，
+ * 白模里却只站 6 个。缺省值只留这一处。
+ */
+export const MANY_DEFAULT_N = 6
+
+export function defaultFrame(cast: TemplateCastKind, groupN = MANY_DEFAULT_N): string {
   if (cast === 1) return '<Subject 1> 位于画面中央，中景，占画幅约三分之一，背景干净、没有其他人。'
   if (cast === 2)
     return '<Subject 1> 在画面中央偏左，<Subject 2> 在其右侧约一步；两人同框中景，都不遮挡对方的脸。'
@@ -852,7 +960,7 @@ export function defaultFrame(cast: TemplateCastKind): string {
   if (cast === 4)
     return '四人在画面内横向排开，<Subject 4> 站在最右侧半步靠后；中全景，彼此不重叠。'
   if (cast === 'many')
-    return '两位主体在前景，背景约 8 人横向散布、疏密不匀；全景，人群不遮挡主体。'
+    return `两位主体在前景，背景约 ${groupN} 人横向散布、疏密不匀；全景，人群不遮挡主体。`
   // 五档都在上面覆盖了；留一句兜底只为类型完整，实际走不到
   return '<Subject 1> 位于画面中央，中景，占画幅约三分之一，背景干净、没有其他人。'
 }
@@ -863,12 +971,12 @@ export function defaultFrame(cast: TemplateCastKind): string {
  * 文案就跟着换；用户手改过就留着，别把他的话覆盖掉。
  */
 export function recastTemplate(tpl: ShotTemplate, cast: TemplateCastKind): void {
-  const previousDefault = defaultFrame(tpl.cast)
+  const previousDefault = defaultFrame(tpl.cast, tpl.stage.group?.n)
   tpl.cast = cast
   tpl.stage.slots = defaultSlots(cast)
-  tpl.stage.group = cast === 'many' ? (tpl.stage.group ?? { n: 6, spread: 1.8 }) : undefined
+  tpl.stage.group = cast === 'many' ? (tpl.stage.group ?? { n: MANY_DEFAULT_N, spread: 1.8 }) : undefined
   if (!tpl.frame.trim() || tpl.frame.trim() === previousDefault.trim()) {
-    tpl.frame = defaultFrame(cast)
+    tpl.frame = defaultFrame(cast, tpl.stage.group?.n)
   }
 }
 
@@ -966,7 +1074,7 @@ export function emptyTemplate(kind: TemplateKind = 'white', cast: TemplateCastKi
       ratio: '16:9',
       durationSec: 4,
       slots: defaultSlots(cast),
-      group: cast === 'many' ? { n: 6, spread: 1.8 } : undefined
+      group: cast === 'many' ? { n: MANY_DEFAULT_N, spread: 1.8 } : undefined
     },
     camera: { move: 'static', fov: 40 },
     prompt: { text: '', locked: false },
@@ -1190,7 +1298,7 @@ export function seedWhiteTemplates(): ShotTemplate[] {
       createdAt: now - (WHITE_SEED_SPECS.length - index) * 3600_000,
       updatedAt: now - (WHITE_SEED_SPECS.length - index) * 3600_000
     }
-    tpl.prompt.text = composePrompt(tpl)
+    tpl.prompt.text = composeBrief(tpl)
     return tpl
   })
 }
@@ -1306,7 +1414,7 @@ function toPromptTemplate(
       ratio: '16:9',
       durationSec: 4,
       slots: defaultSlots(cast),
-      group: cast === 'many' ? { n: 6, spread: 1.8 } : undefined
+      group: cast === 'many' ? { n: MANY_DEFAULT_N, spread: 1.8 } : undefined
     },
     camera: { move: CAT_TO_MOVE[src.c] ?? 'static', fov: 40 },
     prompt: { text: '', locked: false },
@@ -1343,7 +1451,7 @@ export function importActionTemplates(): ShotTemplate[] {
 export function seedPromptTemplates(): ShotTemplate[] {
   const list = [...importCameraTemplates(), ...importActionTemplates()]
   list.forEach((tpl) => {
-    tpl.prompt.text = composePrompt(tpl)
+    tpl.prompt.text = composeBrief(tpl)
   })
   return list
 }

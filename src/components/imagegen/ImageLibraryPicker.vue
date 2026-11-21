@@ -231,7 +231,7 @@ function confirm() {
   font-weight: 600;
 }
 .lp-sub {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .lp-toolbar {
   display: flex;
@@ -246,18 +246,27 @@ function confirm() {
   gap: 4px;
 }
 .lp-tab {
-  border: 1px solid transparent;
-  background: var(--panel-2);
-  color: var(--muted);
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
   border-radius: 6px;
-  padding: 3px 8px;
-  font-size: 11.5px;
+  padding: 3px 9px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 18px;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.lp-tab:hover {
+  background: var(--click-bg-hover);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
 }
 .lp-tab.on {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
 }
 .lp-tab-n {
   margin-left: 4px;
@@ -266,7 +275,7 @@ function confirm() {
 }
 .lp-note {
   margin-left: auto;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .lp-body {
   max-height: 60vh;
@@ -287,7 +296,7 @@ function confirm() {
   font-weight: 600;
 }
 .lp-group-head .muted {
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .lp-grid {
   display: grid;
@@ -297,15 +306,17 @@ function confirm() {
 .lp-tile {
   position: relative;
   padding: 0 0 3px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--click-line);
   border-radius: 8px;
   background: var(--panel);
   overflow: hidden;
   cursor: pointer;
   text-align: left;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 .lp-tile:hover {
   border-color: var(--accent);
+  background: var(--click-bg);
 }
 .lp-tile.on {
   border-color: var(--accent);
@@ -321,11 +332,16 @@ function confirm() {
 .lp-tile-name {
   display: block;
   padding: 2px 5px 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: var(--text-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.lp-tile.on .lp-tile-name {
+  color: var(--accent-ink);
+  font-weight: 600;
 }
 .lp-tile-hint {
   position: absolute;
@@ -333,7 +349,7 @@ function confirm() {
   top: 4px;
   padding: 0 4px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   color: #fff;
   background: rgb(0 0 0 / 52%);
@@ -344,14 +360,14 @@ function confirm() {
   top: 4px;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: #fff;
   background: var(--accent);
 }
 .lp-empty-filter {
   padding: 24px 4px;
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 .lp-foot {
   display: flex;
@@ -360,6 +376,6 @@ function confirm() {
   gap: 12px;
 }
 .lp-foot-note {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 </style>

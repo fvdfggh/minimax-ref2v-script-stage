@@ -54,16 +54,9 @@ function active(path: string): boolean {
     <router-link to="/templates" class="tt-item" :class="{ on: active('/templates') }">
       镜头模板
     </router-link>
-    <!--
-      角色预演台：独立于模板 tab。台上只有角色、没有场景 —— 摆站位、套机位、
-      抽干净的参考白模帧。它不属于"库"，所以不塞进 /templates 的页内视图。
-    -->
-    <router-link to="/previs" class="tt-item" :class="{ on: active('/previs') }">
-      角色预演
-    </router-link>
     <router-link to="/studio" class="tt-item" :class="{ on: active('/studio') }">
       运行台
-      <span v-if="comfyRunning" class="tt-live" :title="`ComfyUI 在跑 ${comfyRunning} 条`">
+      <span v-if="comfyRunning" class="tt-live" :title="`h3svc 在跑 ${comfyRunning} 条`">
         视频 {{ comfyRunning }}
       </span>
       <span v-if="hubRunning" class="tt-live tt-live-hub" :title="`聚合模型在跑 ${hubRunning} 条`">
@@ -84,29 +77,33 @@ function active(path: string): boolean {
 .tt-item {
   display: flex;
   align-items: center;
-  padding: 0 13px;
-  font-size: 13.5px;
-  color: var(--muted);
+  padding: 0 14px;
+  font-size: var(--fs-lg);
+  font-weight: 500;
+  color: var(--text-2);
   text-decoration: none;
   border-bottom: 2px solid transparent;
-  transition: color 0.12s, border-color 0.12s;
+  transition: color 0.12s, border-color 0.12s, background 0.12s;
   /* 工作台头部塞了 7 个阶段 tab，窄窗口会把这几个词折成两行 */
   white-space: nowrap;
 }
 .tt-item:hover {
   color: var(--text);
+  background: var(--click-bg);
 }
 .tt-item.on {
-  color: var(--text);
-  font-weight: 500;
+  color: var(--accent-ink);
+  font-weight: 600;
   border-bottom-color: var(--accent);
+  background: transparent;
 }
 /* 在跑的数量：不抢下划线的位置，挂在文字右上角一点 */
 .tt-live {
-  margin-left: 4px;
-  padding: 0 5px;
-  font-size: 10.5px;
-  line-height: 15px;
+  margin-left: 5px;
+  padding: 0 6px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  line-height: 16px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-ink);

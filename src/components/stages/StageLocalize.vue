@@ -641,7 +641,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
           :options="GLOSSARY_BATCH_OPTIONS"
           @update:value="setGlossaryBatch"
         />
-        <span class="muted" style="font-size: 12px; white-space: nowrap">{{ glossaryBatches }} 批</span>
+        <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">{{ glossaryBatches }} 批</span>
         <n-button
           size="small"
           type="primary"
@@ -746,7 +746,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
           </div>
 
           <div id="lo-g-ents">
-            <div class="muted row" style="font-size: 12px; margin-bottom: 6px; gap: 0; align-items: center">
+            <div class="muted row" style="font-size: var(--fs-base); margin-bottom: 6px; gap: 0; align-items: center">
               实体名 / 音色 / 外观
               <InfoTip
                 size="sm"
@@ -830,7 +830,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
           </div>
 
           <div id="lo-g-beats">
-            <div class="muted row" style="font-size: 12px; margin-bottom: 6px; gap: 0; align-items: center">
+            <div class="muted row" style="font-size: var(--fs-base); margin-bottom: 6px; gap: 0; align-items: center">
               片段标题 / 运镜 / 画面
               <InfoTip size="sm" :width="280" text="这些会直接进 detailed_description 的镜头行。" />
             </div>
@@ -924,7 +924,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
             <n-tag v-else size="small" :bordered="false">还没有中文底稿</n-tag>
           </div>
           <div class="row" style="gap: 8px">
-            <span class="muted" style="font-size: 12px">已选 {{ pickedSegCount }} 段</span>
+            <span class="muted" style="font-size: var(--fs-base)">已选 {{ pickedSegCount }} 段</span>
             <n-button size="tiny" :disabled="!segTodo.length" @click="pickSegTodo">选待翻</n-button>
             <n-button size="tiny" :disabled="!pickedSegCount" @click="clearSegPicks">清空</n-button>
             <n-button
@@ -959,7 +959,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
             <n-button v-if="subjectDefPending" size="tiny" quaternary type="warning" @click="jumpToEntities">
               还有 {{ subjectDefPending }} 个主体缺英文 →
             </n-button>
-            <span v-else class="muted" style="font-size: 12px">词条齐了</span>
+            <span v-else class="muted" style="font-size: var(--fs-base)">词条齐了</span>
           </div>
 
           <div
@@ -983,7 +983,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
                 <span class="lo-zh lo-zh-strong" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
                   {{ s.title }}
                 </span>
-                <span class="muted" style="font-size: 11.5px; white-space: nowrap">
+                <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">
                   {{ s.v.narrativeBeats.length }} 拍 · {{ s.v.frames }} 帧
                 </span>
               </div>
@@ -1096,7 +1096,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
   border-radius: 6px;
   background: var(--panel-2);
   border: 1px solid var(--line);
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .lo-mode.is-final {
@@ -1151,10 +1151,10 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
   padding: 0 2px;
 }
 .lo-pickbar .muted {
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 .lo-picked {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--accent);
   background: rgba(47, 111, 237, 0.09);
   border-radius: 4px;
@@ -1271,7 +1271,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
   border-radius: 5px;
   background: var(--panel);
   border: 1px solid var(--line);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -1281,7 +1281,7 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
   align-items: center;
   gap: 8px;
   padding: 10px 2px 4px;
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 
 

@@ -306,7 +306,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
   letter-spacing: 0.4px;
   color: var(--text-2);
@@ -320,13 +320,14 @@ onMounted(() => {
 }
 .st-link {
   margin-left: auto;
-  padding: 0 7px;
-  border: 1px solid var(--line);
+  padding: 0 8px;
+  border: 1px solid var(--click-line);
   border-radius: var(--r-pill);
-  background: var(--panel-2);
-  color: var(--accent-ink);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font-size: var(--fs-xs);
-  line-height: 19px;
+  font-weight: 600;
+  line-height: 20px;
   cursor: pointer;
 }
 .st-link:hover {
@@ -399,7 +400,7 @@ onMounted(() => {
   border-radius: var(--r-xs);
   background: var(--panel-3);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
 }
 
 /* ---------- 目录浏览 ---------- */
@@ -441,8 +442,8 @@ onMounted(() => {
   min-width: 0;
 }
 .st-dir:hover {
-  background: var(--panel);
-  border-color: var(--line);
+  background: var(--click-bg);
+  border-color: var(--click-line);
 }
 .st-dir-n {
   min-width: 0;
@@ -454,7 +455,7 @@ onMounted(() => {
 }
 .st-dir-p {
   flex: 0 0 auto;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-2);
 }
 .st-empty {

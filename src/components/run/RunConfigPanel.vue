@@ -9,30 +9,16 @@
  * 表单项多，但都是同一个 `patch(key, value)`：配置项是扁平的，逐个写方法不现实。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import {
-  NAlert,
-  NButton,
-  NInput,
-  NInputNumber,
-  NModal,
-  NSelect,
-  NSwitch,
-  NTag,
-  useMessage
-} from 'naive-ui'
+import { NAlert, NButton, NInput, NModal, NSelect, useMessage } from 'naive-ui'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
-import { useDirectorStore } from '@/stores/director'
 import InfoTip from '@/components/common/InfoTip.vue'
 import RunParamForm from '@/components/run/RunParamForm.vue'
-import { comfyGpus, type GpuInfo, type GpuSnapshot } from '@/core/comfy'
-import { OWNED_DIRECTOR_KEYS } from '@/domain/director'
-import type { DirectorInputSpec } from '@/domain/director'
+import { runGpus, type RunGpuInfo, type RunGpuSnapshot } from '@/core/backend'
 import {
   CARD_OFF,
   applyRunConfigToApi,
   defaultRunConfig,
-  directorNodeId,
   formatCardList,
   parseCardList,
   validateRunConfig,
@@ -49,10 +35,7 @@ const renameTo = ref('')
 
 /**
  * 采样 / 画布 / 二采三块拆去了 `RunParamForm`（模板试拍台也用它，改一处两边都变）。
- * 这里的折叠只剩「导演台其余参数」—— 那二十多个旋钮才是真的多数跑不动。
  */
-const directorOpen = ref(false)
-
 /** 左栏搜索 —— 十几条同名配置时唯一的定位手段 */
 const cfgKeyword = ref('')
 
@@ -79,12 +62,7 @@ const cfg = computed(() => run.active)
 /** 模板里导入的 API 基线：任务类型选项和自检都依赖它 */
 const api = computed(() => workflow.active?.api ?? null)
 
-const hasDirector = computed(() => !!directorNodeId(api.value))
-const hasUpscale = computed(() =>
-  Object.values(api.value ?? {}).some((n) => n?.class_type === 'MiniMaxH3LatentUpscaleModelOpt')
-)
-
-/* 任务类型的候选与二采档位都在 `RunParamForm` 里算；这里只留自检要用的两个判断 */
+/* 任务类型的候选与二采档位都在 `RunParamForm` 里算 */
 
 function set(key: keyof RunConfig, value: unknown) {
   if (!cfg.value) return
@@ -102,7 +80,6 @@ const effectiveBase = computed(() => resolveConfigBase(cfg.value, run.servers))
 onMounted(() => {
   if (cfg.value) void run.probe(effectiveBase.value)
   void loadGpus()
-  if (effectiveBase.value) void director.loadSpec(effectiveBase.value, directorClassType.value)
 })
 
 watch(
@@ -114,9 +91,8 @@ watch(
 
 watch(
   () => effectiveBase.value,
-  (url) => {
+  () => {
     void loadGpus()
-    if (url) void director.loadSpec(url, directorClassType.value)
   }
 )
 
@@ -172,12 +148,17 @@ function resetConfig() {
 /* ------------------------------ 自检 ------------------------------ */
 
 const problems = computed(() => {
-  if (!cfg.value) return []
+  if (!cfg.value || !api.value) return []
+  /*
+   * 原生链路自检：h3svc 没有 ComfyUI 的 API 工作流 / 导演节点 / 放大节点，
+   * 拿那三样拦会每跑必拦。选卡 / 步数 / 画布这些真参数照样校验。
+   */
   return validateRunConfig(cfg.value, {
-    hasApi: !!api.value,
-    hasDirector: hasDirector.value,
-    hasUpscaleNode: hasUpscale.value,
-    visibleCards: comfyVisible.value ?? undefined
+    native: true,
+    hasApi: false,
+    hasDirector: false,
+    hasUpscaleNode: false,
+    visibleCards: h3Visible.value ?? undefined
   })
 })
 
@@ -200,13 +181,13 @@ function runDry() {
 
 /**
  * 选卡的真相有三个来源，优先级从高到低：
- *   1. ComfyUI 的 /object_info —— 节点此刻真实的枚举（可见卡的全部子集）
- *   2. 本机 nvidia-smi —— ComfyUI 没起时至少知道机器上插了几张
+ *   1. h3svc 的 /v1/health —— 服务此刻真看得见几张（`--cuda-device` 的副本数）
+ *   2. 本机 nvidia-smi —— 服务没起时至少知道机器上插了几张
  *   3. 硬编码兜底
- * 关键是**不能写死 0,1**：节点侧是 combinations 全枚举，4 张卡就有 15 种组合，
- * 前端把选项钉死成几个预设等于把用户能选的卡数锁死。
+ * 关键是**不能写死 0,1**：服务可以按任意子集起副本，前端把选项钉死成几个
+ * 预设等于把用户能选的卡数锁死。
  */
-const gpuSnap = ref<GpuSnapshot | null>(null)
+const gpuSnap = ref<RunGpuSnapshot | null>(null)
 const gpuLoading = ref(false)
 const gpuError = ref('')
 
@@ -214,7 +195,7 @@ async function loadGpus() {
   gpuLoading.value = true
   gpuError.value = ''
   try {
-    gpuSnap.value = await comfyGpus(effectiveBase.value)
+    gpuSnap.value = await runGpus(effectiveBase.value)
   } catch (err) {
     gpuError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -223,31 +204,31 @@ async function loadGpus() {
 }
 
 /** 本机插着的物理卡（名称/显存） */
-const machineGpus = computed<GpuInfo[]>(() => gpuSnap.value?.gpus ?? [])
+const machineGpus = computed<RunGpuInfo[]>(() => gpuSnap.value?.gpus ?? [])
 
-/** ComfyUI 能看见几张卡；连不上时为 null（此时不校验，别误报） */
-const comfyVisible = computed<number | null>(() => {
-  const c = gpuSnap.value?.comfy
-  if (!c?.online || !c.visible) return null
-  return c.visible
+/** h3svc 能看见几张卡；连不上时为 null（此时不校验，别误报） */
+const h3Visible = computed<number | null>(() => {
+  const v = gpuSnap.value?.h3
+  if (!v?.online || !v.visible) return null
+  return v.visible
 })
 
 /** 当前勾选的卡（'关闭' → 空数组） */
 const selectedCards = computed<number[]>(() => parseCardList(cfg.value?.cards ?? ''))
 
-/** 物理上存在、但 ComfyUI 这会儿看不见的卡 → 勾不了，并说明为什么 */
+/** 物理上存在、但 h3svc 这会儿看不见的卡 → 勾不了，并说明为什么 */
 const cardDisabled = computed<Set<number>>(() => {
-  const vis = comfyVisible.value
+  const vis = h3Visible.value
   const set = new Set<number>()
   if (vis == null) return set
   for (const g of machineGpus.value) if (g.index >= vis) set.add(g.index)
   return set
 })
 
-/** 复选框的行：本机卡为准；本机读不到就用 ComfyUI 报的设备补位 */
-const cardRows = computed<GpuInfo[]>(() => {
+/** 复选框的行：本机卡为准；本机读不到就用 h3svc 报的设备补位 */
+const cardRows = computed<RunGpuInfo[]>(() => {
   if (machineGpus.value.length) return machineGpus.value
-  return (gpuSnap.value?.comfy?.devices ?? []).map((d) => ({
+  return (gpuSnap.value?.h3?.devices ?? []).map((d) => ({
     index: d.index,
     name: d.name,
     memoryTotal: Math.round((d.vramTotal ?? 0) / 1024 ** 2),
@@ -268,7 +249,7 @@ function pickOnly(index: number) {
 }
 
 function pickAllVisible() {
-  const n = comfyVisible.value ?? machineGpus.value.length
+  const n = h3Visible.value ?? machineGpus.value.length
   set('cards', formatCardList(Array.from({ length: n }, (_, i) => i)))
 }
 
@@ -307,7 +288,7 @@ function onCardSelect(vals: string[] | null) {
   set('cards', formatCardList(parseCardList(vals ?? [])))
 }
 
-/** 照抄到剪贴板的重启命令 —— 选卡要生效必须让 ComfyUI 看见这些卡 */
+/** 照抄到剪贴板的重启命令 —— 选卡要生效必须让 h3svc 看见这些卡 */
 const restartCommand = computed(() => {
   const n = Math.max(...selectedCards.value, machineGpus.value.length - 1) + 1
   const all = n > 0 ? Array.from({ length: n }, (_, i) => i).join(',') : '0'
@@ -330,60 +311,10 @@ async function copyRestart() {
 const cardHint = [
   '任意张数都可选：1 张 = 单卡原样不切分；2 张及以上 = 按块静态切分 + 段间波前（2×T10 实测约 1.6×）。',
   '候选是从节点当前枚举实时取的，不是写死的几个预设。',
-  '必须让 ComfyUI 用上面的参数启动，卡才对它可见；否则选了不可见的卡会直接报错（不会悄悄降级）。',
+  '必须让 h3svc 用上面的参数启动，卡才对它可见；否则选了不可见的卡会直接报错（不会悄悄降级）。',
   '切分覆盖留 auto 即可。'
 ].join('\n\n')
 
-/* ------------------------------ 导演台其余参数 ------------------------------ */
-
-/**
- * 导演台 38 个输入里，剧本台没提成一等公民字段的那些。
- *
- * 以前这些在剧本台上根本看不见，用户只能切回 ComfyUI 改 ——
- * 表现就是"导演台有这个、剧本台没有"，看着像漏功能。
- */
-const director = useDirectorStore()
-
-/** 当前工作流里导演节点用的 class_type（有两个历史名字，指名取更准） */
-const directorClassType = computed(() => {
-  const id = directorNodeId(api.value)
-  const t = id ? api.value?.[id]?.class_type : undefined
-  return typeof t === 'string' ? t : ''
-})
-
-/** 排除一等公民字段，剩下的才是"其余参数" */
-const extraKnobs = computed(() => director.knobs.filter((s) => !OWNED_DIRECTOR_KEYS.has(s.name)))
-
-const extraFilter = ref('')
-const extraShown = computed(() => {
-  const q = extraFilter.value.trim().toLowerCase()
-  if (!q) return extraKnobs.value
-  return extraKnobs.value.filter(
-    (s) => s.name.toLowerCase().includes(q) || (s.tooltip ?? '').toLowerCase().includes(q)
-  )
-})
-
-function extraValue(spec: DirectorInputSpec): unknown {
-  const cur = cfg.value?.extras?.[spec.name]
-  return cur === undefined ? spec.default : cur
-}
-
-function setExtra(name: string, value: unknown) {
-  if (!cfg.value) return
-  set('extras', { ...(cfg.value.extras ?? {}), [name]: value })
-}
-
-function clearExtra(name: string) {
-  if (!cfg.value) return
-  const next = { ...(cfg.value.extras ?? {}) }
-  delete next[name]
-  set('extras', next)
-}
-
-/** 这个值是不是用户动过（动过的显示"已改"，方便和节点默认区分） */
-function isOverridden(spec: DirectorInputSpec): boolean {
-  return cfg.value?.extras?.[spec.name] !== undefined
-}
 </script>
 
 <template>
@@ -443,7 +374,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
           这三块原来是这里手写的，模板页想调参数只能切回运行台 ——
           抽成组件后两处改的是同一份配置，不会各存一套。
 
-          「ComfyUI 连接」「缓存分集」「提交方式」在顶栏的设置抽屉（SettingsDrawer）：
+          「h3svc 连接」「缓存分集」在顶栏的设置抽屉（SettingsDrawer）：
           配一次就不动的东西摆第一屏只会把常用项挤下去。
         -->
         <RunParamForm :config="cfg" :api="api" :sections="['sample', 'canvas', 'second']" />
@@ -452,19 +383,19 @@ function isOverridden(spec: DirectorInputSpec): boolean {
         <section class="panel">
           <div class="panel-head">
             <span>多卡流水线</span>
-            <span class="muted" style="font-size: 12px">pipeline_cards / pipeline_split</span>
+            <span class="muted" style="font-size: var(--fs-base)">pipeline_cards / pipeline_split</span>
           </div>
           <div class="panel-body form">
-            <!-- 选卡：任意张数、任意组合 —— 候选直接取自节点此刻的枚举 -->
+            <!-- 选卡：任意张数、任意组合 —— 可见范围以 h3svc 的副本为准 -->
             <div class="f">
               <div class="row-between" style="margin-bottom: 6px">
                 <span class="f-label">选卡（想选几张选几张）</span>
-                <span class="muted" style="font-size: 12px">
+                <span class="muted" style="font-size: var(--fs-base)">
                   <template v-if="gpuLoading">读取中…</template>
-                  <template v-else-if="comfyVisible != null">
-                    ComfyUI 可见 {{ comfyVisible }} 张 · 本机 {{ machineGpus.length }} 张
+                  <template v-else-if="h3Visible != null">
+                    h3svc 可见 {{ h3Visible }} 张 · 本机 {{ machineGpus.length }} 张
                   </template>
-                  <template v-else-if="machineGpus.length">本机 {{ machineGpus.length }} 张（ComfyUI 未连上）</template>
+                  <template v-else-if="machineGpus.length">本机 {{ machineGpus.length }} 张（h3svc 未连上）</template>
                   <template v-else>读不到显卡</template>
                 </span>
               </div>
@@ -480,7 +411,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
                   :disabled="cardDisabled.has(g.index)"
                   :title="
                     cardDisabled.has(g.index)
-                      ? `卡 ${g.index} 对 ComfyUI 不可见 —— 启动时加 ${restartCommand} 才能选`
+                      ? `卡 ${g.index} 对 h3svc 不可见 —— 启动时加 ${restartCommand} 才能选`
                       : `点选卡 ${g.index}；双击=只用这一张`
                   "
                   @click="toggleCard(g.index, !selectedCards.includes(g.index))"
@@ -502,7 +433,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
               <div class="row" style="gap: 6px; margin: 6px 0 8px; flex-wrap: wrap">
                 <n-button size="tiny" tertiary @click="set('cards', CARD_OFF)">关闭</n-button>
                 <n-button size="tiny" tertiary @click="pickAllVisible()">
-                  全选可见卡{{ comfyVisible != null ? `（${comfyVisible} 张）` : '' }}
+                  全选可见卡{{ h3Visible != null ? `（${h3Visible} 张）` : '' }}
                 </n-button>
                 <n-button size="tiny" quaternary @click="loadGpus()">重新读取</n-button>
               </div>
@@ -542,123 +473,13 @@ function isOverridden(spec: DirectorInputSpec): boolean {
               <InfoTip
                 :width="400"
                 :text="
-                  '改完重启 ComfyUI，再点「重新读取」—— 卡不可见时选了会直接报错，不降级。\n\n' + cardHint
+                  '改完用新参数重启 h3svc，再点「重新读取」—— 卡不可见时选了会直接报错，不降级。\n\n' + cardHint
                 "
               />
             </div>
           </div>
         </section>
 
-
-        <!-- 导演台其余参数（高级，默认折叠） -->
-        <section class="panel">
-          <div class="fold-head adv" :class="{ open: directorOpen }" @click="directorOpen = !directorOpen">
-            <div class="row" style="gap: 8px; min-width: 0">
-              <span class="fold-caret" :class="{ open: directorOpen }">▶</span>
-              <span>导演台其余参数</span>
-              <span class="adv-tag">高级</span>
-            </div>
-            <span class="disclosure-tail">
-              <span class="fold-summary">
-                <template v-if="director.specLoading">读取中…</template>
-                <template v-else-if="director.knobs.length">
-                  {{ extraKnobs.length }} 项（共 {{ director.knobs.length }} 项）
-                </template>
-                <template v-else-if="director.specError">{{ director.specError }}</template>
-              </span>
-              <span class="disclosure-hint">{{ directorOpen ? '收起' : '展开' }}</span>
-            </span>
-          </div>
-          <div v-if="directorOpen" class="panel-body form">
-            <div v-if="extraKnobs.length" class="f" style="grid-column: 1 / -1">
-              <n-input
-                v-model:value="extraFilter"
-                size="small"
-                placeholder="搜参数名或说明"
-                clearable
-              />
-            </div>
-
-            <div
-              v-if="!director.knobs.length && !director.specLoading && !director.specError"
-              class="muted"
-              style="grid-column: 1 / -1; font-size: 12px"
-            >
-              连上 ComfyUI 后列出导演台全部参数
-              <InfoTip size="sm" :width="280" text="枚举是实时取的，不是写死的。" />
-            </div>
-
-            <template v-for="spec in extraShown" :key="spec.name">
-              <!-- 布尔 -->
-              <label v-if="spec.type === 'BOOLEAN'" class="f f-switch">
-                <span class="f-label" :title="spec.tooltip">
-                  {{ spec.name }}
-                  <n-tag v-if="isOverridden(spec)" size="tiny" :bordered="false" type="info">已改</n-tag>
-                </span>
-                <n-switch
-                  :value="!!extraValue(spec)"
-                  @update:value="(v: boolean) => setExtra(spec.name, v)"
-                />
-              </label>
-
-              <!-- 枚举 -->
-              <label v-else-if="spec.type === 'COMBO'" class="f">
-                <span class="f-label" :title="spec.tooltip">
-                  {{ spec.name }}
-                  <n-tag v-if="isOverridden(spec)" size="tiny" :bordered="false" type="info">已改</n-tag>
-                </span>
-                <n-select
-                  :value="String(extraValue(spec) ?? '')"
-                  :options="(spec.options ?? []).map((o) => ({ label: o, value: o }))"
-                  size="small"
-                  filterable
-                  clearable
-                  @update:value="(v: string | null) => (v == null ? clearExtra(spec.name) : setExtra(spec.name, v))"
-                />
-              </label>
-
-              <!-- 数字 -->
-              <label v-else-if="spec.type === 'INT' || spec.type === 'FLOAT'" class="f">
-                <span class="f-label" :title="spec.tooltip">
-                  {{ spec.name }}
-                  <n-tag v-if="isOverridden(spec)" size="tiny" :bordered="false" type="info">已改</n-tag>
-                </span>
-                <n-input-number
-                  :value="Number(extraValue(spec) ?? 0)"
-                  size="small"
-                  :min="spec.min"
-                  :max="spec.max"
-                  :step="spec.type === 'INT' ? Math.max(1, Math.round(spec.step ?? 1)) : (spec.step ?? 0.01)"
-                  @update:value="(v: number | null) => (v == null ? clearExtra(spec.name) : setExtra(spec.name, v))"
-                />
-              </label>
-
-              <!-- 文本 -->
-              <label v-else class="f" style="grid-column: 1 / -1">
-                <span class="f-label" :title="spec.tooltip">
-                  {{ spec.name }}
-                  <n-tag v-if="isOverridden(spec)" size="tiny" :bordered="false" type="info">已改</n-tag>
-                </span>
-                <n-input
-                  :value="String(extraValue(spec) ?? '')"
-                  size="small"
-                  :type="spec.multiline ? 'textarea' : 'text'"
-                  :rows="spec.multiline ? 3 : undefined"
-                  :placeholder="spec.multiline ? '（多行）' : ''"
-                  @update:value="(v: string) => (v === '' ? clearExtra(spec.name) : setExtra(spec.name, v))"
-                />
-              </label>
-            </template>
-
-            <div v-if="extraKnobs.length" class="f-hint" style="display: flex; align-items: center; gap: 4px">
-              其余导演台参数
-              <InfoTip
-                :width="420"
-                text="这些是导演台上没有被提成一等公民字段的输入，改了会随运行配置一起存、一起提交（和 ComfyUI 里改这个是同一个键）。带「已改」的是你动过的；清空即回到节点默认值。&#10;连线口（model / vae / clip / sigmas…）不在这里 —— 它们是图上的线，要在工作流里接。"
-              />
-            </div>
-          </div>
-        </section>
 
         <!-- 自检 -->
         <n-alert
@@ -686,7 +507,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
               ，{{ dry.skipped.length }} 个在当前工作流里找不到落点</template
             >。
           </div>
-          <div v-if="dry.skipped.length" class="muted mono" style="font-size: 11.5px; margin-top: 4px">
+          <div v-if="dry.skipped.length" class="muted mono" style="font-size: var(--fs-base); margin-top: 4px">
             {{ dry.skipped.join('、') }}
           </div>
         </n-alert>
@@ -723,7 +544,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
   flex: 0 0 auto;
   padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--muted);
   background: var(--hover);
@@ -734,7 +555,7 @@ function isOverridden(spec: DirectorInputSpec): boolean {
   flex: 0 0 auto;
   padding: 10px 12px;
   border-top: 1px solid var(--line);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.6;
 }
@@ -791,13 +612,13 @@ function isOverridden(spec: DirectorInputSpec): boolean {
 }
 .card-chip-meta {
   opacity: 0.65;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .cmd {
   background: rgba(127, 127, 127, 0.14);
   border-radius: 4px;
   padding: 2px 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   overflow-wrap: anywhere;
 }
 .f-switch {
@@ -809,12 +630,12 @@ function isOverridden(spec: DirectorInputSpec): boolean {
   padding: 6px 10px;
 }
 .f-label {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .f-hint {
   grid-column: 1 / -1;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.7;
 }

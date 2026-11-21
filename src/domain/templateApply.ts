@@ -1,8 +1,12 @@
 /**
  * 镜头模板的**作用方式**：一条模板有三种用法，落到三个互不相同的地方。
  *
- *   prompt（提示词）—— 写一句话进镜头 / 画面描述。
+ *   prompt（提示词）—— 把模板的**文字**写进镜头 / 画面描述。
  *                      不产生素材、不占槽、不进时间轴，改完立刻能看见。
+ *                      提示词模板带一句正文，落一栏；白模模板的正文是按槽位
+ *                      现拼的，站位落画面描述、机位落镜头描述，并把 `<Subject N>`
+ *                      换成这一拍真正绑定的主体名字 —— 编号是全片重排的，
+ *                      写死编号过两天就指到别人身上。
  *   video（参考视频）—— 把这条模板的**影像**搬进本段的参考视频槽（`refVideos`）。
  *                      `actAs: 'reference'` 决定它**不占**这一段时间轴：包里
  *                      `anchored = false`，强度再高也不钉帧。
@@ -25,9 +29,10 @@
  *
  * 纯函数，不碰 store：弹窗只读它决定按钮能不能点，剧本台只读它决定落地什么。
  */
-import { isZh, type Lang } from './lang'
-import type { ShotTemplate, TemplateTrial } from './shotTemplate'
-import type { ApplyMode, BeatTemplateUse, ID } from './types'
+import { isZh, entityName, type Lang } from './lang'
+import { entityIdsOf } from './beats'
+import { whiteBriefParts, type ShotTemplate, type TemplateTrial } from './shotTemplate'
+import { isVoiceOnly, type ApplyMode, type Beat, type BeatTemplateUse, type Entity, type ID } from './types'
 
 export const APPLY_MODES: ApplyMode[] = ['prompt', 'video', 'white']
 
@@ -47,7 +52,8 @@ export const APPLY_ACTION: Record<ApplyMode, string> = {
 
 /** 顶栏选中某种方式后，右侧那一行解释 */
 export const APPLY_HINT: Record<ApplyMode, string> = {
-  prompt: '把这句指令写进镜头 / 画面描述，不产生素材、不占参考槽；模板改了这里不会跟着变',
+  prompt:
+    '把模板的文字写进这一拍：提示词模板落一句指令；白模模板把站位写进画面描述、机位写进镜头描述，并按本拍绑定的主体换掉 <Subject N>；不产生素材、不占参考槽，模板改了这里不会跟着变',
   video:
     '把这条模板的影像放进本段参考视频：提示词模板用试拍成片、白模模板用预演录像；只借动作与运镜，不占时间轴、不抢帧位',
   white: '把试次的白模首 / 中 / 尾帧放进本段参考图：每张占一个 <Picture N>，正文同步点名'
@@ -152,13 +158,10 @@ export function trialOfApply(t: ShotTemplate, mode: ApplyMode): TemplateTrial | 
 /** 某种方式现在能不能用；不能用时给出"卡在哪一步" */
 export function applyGateOf(t: ShotTemplate, mode: ApplyMode): ApplyGate {
   if (mode === 'prompt') {
+    // 白模模板的正文是按槽位现拼的，`line` 本来就是空的：槽位在就有话可写
+    if (t.kind === 'white') return OK
     if (!t.line.trim()) {
-      return {
-        ok: false,
-        reason: t.kind === 'white'
-          ? '白模模板没有可以填进描述的一句话：它的站位和机位是坐标，硬折算成文字等于替模型编物理'
-          : '这条还没有正文：去「镜头模板」台补一句再来选用'
-      }
+      return { ok: false, reason: '这条还没有正文：去「镜头模板」台补一句再来选用' }
     }
     return OK
   }
@@ -200,6 +203,48 @@ export function applyGateOf(t: ShotTemplate, mode: ApplyMode): ApplyGate {
 /** 这种方式的产物是不是**独立于模板**的副本（参考类落地后不再跟着模板变） */
 export function isCopyMode(mode: ApplyMode): boolean {
   return mode !== 'prompt'
+}
+
+/**
+ * 本拍真正在画面里、能被"站位"的主体，按镜头主次排：
+ * 说话人 → 聚焦主体 → 其余绑定主体。
+ *
+ * 跳过只有声音的（旁白不在画面里）和场景（环境不是一个人）。
+ * 去重：说话人通常也在 `entities` 里，不去重会让模板的第二个槽位落回他身上。
+ */
+export function beatSubjectsForTemplate(
+  beat: Beat,
+  entityById: Map<ID, Entity>,
+  lang: Lang
+): string[] {
+  const seen = new Set<ID>()
+  const names: string[] = []
+  const add = (id: ID | null | undefined) => {
+    if (!id || seen.has(id)) return
+    const e = entityById.get(id)
+    if (!e || isVoiceOnly(e) || e.type === 'scene') return
+    seen.add(id)
+    names.push(entityName(e, lang))
+  }
+  if (beat.kind === 'dialogue') add(beat.speakerId)
+  add(beat.focusEntityId)
+  for (const id of entityIdsOf(beat)) add(id)
+  return names
+}
+
+/**
+ * 把白模模板的通用正文落到具体这一拍：
+ * 槽位 1..k 依次对到本拍的主体，多的主体不编、少的主体不补。
+ *
+ * 落的是**名字**不是 `<Subject N>`：编号由 `computeNumbering` 全片统一分配，
+ * 切段、加人、应用意见都会重排 —— 写死在正文里的编号过两天就指到别人身上，
+ * 而名字过期至多是"这个人已经不在这拍了"，肉眼就能看出来。
+ */
+export function whiteTextForBeat(
+  t: ShotTemplate,
+  subjects: string[]
+): { stage: string; camera: string } {
+  return whiteBriefParts(t, (i) => subjects[i] ?? null)
 }
 
 /**

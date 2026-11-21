@@ -202,7 +202,7 @@ watch(
   contain: layout paint;
 }
 .rail-empty {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted-2);
   padding: 8px 4px;
 }

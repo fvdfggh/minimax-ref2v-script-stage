@@ -2,22 +2,17 @@
 /**
  * 运行页。
  *
- * ★ 布局（2026-10 重整）：
- *   左：参数（RunConfigPanel 自带"配置列表 + 参数"）
- *   右：运行台 / 导演台（同一个窄栏里切换）
+ * 左侧常驻参数（RunConfigPanel 自带"配置列表 + 参数"），右侧是运行台。
+ * 以前还挂过一个「导演台」侧栏 —— 那是 ComfyUI 导演节点的原生动作面板
+ * （读规格 / 段片段），剧本台已经改走 h3svc，不再有那条连路。
  *
- * 以前是「运行配置 / 运行台 / 导演台」三个平级 tab —— 配完参数要切走才能提交，
- * 提交完要再切一次看进度，来回跳三次，且每次切走都看不到自己刚改的值。
- * 现在参数常驻左侧，右边只切"看什么"，不再切"改什么"。
- *
- * 「ComfyUI 连接 / 缓存分集 / 提交方式」搬到顶栏的设置抽屉：那是配一次就不动的
+ * 「h3svc 连接 / 缓存分集」搬到顶栏的设置抽屉：那是配一次就不动的
  * 东西，占着第一屏只会把常用项挤下去。顶栏留一个状态灯就够。
  */
 import { computed, onMounted, ref } from 'vue'
-import { NButton, NDrawer, NDrawerContent, NRadioButton, NRadioGroup, useMessage } from 'naive-ui'
+import { NButton, NDrawer, NDrawerContent, useMessage } from 'naive-ui'
 import RunConfigPanel from '@/components/run/RunConfigPanel.vue'
 import RunJobsPanel from '@/components/run/RunJobsPanel.vue'
-import DirectorActionsPanel from '@/components/run/DirectorActionsPanel.vue'
 import SettingsDrawer from '@/components/run/SettingsDrawer.vue'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
@@ -28,9 +23,6 @@ const workflow = useWorkflowStore()
 const storage = useStorageStore()
 const message = useMessage()
 
-/** 右栏看什么：运行台（默认）或导演台动作。左边改什么永远可见。 */
-const side = ref<'jobs' | 'director'>('jobs')
-
 const showSettings = ref(false)
 
 const statusKind = computed(() => {
@@ -40,8 +32,8 @@ const statusKind = computed(() => {
 })
 
 const statusText = computed(() => {
-  if (run.online === true) return 'ComfyUI 已连上'
-  if (run.online === false) return 'ComfyUI 未连上'
+  if (run.online === true) return 'h3svc 已连上'
+  if (run.online === false) return 'h3svc 未连上'
   return '未探测'
 })
 
@@ -95,17 +87,8 @@ onMounted(async () => {
         <RunConfigPanel class="rv-cfg" />
 
         <aside class="rv-side">
-          <div class="rv-side-head">
-            <n-radio-group v-model:value="side" size="small">
-              <n-radio-button value="jobs">
-                运行台<template v-if="run.running.length">（{{ run.running.length }}）</template>
-              </n-radio-button>
-              <n-radio-button value="director">导演台</n-radio-button>
-            </n-radio-group>
-          </div>
           <div class="rv-side-body">
-            <RunJobsPanel v-show="side === 'jobs'" compact />
-            <DirectorActionsPanel v-show="side === 'director'" />
+            <RunJobsPanel compact />
           </div>
         </aside>
       </template>
@@ -164,7 +147,7 @@ onMounted(async () => {
 }
 code {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-base);
   background: var(--hover);
   padding: 0 4px;
   border-radius: 4px;

@@ -2018,19 +2018,21 @@ onUnmounted(() => {
 }
 
 .pv-gate-ref {
-  padding: 2px 8px;
-  border: 1px solid var(--line);
+  padding: 2px 9px;
+  border: 1px solid var(--click-line);
   border-radius: var(--r-pill);
-  background: var(--panel);
-  color: var(--text-2);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font: inherit;
   font-size: var(--fs-sm);
+  font-weight: 500;
   cursor: pointer;
 }
 
 .pv-gate-ref:hover {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
 }
 
 .pv-body {
@@ -2140,20 +2142,23 @@ onUnmounted(() => {
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
-  color: var(--text-2);
+  color: var(--text);
   font-size: var(--fs-md);
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
 }
 
 .pv-shot:hover {
-  background: var(--hover);
+  background: var(--click-bg);
+  border-color: var(--click-line);
 }
 
 .pv-shot.on {
   background: var(--stage-soft, var(--accent-soft));
   border-color: var(--stage, var(--accent));
   color: var(--stage-ink, var(--accent-ink));
+  font-weight: 600;
 }
 
 .pv-shot-no {
@@ -2327,6 +2332,8 @@ onUnmounted(() => {
   background: transparent;
   color: var(--stage-ink, var(--accent));
   font-size: var(--fs-sm);
+  font-weight: 600;
+  text-underline-offset: 2px;
   cursor: pointer;
 }
 
@@ -2348,17 +2355,19 @@ onUnmounted(() => {
   gap: 6px;
   width: 100%;
   padding: 4px 6px;
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line);
   border-radius: var(--r-sm);
   background: var(--panel-inset);
-  color: var(--text-2);
+  color: var(--text);
   font-size: var(--fs-md);
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
 }
 
 .pv-clip-item:hover {
   border-color: var(--accent);
+  background: var(--click-bg);
 }
 
 .pv-clip-dot {
@@ -2426,6 +2435,7 @@ onUnmounted(() => {
   gap: 6px;
   padding: 4px 6px;
   font-size: var(--fs-md);
+  font-weight: 500;
   color: var(--text-2);
   cursor: pointer;
 }
@@ -2476,18 +2486,20 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border: 1px solid var(--line);
+  padding: 3px 10px;
+  border: 1px solid var(--click-line);
   border-radius: 999px;
-  background: #fff;
-  color: var(--text-2);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font-size: var(--fs-md);
+  font-weight: 500;
   cursor: pointer;
 }
 
 .pv-actor-chip:hover {
   border-color: var(--accent);
-  color: var(--text);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
 }
 
 .pv-actor-chip i {
@@ -2521,17 +2533,21 @@ onUnmounted(() => {
 }
 
 .pv-del {
-  border: 0;
-  background: transparent;
-  color: var(--muted-2);
-  font-size: 14px;
-  line-height: 1;
+  border: 1px solid var(--click-line);
+  border-radius: 4px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 17px;
   cursor: pointer;
-  padding: 0 2px;
+  padding: 0 5px;
 }
 
 .pv-del:hover {
-  color: var(--err);
+  color: #fff;
+  background: var(--err);
+  border-color: var(--err);
 }
 
 .pv-add {
@@ -2660,15 +2676,17 @@ onUnmounted(() => {
   min-width: 18px;
   border: 0;
   background: var(--panel-3);
-  color: var(--muted);
+  color: var(--label);
   font-family: var(--mono);
   font-size: var(--fs-xs);
+  font-weight: 600;
   cursor: pointer;
   padding: 0;
 }
 
 .pv-strip-shot:hover {
-  background: var(--hover);
+  background: var(--click-bg-hover);
+  color: var(--click-ink);
 }
 
 .pv-strip-shot.on {
@@ -2768,7 +2786,8 @@ onUnmounted(() => {
 }
 
 .pv-export-shot:hover {
-  background: var(--hover);
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 
 .pv-export-shot.off {

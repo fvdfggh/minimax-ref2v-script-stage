@@ -455,7 +455,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
         </n-button>
       </div>
       <div class="page-head-right">
-        <span v-if="workflow.saving" class="muted" style="font-size: 12px">保存中…</span>
+        <span v-if="workflow.saving" class="muted" style="font-size: var(--fs-base)">保存中…</span>
         <n-button size="small" @click="showParams = true">
           全部参数<template v-if="schema.all.length"> · {{ schema.all.length }}</template>
         </n-button>
@@ -531,10 +531,10 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
                   <n-button size="tiny" quaternary @click="removeTemplate">删除</n-button>
                 </div>
               </div>
-              <div v-if="workflow.active.desc" class="muted" style="font-size: 12px; margin-top: 5px">
+              <div v-if="workflow.active.desc" class="muted" style="font-size: var(--fs-base); margin-top: 5px">
                 {{ workflow.active.desc }}
               </div>
-              <div v-if="!workflow.active.api" class="muted" style="font-size: 12px; margin-top: 6px">
+              <div v-if="!workflow.active.api" class="muted" style="font-size: var(--fs-base); margin-top: 6px">
                 还没有节点参数入口
                 <InfoTip
                   :width="380"
@@ -558,7 +558,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
                 这些参数会按工作流原值运行）</template
               >。
             </div>
-            <div v-if="dryResult.skipped.length" class="muted" style="font-size: 11.5px; margin-top: 4px; font-family: var(--mono)">
+            <div v-if="dryResult.skipped.length" class="muted" style="font-size: var(--fs-base); margin-top: 4px; font-family: var(--mono)">
               {{ dryResult.skipped.slice(0, 8).join('、') }}
               <template v-if="dryResult.skipped.length > 8">…</template>
             </div>
@@ -675,7 +675,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
         placeholder='{ "41": { "class_type": "MiniMaxH3LatentUpscaleModelOpt", "inputs": { ... } } }'
       />
       <div class="row-between" style="margin-top: 12px">
-        <input type="file" accept=".json,application/json" style="font-size: 12px" @change="onFile" />
+        <input type="file" accept=".json,application/json" style="font-size: var(--fs-base)" @change="onFile" />
         <n-button type="primary" :disabled="!importText.trim()" @click="doImport">导入并生成参数</n-button>
       </div>
     </n-modal>
@@ -709,17 +709,17 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
               <b>{{ s.count }}</b>
             </div>
           </div>
-          <div v-if="!local.summary.length" class="muted" style="font-size: 12px">
+          <div v-if="!local.summary.length" class="muted" style="font-size: var(--fs-base)">
             目录里没找到已知类别的模型文件。
           </div>
         </div>
 
         <div class="local-sec">
           <div class="ls-head">工作流文件（{{ local.workflows.length }}）</div>
-          <div class="muted" style="font-size: 11.5px; margin-bottom: 6px; font-family: var(--mono)">
+          <div class="muted" style="font-size: var(--fs-base); margin-bottom: 6px; font-family: var(--mono)">
             {{ local.root }}
           </div>
-          <div v-if="!local.workflows.length" class="muted" style="font-size: 12px">
+          <div v-if="!local.workflows.length" class="muted" style="font-size: var(--fs-base)">
             没找到工作流 json。
           </div>
           <div
@@ -729,7 +729,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
           >
             <div style="min-width: 0">
               <div class="wf-name">{{ f.name }}</div>
-              <div class="muted" style="font-size: 11.5px">
+              <div class="muted" style="font-size: var(--fs-base)">
                 {{ f.path }} · {{ f.nodes }} 节点
               </div>
             </div>
@@ -746,7 +746,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
               </n-button>
             </div>
           </div>
-          <div class="muted row" style="font-size: 11.5px; margin-top: 8px; gap: 0; align-items: center">
+          <div class="muted row" style="font-size: var(--fs-base); margin-top: 8px; gap: 0; align-items: center">
             标「界面格式」的不能导入
             <InfoTip
               size="sm"
@@ -758,7 +758,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 
         <div class="local-sec">
           <div class="ls-head">从 ComfyUI 运行历史取图（不用手动导出）</div>
-          <div class="muted row" style="font-size: 11.5px; margin-bottom: 6px; gap: 0; align-items: center">
+          <div class="muted row" style="font-size: var(--fs-base); margin-bottom: 6px; gap: 0; align-items: center">
             ComfyUI 在跑就能取
             <InfoTip
               size="sm"
@@ -831,7 +831,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   flex: 0 0 auto;
   padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--warn);
   background: var(--warn-soft);
@@ -840,7 +840,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   flex: 0 0 auto;
   padding: 10px 12px;
   border-top: 1px solid var(--line);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.6;
 }
@@ -860,7 +860,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 .ups-tag {
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .node-group {
   margin-top: 18px;
@@ -868,13 +868,13 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 /* 三个模型支路各自成块：淡底 + 描边，和下面按功能分的通用组拉开层级 */
 .branch-note {
   margin-top: 16px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   color: var(--muted);
 }
 .branch-note code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -892,14 +892,14 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 }
 .branch-port {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .ng-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .branch-empty {
-  font-size: 12px;
+  font-size: var(--fs-base);
   color: var(--muted);
   padding: 4px 2px 2px;
 }
@@ -908,7 +908,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   margin-right: 6px;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   font-weight: 500;
   color: var(--accent);
@@ -945,10 +945,11 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   background: var(--panel);
   padding: 10px 12px;
   cursor: pointer;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
 }
 .node-card:hover {
-  border-color: var(--line-strong);
+  border-color: var(--accent);
+  background: var(--click-bg);
   box-shadow: var(--shadow);
 }
 .node-card.missing {
@@ -956,7 +957,8 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   border-color: var(--warn-line);
 }
 .nc-title {
-  font-size: 13px;
+  font-size: var(--fs-lg);
+  font-weight: 600;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -964,7 +966,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 }
 .nc-type {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   margin-top: 3px;
   overflow: hidden;
@@ -976,7 +978,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
   align-items: center;
   justify-content: space-between;
   margin-top: 9px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .nc-edit {
@@ -987,7 +989,7 @@ function formatTag(fmt: string): { label: string; type: 'success' | 'warning' | 
 }
 code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   background: var(--hover);
   padding: 0 4px;
   border-radius: 4px;

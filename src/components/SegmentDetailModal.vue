@@ -327,7 +327,7 @@ async function copyOverview() {
   border: 1px solid var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 19px;
   font-weight: 600;
 }
@@ -383,7 +383,7 @@ async function copyOverview() {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
   letter-spacing: 0.4px;
   color: var(--text-2);
@@ -455,7 +455,7 @@ async function copyOverview() {
 }
 .sd-row-r {
   flex: 0 0 auto;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--text-2);
 }
 .sd-row-r em {
@@ -465,7 +465,7 @@ async function copyOverview() {
 .sd-idx {
   flex: 0 0 auto;
   min-width: 14px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sd-kind {
@@ -473,7 +473,7 @@ async function copyOverview() {
   padding: 0 6px;
   border-radius: var(--r-pill);
   border: 1px solid transparent;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 17px;
 }
 .sd-name {
@@ -486,7 +486,7 @@ async function copyOverview() {
 }
 .sd-from {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sd-empty {
@@ -519,7 +519,7 @@ async function copyOverview() {
   padding: 3px 6px 3px 10px;
   background: var(--panel-2);
   border-bottom: 1px solid var(--line);
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sd-pre {
@@ -527,7 +527,7 @@ async function copyOverview() {
   padding: 11px 12px;
   max-height: 360px;
   overflow: auto;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;

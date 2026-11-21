@@ -83,7 +83,7 @@ const issueText = computed(() => props.seam.issues.map((i) => `· ${i.message}`)
   <div v-else class="seam-card" :class="{ 'is-black': mode === 'black', 'is-cut': mode === 'cut' }">
     <div class="row-between">
       <div class="row" style="gap: 6px">
-        <span class="mono muted" style="font-size: 11.5px">缝合点 {{ index }} → {{ index + 1 }}</span>
+        <span class="mono muted" style="font-size: var(--fs-base)">缝合点 {{ index }} → {{ index + 1 }}</span>
         <span class="tag-chip" :style="modeStyle">{{ modeText }}</span>
         <span
           v-if="seam.sceneChanged"
@@ -102,7 +102,7 @@ const issueText = computed(() => props.seam.issues.map((i) => `· ${i.message}`)
       </div>
     </div>
 
-    <div class="mono" style="margin-top: 8px; font-size: 12px; line-height: 1.8">
+    <div class="mono" style="margin-top: 8px; font-size: var(--fs-base); line-height: 1.8">
       <div>
         场景　
         <span style="color: var(--ok-ink)">{{ label(seam.leftSceneId) }}</span>
@@ -149,7 +149,7 @@ const issueText = computed(() => props.seam.issues.map((i) => `· ${i.message}`)
   gap: 7px;
   margin: 2px 0 2px 12px;
   padding: 2px 8px 2px 7px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   border-left: 2px dotted var(--line-strong);
   border-radius: 0 6px 6px 0;
@@ -170,13 +170,13 @@ const issueText = computed(() => props.seam.issues.map((i) => `· ${i.message}`)
   white-space: nowrap;
 }
 .seam-glyph {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--line-strong);
 }
 .seam-warn {
   margin-left: auto;
   padding: 0 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--err-ink);
   background: var(--err-soft);

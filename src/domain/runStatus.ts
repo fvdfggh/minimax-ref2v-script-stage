@@ -23,17 +23,28 @@ export type RunStatus =
   | 'error'
   | 'interrupted'
 
-/** 浮窗那一小块要显示的东西 */
+/** 浮窗那一小块要显示的东西。阶段字段都可缺省：老任务只报 value/max 也照显示 */
 export interface RunJobLike {
   status: string
   progress: {
     value: number
     max: number
+    /** h3svc 的阶段键（loading / first_pass / second_pass / decode / join / done） */
+    stage?: string
+    /** 当前阶段内的百分比；总进度 `value` 是各阶段按权重分摊后的值 */
+    stagePercent?: number
     segment: number
     segmentTotal: number
+    /** 已完成几段 */
+    segmentsDone?: number
+    /** 当前段采样到第几步 / 共几步 */
+    step?: number
+    stepTotal?: number
     phaseLabel: string
     framesLabel: string
     remainingSegments: number
+    /** 阶段自带的一句话 */
+    message?: string
     updatedAt: number
   }
   submittedAt: number
@@ -95,10 +106,51 @@ export function phaseText(job: Pick<RunJobLike, 'status' | 'progress'>): string 
 
 /** `第 3/12 段 · 24 帧`（帧数有才拼） */
 export function detailText(job: RunJobLike): string {
-  const head = phaseText(job)
+  const stage = stageText(job)
+  const counts = countsText(job)
   const frames = job.progress.framesLabel
-  if (head && frames) return `${head} · ${frames}`
-  return head || frames || ''
+  const parts: string[] = []
+  if (stage) {
+    parts.push(stage)
+  } else {
+    // 没有阶段名的老任务才退回旧口径；有段号时 countsText 已经说了，别重复
+    const head = phaseText(job)
+    if (head && !counts.startsWith(head)) parts.push(head)
+  }
+  if (counts) parts.push(counts)
+  if (frames) parts.push(frames)
+  return parts.join(' · ')
+}
+
+/**
+ * 当前阶段：`二采采样 · 本阶段 62%`。
+ *
+ * 总进度是按阶段权重分摊的（一采占大头、解码占小头），所以数字会长时间
+ * 爬得很慢。只报总百分比的话，用户看到 40% 卡住不动会以为服务死了；
+ * 把阶段内百分比一起给，才知道"这一段本来就在动"。
+ */
+export function stageText(job: Pick<RunJobLike, 'progress'>): string {
+  const p = job.progress
+  const label = p.phaseLabel || p.stage || ''
+  if (!label) return ''
+  const sp = p.stagePercent ?? 0
+  if (sp > 0 && sp < 100) return `${label} · 本阶段 ${Math.round(sp)}%`
+  return label
+}
+
+/**
+ * 个数一句话：`第 2/4 段 · 已完成 1 段 · 采样 12/30 步 · 还剩 2 段`。
+ *
+ * 段/步是用户能对上时间线的唯一坐标，比任何节点名都有用；只拼有的项。
+ */
+export function countsText(job: Pick<RunJobLike, 'progress'>): string {
+  const p = job.progress
+  const parts: string[] = []
+  if (p.segment) parts.push(`第 ${p.segment}/${p.segmentTotal || '?'} 段`)
+  if (p.segmentsDone) parts.push(`已完成 ${p.segmentsDone} 段`)
+  if (p.step) parts.push(`采样 ${p.step}/${p.stepTotal || '?'} 步`)
+  if (p.remainingSegments) parts.push(`还剩 ${p.remainingSegments} 段`)
+  return parts.join(' · ')
 }
 
 /** `2m31s` / `31s`。与运行页任务卡保持一致，别一页一个格式 */

@@ -20,10 +20,10 @@
  * 只负责"这条能不能这么用" —— 没有成片、没抽过帧的条会被禁用，并给出
  * 「卡在哪一步」，而不是灰着不说原因。
  *
- * 白模模板（`kind = 'white'`）也在库里：它没有一句可以填进字段的正文，
- * 所以「提示词」方式对它永远是禁用的。另外两种都能用 —— 「参考白模」借三张
- * 静帧、「参考视频」借整镜预演录像（灰模在台上真走一遍的那段）。
- * 于是「参考视频」这一列是**两类混排**的：提示词模板出试拍成片，白模模板出预演。
+ * 白模模板（`kind = 'white'`）也在库里：它的正文是按槽位现拼的通用站位与机位，
+ * 所以三种方式都能用 —— 「提示词」把站位写进画面描述、机位写进镜头描述（`<Subject N>`
+ * 按本拍绑定的主体换成名字）；「参考白模」借三张静帧；「参考视频」借整镜预演录像
+ * （灰模在台上真走一遍的那段）。于是「提示词 / 参考视频」两列都是**两类混排**的。
  */
 import { computed, ref, watch } from 'vue'
 import { NButton, NCheckbox, NEmpty, NInput, NModal } from 'naive-ui'
@@ -33,6 +33,7 @@ import {
   LANE_LABEL,
   STATUS_LABEL,
   catLabel,
+  composeBrief,
   laneOf,
   type ShotTemplate,
   type TemplateKind,
@@ -92,7 +93,7 @@ watch(
   () => props.show,
   (on) => {
     if (!on) return
-    store.load()
+    void store.load()
     query.value = ''
     category.value = '全部'
     copied.value = null
@@ -114,7 +115,8 @@ watch(mode, (m) => {
 /**
  * 每种方式能列哪几类模板。
  *
- *   prompt —— 只有提示词模板：白模模板没有一句能填进字段的正文。
+ *   prompt —— 两类都在：提示词模板落一句正文；白模模板的站位 + 机位是现拼的，
+ *             同样写得进这一拍（门禁见 domain/templateApply）。
  *   white  —— 只有白模模板：抽帧那一步（模板台的「抽 3 帧」）只对白模开放。
  *   video  —— **两类都在**：参考视频要的是"这镜怎么走"，提示词模板有试拍成片，
  *             白模模板有整镜预演录像。以前这里只列提示词模板，等于把白模那条
@@ -123,7 +125,7 @@ watch(mode, (m) => {
 const kinds = computed<TemplateKind[]>(() => {
   if (mode.value === 'white') return ['white']
   if (mode.value === 'video') return ['white', 'prompt']
-  return ['prompt']
+  return ['white', 'prompt']
 })
 /** 一列里混着两类时才标类型：只有一类时那是废话，还占地方 */
 const mixedKinds = computed(() => kinds.value.length > 1)
@@ -153,6 +155,17 @@ function gateOf(t: ShotTemplate) {
   return applyGateOf(t, mode.value)
 }
 
+/**
+ * 卡片上摊开的那段文字。
+ *
+ * 提示词模板只有一句话，`line` 就是本体；白模模板的 `line` 永远是空的，
+ * 该看的是它按槽位拼出来的通用站位与机位 —— 那是"选它会发生什么"。
+ */
+function previewOf(t: ShotTemplate): string {
+  if (t.kind === 'white') return composeBrief(t)
+  return t.line
+}
+
 /** 这张卡用当前的产物是什么（参考类方式才有），给按钮的 title 补一句 */
 function trialNoteOf(t: ShotTemplate): string {
   const tr = trialOfApply(t, mode.value)
@@ -167,6 +180,9 @@ function useTip(t: ShotTemplate): string {
   const gate = applyGateOf(t, mode.value)
   if (!gate.ok) return gate.reason
   if (mode.value === 'prompt') {
+    if (t.kind === 'white') {
+      return `把「${t.name}」的站位写进画面描述、机位写进镜头描述；<Subject N> 会换成本拍绑定的主体名字，选区后面可以直接改`
+    }
     const where = LANE_FIELD[laneOf(t)] === 'visualDesc' ? '画面描述' : '镜头描述'
     return `把「${t.name}」这句写进${where}，选区后面可以直接改`
   }
@@ -273,7 +289,7 @@ async function copyText(text: string, key: string) {
 }
 
 function copyBody(t: ShotTemplate, i: number) {
-  return copyText(t.line, `${i}:p`)
+  return copyText(previewOf(t), `${i}:p`)
 }
 
 function copyQuote(t: ShotTemplate, i: number) {
@@ -318,7 +334,7 @@ const placeholder = computed(() => {
     return '搜能当参考视频的模板：跟拍、环绕、围坐、推近（白模模板按名字与标签搜）'
   return lane.value === 'action'
     ? '搜招式 / 攻防 / 特效 / 证据等级，如：直拳、鞭腿、摔投、冲击波、残影、vfx、实测高风险'
-    : '搜运镜 / 景别 / 机位 / 打斗，如：环绕、orbit、推近、dolly、固定、POV、抖动、落点'
+    : '搜运镜 / 景别 / 机位 / 打斗，如：环绕、orbit、推近、dolly、固定、POV、抖动、落点（白模模板按名字与标签搜）'
 })
 </script>
 
@@ -334,9 +350,17 @@ const placeholder = computed(() => {
       <div class="ct-head">
         <span class="ct-title">{{ props.title }}</span>
         <span class="muted ct-sub">
-          共 {{ counts.camera + counts.action }} 条 · 与「镜头模板」台同一个库
-          · 模板是可选的：不挑也能直接在输入框里写
+          <template v-if="!store.loaded">
+            {{ store.loading ? '模板库载入中…' : `模板库没载入：${store.error || '未知原因'}` }}
+          </template>
+          <template v-else>
+            当前方式 {{ counts.camera + counts.action }} 条 · 与「镜头模板」台同一个库
+            · 模板是可选的：不挑也能直接在输入框里写
+          </template>
         </span>
+        <n-button v-if="!store.loaded && !store.loading" size="tiny" @click="store.load(true)">
+          重试
+        </n-button>
       </div>
     </template>
 
@@ -429,7 +453,7 @@ const placeholder = computed(() => {
         <div v-for="(t, i) in shown" :key="`${t.id}-${i}`" class="ct-card">
           <div class="ct-card-head">
             <span class="ct-name">{{ t.name }}</span>
-            <!-- 参考视频这一列两类混排：不标一下，白模模板看起来像"没有正文的坏数据" -->
+            <!-- 提示词 / 参考视频两列都是两类混排：不标一下，白模模板看起来像"没有正文的坏数据" -->
             <span v-if="mixedKinds" class="ct-tag ct-tag-2">
               {{ t.kind === 'white' ? '白模' : '提示词' }}
             </span>
@@ -442,10 +466,7 @@ const placeholder = computed(() => {
             </span>
           </div>
           <div class="ct-text">
-            {{
-              t.line ||
-              '（白模站位模板：没有可填进描述的正文 —— 用「参考视频」借整段走位与运镜，或用「参考白模」借三张静帧）'
-            }}
+            {{ previewOf(t) || '（还没写指令）' }}
           </div>
           <div v-if="t.evidence?.quote || t.evidence?.result" class="ct-ev">
             <div v-if="t.evidence?.quote" class="ct-ev-row">
@@ -509,7 +530,7 @@ const placeholder = computed(() => {
         <span class="muted ct-foot-note">
           当前显示 {{ shown.length }} / {{ listed.length }} 条
           · 当前方式：{{ APPLY_LABEL[mode] }}（{{ APPLY_ACTION[mode] }}）
-          · 白模模板可用「参考视频」（整段预演）或「参考白模」（三张静帧）
+          · 白模模板可用「提示词」（站位 + 机位）、「参考视频」（整段预演）或「参考白模」（三张静帧）
           · 不选模板不影响这一拍的生成
         </span>
         <n-button size="small" @click="close">取消</n-button>
@@ -526,11 +547,11 @@ const placeholder = computed(() => {
   flex-wrap: wrap;
 }
 .ct-title {
-  font-size: 14px;
+  font-size: var(--fs-xl);
   font-weight: 600;
 }
 .ct-sub {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 .ct-toolbar {
   display: flex;
@@ -548,41 +569,48 @@ const placeholder = computed(() => {
 }
 .ct-apply-k {
   flex: none;
-  font-size: 11.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--label);
 }
 .ct-mode {
   font-family: inherit;
   flex: none;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
+  border: 1px solid var(--click-line);
+  background: var(--panel);
+  color: var(--click-ink);
   border-radius: 7px;
-  padding: 3px 10px;
-  font-size: 12px;
+  padding: 4px 12px;
+  font-size: var(--fs-md);
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .ct-mode:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
   border-color: var(--accent);
+  background: var(--click-bg);
 }
 .ct-mode.on {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .ct-apply-n {
-  font-size: 11px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+  color: var(--label);
 }
 .ct-only {
   margin-left: auto;
 }
 .ct-apply-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   line-height: 1.55;
+  color: var(--text-2);
 }
 .ct-lanes {
   display: flex;
@@ -593,21 +621,24 @@ const placeholder = computed(() => {
   font-family: inherit;
   flex: none;
   border: 1px solid transparent;
-  background: var(--panel-2);
-  color: var(--muted);
+  background: var(--panel-3);
+  color: var(--label);
   border-radius: 7px;
-  padding: 4px 11px;
-  font-size: 12.5px;
+  padding: 5px 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 .ct-lane:hover {
-  color: var(--accent);
+  color: var(--click-ink);
+  background: var(--click-bg);
 }
 .ct-lane.on {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .ct-search {
@@ -624,27 +655,31 @@ const placeholder = computed(() => {
 .ct-chip {
   font-family: inherit;
   border: 1px solid transparent;
-  background: var(--panel-2);
-  color: var(--muted);
+  background: var(--panel-3);
+  color: var(--label);
   border-radius: 6px;
-  padding: 3px 9px;
-  font-size: 11.5px;
+  padding: 3px 10px;
+  font-size: var(--fs-md);
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 .ct-chip:hover {
-  color: var(--accent);
+  color: var(--click-ink);
+  background: var(--click-bg);
 }
 .ct-chip.on {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .ct-n {
   margin-left: 3px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  opacity: 0.7;
+  opacity: 0.8;
 }
 .ct-body {
   max-height: 58vh;
@@ -666,7 +701,8 @@ const placeholder = computed(() => {
   padding: 11px 12px 9px;
 }
 .ct-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-line);
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.09);
 }
 .ct-card-head {
   display: flex;
@@ -676,7 +712,7 @@ const placeholder = computed(() => {
   margin-bottom: 7px;
 }
 .ct-name {
-  font-size: 12.5px;
+  font-size: var(--fs-lg);
   font-weight: 600;
   line-height: 1.4;
   flex: 1 1 120px;
@@ -684,17 +720,17 @@ const placeholder = computed(() => {
 }
 .ct-tag {
   flex: none;
-  font-size: 10.5px;
-  padding: 1px 6px;
+  font-size: var(--fs-xs);
+  padding: 1px 7px;
   border-radius: 5px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .ct-tag-2 {
-  background: var(--panel-2);
-  color: var(--muted);
-  font-weight: 400;
+  background: var(--panel-3);
+  color: var(--label);
+  font-weight: 500;
 }
 .ct-ok {
   background: rgba(29, 158, 117, 0.14);
@@ -708,10 +744,12 @@ const placeholder = computed(() => {
   background: var(--panel-2);
   border-radius: 7px;
   padding: 9px 10px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.7;
-  color: var(--ink-2, var(--muted));
+  color: var(--text-2);
   flex: 1;
+  /* 白模正文是「站位 / 连续性 / 机位」三行：塌成一段就看不出哪句管画面、哪句管镜头 */
+  white-space: pre-line;
 }
 .ct-ev {
   margin-top: 8px;
@@ -721,9 +759,9 @@ const placeholder = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   line-height: 1.65;
-  color: var(--muted);
+  color: var(--text-2);
 }
 .ct-ev-row {
   display: flex;
@@ -732,26 +770,28 @@ const placeholder = computed(() => {
 }
 .ct-ev-k {
   flex: none;
-  font-size: 10.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--label);
 }
 .ct-ev-q {
-  color: var(--muted);
+  color: var(--text-2);
   font-style: italic;
 }
 .ct-swap {
   margin-top: 7px;
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
-  color: var(--muted);
+  color: var(--text-2);
 }
 .ct-swap-k {
   margin-right: 6px;
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: 4px;
   background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 10.5px;
+  color: var(--accent-ink);
+  font-size: var(--fs-xs);
+  font-weight: 600;
 }
 .ct-acts {
   display: flex;
@@ -760,7 +800,7 @@ const placeholder = computed(() => {
   margin-top: 8px;
 }
 .ct-src {
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--muted-2);
   flex: 1;
   min-width: 0;
@@ -774,12 +814,15 @@ const placeholder = computed(() => {
   border: 0;
   background: none;
   padding: 0;
-  font-size: 11px;
-  color: var(--muted);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--accent);
   cursor: pointer;
 }
 .ct-link:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .ct-link-ai {
   color: var(--accent);
@@ -794,7 +837,7 @@ const placeholder = computed(() => {
 .ct-more {
   grid-column: 1 / -1;
   padding: 10px 2px;
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 .ct-foot {
   display: flex;
@@ -803,6 +846,6 @@ const placeholder = computed(() => {
   justify-content: space-between;
 }
 .ct-foot-note {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 </style>

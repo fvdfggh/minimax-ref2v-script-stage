@@ -18,7 +18,6 @@
  * 绝不碰 UI 工作流的 widgets_values（位置数组，节点一改就整体错位）。
  */
 
-import { OWNED_DIRECTOR_KEYS } from './director'
 import { R2V_TASK_TYPE } from './pack'
 import {
   SECOND_SAMPLER_FOLLOW,
@@ -38,6 +37,14 @@ import type { ApiWorkflow } from './workflow'
  * ------------------------------------------------------------------ */
 
 export const DEFAULT_COMFY_URL = 'http://127.0.0.1:8188'
+
+/**
+ * 出片落点：独立视频服务 h3svc 的默认端口。
+ *
+ * 剧本台不再连 ComfyUI；新配置和空清单都按这条地址起步。`DEFAULT_COMFY_URL`
+ * 仍留着给「模板控制台」这类还没迁走的页面对齐历史数据，别再拿它做出片默认值。
+ */
+export const DEFAULT_H3_URL = 'http://127.0.0.1:8190'
 
 /**
  * 三态（只一采 / 一采+二采 / 二采直出）定义在 `secondPass.ts` —— `run.ts`
@@ -193,7 +200,7 @@ export interface RunConfig {
   name: string
   desc: string
 
-  /** ComfyUI 地址。前端经剧本台后端转发，不受浏览器 CORS / 本机代理影响 */
+  /** h3svc 地址。剧本台后端直连它，浏览器只连剧本台 */
   baseUrl: string
   /**
    * 指向服务清单里的某一台（`domain/comfyServer`）。
@@ -202,8 +209,6 @@ export interface RunConfig {
    * 空 = 这条配置自成一体，按自己的 `baseUrl` 走（旧数据就是这个状态）。
    */
   serverId?: string
-  /** 是否走 /minimax/director_opt/import_pack（否则直接用剧本站生成的 timeline） */
-  usePackImport: boolean
 
   /** 多卡流水线：pipeline_cards。'关闭' = 单卡原样 */
   cards: string
@@ -307,8 +312,7 @@ export function defaultRunConfig(): RunConfig {
     id: '',
     name: '默认运行配置',
     desc: '',
-    baseUrl: DEFAULT_COMFY_URL,
-    usePackImport: true,
+    baseUrl: DEFAULT_H3_URL,
     cards: '关闭',
     split: 'auto',
     taskType: R2V_TASK_TYPE,
@@ -419,6 +423,35 @@ export function runConfigFromApi(
     extras: leftoverDirectorInputs(inputs, base.extras)
   }
 }
+
+/**
+ * 一等公民字段已经管到的键。`leftoverDirectorInputs` 与 `applyRunConfig` 都不许
+ * 再把它们当"其余参数"写一遍 —— 两处写同一个键，先后顺序一变就互相覆盖。
+ */
+export const OWNED_DIRECTOR_KEYS = new Set([
+  'task_type',
+  'cfg',
+  'seed',
+  'steps',
+  'sampler',
+  'scheduler',
+  'shift_video',
+  'shift_audio',
+  'frame_rate',
+  'width',
+  'height',
+  'ref_max_size',
+  'total_frames',
+  'run_model',
+  'use_sigmas',
+  'second_run_model',
+  'second_seed',
+  'second_only',
+  'pipeline_cards',
+  'pipeline_split',
+  // workflow_name 由"缓存分集"那一栏专门管（按集分目录），不能让 extras 覆盖
+  'workflow_name'
+])
 
 /**
  * 一等公民字段没管的那些导演台输入，原样收进 extras。
@@ -675,15 +708,23 @@ export function validateRunConfig(
     hasUpscaleNode: boolean
     hasDirector: boolean
     episodeName?: string
-    /** ComfyUI 进程能看见几张卡；未知就不校验选卡范围 */
+    /** 出片服务看得见几张卡；未知就不校验选卡范围 */
     visibleCards?: number
+    /**
+     * 原生出片（h3svc）：没有 API 工作流、没有导演节点、没有放大节点 ——
+     * 这三样都是 ComfyUI 时代的形状，走原生链路时不该拿它们拦提交。
+     * 二采的放大由服务内部做，选卡/步数/画布这些真参数照样校验。
+     */
+    native?: boolean
   }
 ): string[] {
   const out: string[] = []
-  if (!ctx.hasApi) out.push('还没有导入 API 工作流，没有可提交的工作流。')
-  else if (!ctx.hasDirector) out.push('工作流里没有导演节点（ComfyMiniMaxH3DirectorOpt），无法注入运行参数。')
+  if (!ctx.native) {
+    if (!ctx.hasApi) out.push('还没有导入 API 工作流，没有可提交的工作流。')
+    else if (!ctx.hasDirector) out.push('工作流里没有导演节点（ComfyMiniMaxH3DirectorOpt），无法注入运行参数。')
+  }
   const stage = secondStageOf(cfg)
-  if (ctx.hasApi && stage !== 'off' && !ctx.hasUpscaleNode) {
+  if (!ctx.native && ctx.hasApi && stage !== 'off' && !ctx.hasUpscaleNode) {
     out.push('这一次要跑二采，但工作流里没有放大节点（MiniMaxH3LatentUpscaleModelOpt），二采阶段会直接报错。')
   }
   const cards = parseCardList(cfg.cards)
@@ -693,15 +734,18 @@ export function validateRunConfig(
       out.push(`切分覆盖「${cfg.split}」不是合法的块数列表，形如 24,26。`)
     }
   }
-  // 选了 ComfyUI 看不见的卡：节点会直接报错（不会悄悄降级），这里提前拦下。
+  // 选了服务看不见的卡：节点会直接报错（不会悄悄降级），这里提前拦下。
   // 提示里直接给"该用哪几张"的启动参数，省得用户自己拼。
   const bad = cardsOutOfRange(cards, ctx.visibleCards ?? 0)
   if (bad.length) {
     // 建议值取「0..最大所选」的连续区间：CUDA 可见卡本来就是从 0 连续编的
     const want = formatCardList(Array.from({ length: Math.max(...cards) + 1 }, (_, i) => i))
     out.push(
-      `选了 ComfyUI 看不见的卡 ${bad.join('、')}（当前只对 ${ctx.visibleCards} 张卡可见）。` +
-        `要用它请重启 ComfyUI 并带上 --cuda-device ${want}。`
+      ctx.native
+        ? `选了服务看不见的卡 ${bad.join('、')}（这台只对 ${ctx.visibleCards} 张卡可见）。` +
+            `要用它请给 h3svc 加上 --cuda-device ${want} 后重启。`
+        : `选了 ComfyUI 看不见的卡 ${bad.join('、')}（当前只对 ${ctx.visibleCards} 张卡可见）。` +
+            `要用它请重启 ComfyUI 并带上 --cuda-device ${want}。`
     )
   }
   if (cfg.workflowNameMode === 'custom' && !cfg.workflowNameCustom.trim()) {

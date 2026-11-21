@@ -176,7 +176,7 @@ async function copyPrompt() {
   border-radius: 4px;
   background: var(--panel-3);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 18px;
   font-weight: 500;
 }
@@ -201,7 +201,7 @@ async function copyPrompt() {
   border-radius: 4px;
   background: var(--panel-3);
   color: var(--label);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 18px;
   font-variant-numeric: tabular-nums;
 }
@@ -271,7 +271,7 @@ async function copyPrompt() {
   height: 32px;
 }
 .pv-audio-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -282,7 +282,7 @@ async function copyPrompt() {
   gap: 12px;
 }
 .pv-meta {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -304,30 +304,32 @@ async function copyPrompt() {
   margin-bottom: 5px;
 }
 .pv-prompt-label {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   padding-left: 5px;
   border-left: 2px solid var(--accent);
 }
 .pv-prompt-len {
   flex: 1;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 .pv-prompt-act {
   border: none;
   background: none;
   padding: 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   color: var(--accent);
   cursor: pointer;
+  text-underline-offset: 2px;
 }
 .pv-prompt-act:hover {
   text-decoration: underline;
 }
 .pv-prompt-body {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--text-2);
   white-space: pre-wrap;

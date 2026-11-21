@@ -14,7 +14,6 @@ import {
   segmentChains,
   segmentRangeIndices,
   selectionSummary,
-  splitExportedPath,
   timelineSegmentCount
 } from './segmentOps'
 
@@ -144,64 +143,72 @@ describe('selectionSummary', () => {  it('全跑 / 部分 / 无段', () => {
   })
 })
 
-describe('splitExportedPath', () => {
-  it('Windows 绝对路径 → filename + subfolder', () => {
-    expect(
-      splitExportedPath(
-        'C:\\ComfyUI\\output\\minimax_segment_export\\39\\segment_export_seg_01_ab12.mp4'
-      )
-    ).toEqual({ filename: 'segment_export_seg_01_ab12.mp4', subfolder: 'minimax_segment_export/39' })
-  })
-
-  it('二采导出目录（second_pass 多一层）', () => {
-    expect(
-      splitExportedPath('/opt/ComfyUI/output/minimax_segment_export/second_pass/39/seg_AA-BB_1.mp4')
-    ).toEqual({ filename: 'seg_AA-BB_1.mp4', subfolder: 'minimax_segment_export/second_pass/39' })
-  })
-
-  it('没有 output 前缀（自定义输出目录）→ null，别拼一个必然 404 的链接', () => {
-    expect(splitExportedPath('D:\\exports\\39\\x.mp4')).toBeNull()
-  })
-
-  it('只到 output 根、没有子目录 → null', () => {
-    expect(splitExportedPath('/ComfyUI/output/x.mp4')).toBeNull()
-  })
-})
-
 describe('parseExportResult', () => {
-  it('files / skipped / export_dir 全部映射出来', () => {
-    const r = parseExportResult({
-      files: ['C:\\ComfyUI\\output\\minimax_segment_export\\39\\a.mp4'],
-      skipped: [{ index: 2, reason: 'no exportable cache' }],
-      export_dir: 'C:\\ComfyUI\\output\\minimax_segment_export\\39',
-      mode: 'piecewise',
-      source: '1st'
-    })
+  const owner = { jobId: 'job1', h3JobId: 'h3-job1', base: 'http://10.0.0.2:8190' }
+
+  it('files / skipped / export_dir 全部映射出来，并带上任务出处', () => {
+    const r = parseExportResult(
+      {
+        files: [
+          {
+            name: 'seg_0001.mp4',
+            bytes: 2048,
+            content_type: 'video/mp4',
+            segments: [0]
+          }
+        ],
+        skipped: [{ index: 2, reason: 'no exportable cache' }],
+        export_dir: 'D:/h3svc/output/minimax/export/job1',
+        mode: 'piecewise',
+        source: '1st'
+      },
+      owner
+    )
     expect(r.files).toHaveLength(1)
-    expect(r.files[0].filename).toBe('a.mp4')
-    expect(r.files[0].subfolder).toBe('minimax_segment_export/39')
-    expect(r.files[0].path).toContain('a.mp4')
+    // 导出结果里没有播放地址：能播的只认剧本台留档那份（由交付页另行取）
+    expect(r.files[0]).not.toHaveProperty('url')
+    expect(r.files[0]).toMatchObject({
+      segments: [0],
+      filename: 'seg_0001.mp4',
+      bytes: 2048,
+      jobId: 'job1',
+      h3JobId: 'h3-job1',
+      base: 'http://10.0.0.2:8190'
+    })
     expect(r.skipped).toEqual([{ index: 2, reason: 'no exportable cache' }])
-    expect(r.exportDir).toContain('minimax_segment_export')
+    expect(r.exportDir).toContain('job1')
+  })
+
+  it('连段文件带一串段号', () => {
+    const r = parseExportResult(
+      { files: [{ name: 'join.mp4', segments: [1, 2, 3] }] },
+      owner
+    )
+    expect(r.files[0].segments).toEqual([1, 2, 3])
   })
 
   it('节点用 error 字段报错 → 抛异常（不能当"导出了 0 个"混过去）', () => {
-    expect(() => parseExportResult({ error: 'No segment indices selected.' })).toThrow(
+    expect(() => parseExportResult({ error: 'No segment indices selected.' }, owner)).toThrow(
       'No segment indices selected.'
     )
   })
 
   it('空响应不炸', () => {
-    const r = parseExportResult(null)
+    const r = parseExportResult(null, owner)
     expect(r.files).toEqual([])
     expect(r.skipped).toEqual([])
     expect(r.exportDir).toBe('')
   })
 
   it('skipped 缺字段时有兜底', () => {
-    const r = parseExportResult({ skipped: [{}] })
+    const r = parseExportResult({ skipped: [{}] }, owner)
     expect(r.skipped[0].reason).toBe('未知原因')
     expect(r.skipped[0].index).toBe(-1)
+  })
+
+  it('没有文件名的行直接丢掉', () => {
+    const r = parseExportResult({ files: [{ segments: [0] }, null] }, owner)
+    expect(r.files).toEqual([])
   })
 })
 

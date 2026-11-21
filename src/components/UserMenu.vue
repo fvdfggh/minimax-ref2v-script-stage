@@ -130,7 +130,7 @@ async function submitPassword(): Promise<void> {
           @keyup.enter="submitPassword"
         />
         <div v-if="error" class="err">{{ error }}</div>
-        <div class="muted" style="font-size: 12px">
+        <div class="muted" style="font-size: var(--fs-base)">
           其它设备上的登录会立即失效
           <InfoTip size="sm" :width="240" text="改完密码后需要重新登录。" />
         </div>
@@ -157,13 +157,16 @@ async function submitPassword(): Promise<void> {
   align-items: center;
   gap: 6px;
   padding: 3px 7px 3px 3px;
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
   border-radius: 999px;
   cursor: pointer;
   max-width: 168px;
-  transition: background 0.12s;
+  transition: background 0.12s, border-color 0.12s;
 }
 .um-trigger:hover {
-  background: var(--panel-2);
+  background: var(--click-bg-hover);
+  border-color: var(--accent-line);
 }
 .avatar {
   width: 21px;
@@ -174,13 +177,14 @@ async function submitPassword(): Promise<void> {
   border-radius: 50%;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 .name {
   font-size: 12.5px;
+  font-weight: 500;
   /* 比一级 tab 淡一档：这是身份，不是第四个工作面 */
-  color: var(--muted);
+  color: var(--label);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -189,7 +193,7 @@ async function submitPassword(): Promise<void> {
   color: var(--text);
 }
 .caret {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted);
   line-height: 1;
 }

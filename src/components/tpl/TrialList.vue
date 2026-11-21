@@ -16,8 +16,12 @@
  */
 import { ref } from 'vue'
 import { NButton, NPopover } from 'naive-ui'
-import { CAST_LABEL, type TemplateTrial } from '@/domain/shotTemplate'
-import { backendTemplateClipUrl, backendTemplateGifUrl } from '@/core/backend'
+import { CAST_LABEL, TRIAL_FAULTS, type TemplateTrial } from '@/domain/shotTemplate'
+import {
+  backendTemplateAssetGifUrl,
+  backendTemplateClipUrl,
+  backendTemplateGifUrl
+} from '@/core/backend'
 
 const props = defineProps<{
   trials: TemplateTrial[]
@@ -27,15 +31,20 @@ const props = defineProps<{
   errors?: Record<string, string>
   /** 空列表时的一句实话 */
   empty?: string
+  /** 正在 AI 判片的试次 id：那一行转圈，其余行禁用 */
+  judging?: string
+  /** AI 判片跑不了的原因（没配模型）；空串表示能用 */
+  judgeOff?: string
 }>()
 
 const emit = defineEmits<{
   verdict: [trial: TemplateTrial, value: TemplateTrial['verdict']]
   fault: [trial: TemplateTrial, fault: string]
   archive: [trial: TemplateTrial]
+  judge: [trial: TemplateTrial]
 }>()
 
-const FAULTS = ['没动', '方向错', '幅度过火', '中途变卦', '人崩', '多人粘连', '手穿模', '背景漂移']
+const FAULTS = TRIAL_FAULTS
 const VERDICTS: Array<{ label: string; value: TemplateTrial['verdict'] }> = [
   { label: '未判', value: 'unknown' },
   { label: '过', value: 'pass' },
@@ -59,6 +68,12 @@ function clipUrl(trial: TemplateTrial): string {
 function coverSrc(trial: TemplateTrial): string {
   if (!trial.video || noPreview.value[trial.id]) return trial.cover ?? ''
   return backendTemplateGifUrl(trial.video)
+}
+
+/** 白模预演录像同样压成 gif：与 AI 成片在列表里长得一样，都是「一张会动的图」 */
+function whiteCoverSrc(trial: TemplateTrial): string {
+  if (!trial.whiteClip || noPreview.value[trial.id]) return ''
+  return backendTemplateAssetGifUrl(trial.whiteClip)
 }
 
 function toggleClip(trial: TemplateTrial): void {
@@ -89,6 +104,14 @@ function shortSetup(trial: TemplateTrial): string {
   // setup 是长指纹，列表里只要「这一跑跟上一跑是不是同一条件」
   return trial.setup.length > 18 ? `${trial.setup.slice(0, 18)}…` : trial.setup
 }
+
+/**
+ * 能不能 AI 判：只要这一条有可读的画面（留档片子 / 白模录像 / 抽帧 / 封面）。
+ * 只有 ComfyUI 缓存坐标的（`clip` 还没收）不行 —— 那还不是本机能读的文件。
+ */
+function canJudge(trial: TemplateTrial): boolean {
+  return !!(trial.video || trial.whiteClip || trial.frames?.length || trial.cover)
+}
 </script>
 
 <template>
@@ -102,14 +125,20 @@ function shortSetup(trial: TemplateTrial): string {
       :class="{ 'is-open': openId === trial.id, 'v-fail': trial.verdict === 'fail' }"
     >
       <div class="tr-top">
-        <!-- 白模预演录像：这一条没有 AI 成片，但有整镜灰模录像，封面就是第一帧 -->
+        <!-- 白模预演录像：封面也是会动的 gif；压不出来才退回录像首帧 -->
         <button
           v-if="trial.whiteClip"
           class="tr-cover is-clip"
           :title="openId === trial.id ? '收起' : '白模预演录像：点开看整镜（灰模，无场景）'"
           @click="toggleClip(trial)"
         >
-          <video :src="trial.whiteClip" muted playsinline preload="metadata" />
+          <img
+            v-if="whiteCoverSrc(trial)"
+            :src="whiteCoverSrc(trial)"
+            alt=""
+            @error="onPreviewError(trial)"
+          />
+          <video v-else :src="trial.whiteClip" muted playsinline preload="metadata" />
           <span v-if="openId === trial.id" class="tr-play">×</span>
         </button>
         <!-- 已收进剧本台：封面这一小张自己会动，点一下在卡里放大 -->
@@ -162,6 +191,23 @@ function shortSetup(trial: TemplateTrial): string {
             </button>
           </div>
         </n-popover>
+
+        <!--
+          AI 判片：只是先填一版判档与故障点，人还能改。
+          没有可读画面时不出现 —— 判不出来的东西不给按钮。
+        -->
+        <n-button
+          v-if="canJudge(trial)"
+          size="tiny"
+          quaternary
+          class="tr-judge"
+          :loading="props.judging === trial.id"
+          :disabled="props.busy || !!props.judgeOff || (!!props.judging && props.judging !== trial.id)"
+          :title="props.judgeOff || '按抽帧让模型粗判一次，写入判档与故障点（可再手改）'"
+          @click="emit('judge', trial)"
+        >
+          AI 判
+        </n-button>
       </div>
 
       <div v-if="!trial.video || openId === trial.id" class="faults">
@@ -213,14 +259,20 @@ function shortSetup(trial: TemplateTrial): string {
         没认出导演节点，这一条取不到产物 —— 换一个带导演节点的工作流再跑。
       </p>
 
+      <!--
+        运行台没有「按 id 定位某一条」的入口，别造一个假锚点（以前那个 `#runId`
+        既不是 hash 路由的一部分，也没人读）。链接只负责把人送到任务列表，
+        id 留在这里给人对照/复制。
+      -->
       <a
         v-if="trial.runId"
         class="tr-run"
-        :href="`/studio?view=comfy#${trial.runId}`"
+        href="#/studio?view=comfy"
         target="_blank"
         rel="noreferrer"
+        :title="`去运行台的任务列表找这一条：${trial.runId}`"
       >
-        任务 {{ trial.runId.slice(0, 8) }}…
+        任务 {{ trial.runId.slice(0, 8) }}… ↗
       </a>
     </article>
   </div>
@@ -234,9 +286,9 @@ function shortSetup(trial: TemplateTrial): string {
 }
 .tl-empty {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   line-height: 1.65;
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .trow {
   border: 1px solid var(--line-soft);
@@ -298,13 +350,17 @@ function shortSetup(trial: TemplateTrial): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
-  color: var(--text);
-  background: rgba(0, 0, 0, 0.18);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.32);
 }
 .tr-cover.bare .tr-play {
   background: transparent;
   color: var(--accent-ink);
+}
+.tr-cover.is-todo .tr-play {
+  font-size: var(--fs-lg);
 }
 .tr-main {
   flex: 1 1 auto;
@@ -314,7 +370,8 @@ function shortSetup(trial: TemplateTrial): string {
   gap: 3px;
 }
 .tr-note {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: var(--text-2);
   line-height: 1.45;
   display: -webkit-box;
@@ -326,13 +383,13 @@ function shortSetup(trial: TemplateTrial): string {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--label);
   white-space: nowrap;
   overflow: hidden;
 }
 .tr-batch {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--accent-ink);
 }
 .tr-setup {
@@ -347,54 +404,70 @@ function shortSetup(trial: TemplateTrial): string {
 .vd-fail :deep(.n-button__content) {
   color: var(--err);
 }
+/* AI 判：常驻但低一档 —— 它是辅助，不是判定本身 */
+.tr-judge :deep(.n-button__content) {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.tr-judge:hover :deep(.n-button__content) {
+  color: var(--accent);
+}
 .verdicts {
   display: flex;
   gap: 2px;
 }
 .verdict {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  padding: 3px 9px;
-  border-radius: 5px;
+  color: var(--label);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
   cursor: pointer;
 }
 .verdict:hover {
-  background: var(--hover);
-  color: var(--text);
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 .verdict.on {
-  background: var(--panel-3);
-  color: var(--text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  font-weight: 600;
 }
 .verdict.on.fail {
   color: var(--err);
+  background: var(--err-soft);
+  border-color: var(--err-line);
 }
 /* 归因 chips：只在没有片子可放、或正在看这一条时出现，不抢列表版面 */
 .faults {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
 }
 .fault {
   border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted-3);
-  font-size: 10px;
-  padding: 0 6px;
-  line-height: 17px;
+  background: var(--panel);
+  color: var(--label);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  padding: 1px 8px;
+  line-height: 19px;
   border-radius: 999px;
   cursor: pointer;
 }
 .fault:hover {
-  color: var(--text-2);
-  border-color: var(--line-strong);
+  color: var(--click-ink);
+  border-color: var(--click-line);
+  background: var(--click-bg);
 }
 .fault.on {
   background: var(--warn-soft);
-  border-color: var(--warn-soft);
+  border-color: var(--warn-line);
   color: var(--warn-ink);
+  font-weight: 600;
 }
 .thumbs {
   display: grid;
@@ -428,23 +501,26 @@ function shortSetup(trial: TemplateTrial): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 7px;
-  font-size: 10px;
-  color: var(--muted-3);
+  padding: 3px 7px;
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
   background: var(--panel-2);
 }
 .tr-loop-foot a {
-  color: var(--muted-2);
+  color: var(--accent);
+  font-weight: 600;
   text-decoration: none;
   flex: 0 0 auto;
 }
 .tr-loop-foot a:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .tr-note-warn,
 .tr-note-dim {
   margin: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
 }
 .tr-note-warn {
@@ -462,23 +538,28 @@ function shortSetup(trial: TemplateTrial): string {
   background: transparent;
   padding: 0;
   font: inherit;
+  font-weight: 600;
   color: var(--accent-ink);
   text-decoration: none;
   cursor: pointer;
 }
 .tr-inline:hover {
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .tr-note-dim {
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .tr-run {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--label);
   font-family: var(--mono);
   text-decoration: none;
 }
 .tr-run:hover {
   color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 </style>

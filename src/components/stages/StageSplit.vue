@@ -722,7 +722,7 @@ async function clearAll() {
         </div>
 
         <div class="row-between" style="margin-bottom: 10px">
-          <span class="row muted" style="font-size: 12px; gap: 0; align-items: center">
+          <span class="row muted" style="font-size: var(--fs-base); gap: 0; align-items: center">
             每批原文
             <InfoTip
               placement="top-start"
@@ -738,7 +738,7 @@ async function clearAll() {
               :options="CHUNK_OPTIONS"
               @update:value="setChunkChars"
             />
-            <span class="muted" style="font-size: 12px; white-space: nowrap">
+            <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">
               约 {{ beatsPerBatch }} 个片段
             </span>
           </div>
@@ -829,7 +829,7 @@ async function clearAll() {
             <span class="muted" style="font-size: 12.5px; white-space: nowrap">台词时长占比</span>
             <InfoTip size="sm" :width="260" text="标题 / 台词 / 帧数 / 场景 / 主体 都能在卡片上直接改。" />
           </div>
-          <span class="muted mono" style="font-size: 12px; white-space: nowrap">
+          <span class="muted mono" style="font-size: var(--fs-base); white-space: nowrap">
             {{ dialogueFrames }} / {{ totalFrames }} 帧
           </span>
         </div>
@@ -949,22 +949,25 @@ async function clearAll() {
   border: 0;
   background: none;
   padding: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   color: var(--accent-ink);
   cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .sp-goto:hover {
   text-decoration: underline;
 }
 .sp-act-tip {
   margin-top: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--muted-3);
 }
 .sp-run {
   margin-top: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--accent-ink);
 }
@@ -989,7 +992,7 @@ async function clearAll() {
 .sp-miss-l {
   flex: 1;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;

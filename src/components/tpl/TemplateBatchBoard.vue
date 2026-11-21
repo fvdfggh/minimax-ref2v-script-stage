@@ -12,12 +12,13 @@
  * 产物必须自己收（`templates/clips/`）：ComfyUI 那套缓存不归剧本台管，
  * 过几天再回来能收的已经 404 了。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { NButton, NSelect, useMessage } from 'naive-ui'
 import {
   CAST_LABEL,
   CAST_ORDER,
   TEMPLATE_KINDS,
+  defaultSlots,
   type ShotTemplate,
   type TemplateCastKind,
   type TemplateTrial
@@ -60,20 +61,45 @@ const {
   prepare,
   start,
   stop,
+  restore,
   archiveBatch
 } = useTemplateBatch()
 
 /* ── 这一批跑什么 ─────────────────────────────────────────────────── */
 
 /** 模板 id → 这一次用的人数档（只影响本次，不改库） */
-const picked = ref<Record<string, TemplateCastKind>>(
-  Object.fromEntries(
-    props.ids
-      .map((id) => templates.get(id))
-      .filter((t): t is ShotTemplate => !!t)
-      .map((t) => [t.id, t.cast])
-  )
+const picked = ref<Record<string, TemplateCastKind>>({})
+
+/**
+ * 从库里补齐这一批。
+ *
+ * 库现在是异步读的：setup 那一刻大概率还没到，不能像以前那样在初始化
+ * 表达式里就 `templates.get` —— 那样整批会变成空的。
+ */
+function seedPicked(): void {
+  const next: Record<string, TemplateCastKind> = {}
+  for (const id of props.ids) {
+    const t = templates.get(id)
+    const row = rows.value.find((r) => r.tplId === id)
+    if (t) next[id] = row?.cast ?? t.cast
+  }
+  picked.value = next
+}
+
+watch(
+  () => [templates.loaded, props.ids.join(',')] as const,
+  () => {
+    if (templates.loaded) seedPicked()
+  },
+  { immediate: true }
 )
+
+onMounted(async () => {
+  await templates.load()
+  seedPicked()
+  // 上次这一批还在：把行与批次号捡回来，别当成「还没提交」
+  if (await restore(props.ids)) seedPicked()
+})
 
 const list = computed(() =>
   Object.entries(picked.value)
@@ -202,8 +228,8 @@ const VERDICTS: Array<{ label: string; value: TemplateTrial['verdict'] }> = [
 ]
 
 function judge(tpl: ShotTemplate, trial: TemplateTrial, verdict: TemplateTrial['verdict']): void {
-  trial.verdict = verdict
-  templates.save(tpl)
+  // 判定不是内容编辑：不刷 updatedAt，卡片不会在库里跳位置
+  templates.setTrialVerdict(tpl.id, trial.id, { verdict })
 }
 
 /** 本批判完多少：判过的不再算待办 */
@@ -224,8 +250,10 @@ const judged = computed(() => {
 const pe = useTemplatePromptEn()
 const toTranslate = computed(() => list.value.filter(({ tpl }) => pe.stateOf(tpl) !== 'ok').length)
 
-function refsOf(tpl: ShotTemplate): string {
-  const ids = [...new Set(tpl.stage.slots.filter((s) => s.role !== 'extra').map((s) => s.profileId))]
+function refsOf(tpl: ShotTemplate, cast: TemplateCastKind): string {
+  // 按**这一行**的人数档取站位：提示词模板换档后主体槽位跟着换，用库里那份会数错人
+  const slots = tpl.kind === 'prompt' ? defaultSlots(cast) : tpl.stage.slots
+  const ids = [...new Set(slots.filter((s) => s.role !== 'extra').map((s) => s.profileId))]
   const members = castStore.items.length ? castStore.items : CAST_SEED
   const hit = ids.filter((id) => members.find((m) => m.id === id)?.refs.length).length
   return `${hit}/${ids.length}`
@@ -300,7 +328,7 @@ function refsOf(tpl: ShotTemplate): string {
         />
         <span v-else class="br-cast lock">{{ CAST_LABEL[String(row.cast)] }}</span>
         <span class="br-meta">{{ row.tpl.stage.durationSec.toFixed(1) }}s</span>
-        <span class="br-meta" :class="{ warn: refsOf(row.tpl).startsWith('0/') }">{{ refsOf(row.tpl) }} 图</span>
+        <span class="br-meta" :class="{ warn: refsOf(row.tpl, row.cast).startsWith('0/') }">{{ refsOf(row.tpl, row.cast) }} 图</span>
         <span
           v-if="row.cast !== row.tpl.cast || pe.stateOf(row.tpl) !== 'ok'"
           class="br-en"
@@ -402,13 +430,13 @@ function refsOf(tpl: ShotTemplate): string {
   min-width: 0;
 }
 .bd-title b {
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--fs-xl);
+  font-weight: 600;
   color: var(--text);
 }
 .bd-meta {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -429,7 +457,7 @@ function refsOf(tpl: ShotTemplate): string {
 }
 .bd-cfg-label {
   flex: 0 0 auto;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-2);
 }
 .bd-sel {
@@ -446,10 +474,11 @@ function refsOf(tpl: ShotTemplate): string {
   height: 28px;
   padding: 0 8px;
   border-radius: 5px;
-  border: 1px solid var(--line);
-  background: var(--panel-2);
-  font-size: 11.5px;
-  color: var(--muted);
+  border: 1px solid var(--click-line);
+  background: var(--click-bg);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--click-ink);
   cursor: pointer;
 }
 .bd-more:hover:not(:disabled) {
@@ -467,18 +496,19 @@ function refsOf(tpl: ShotTemplate): string {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  font-size: 10.5px;
-  color: var(--muted-2);
-  padding: 5px 8px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  padding: 6px 9px;
   border-radius: 7px;
   background: var(--panel-2);
 }
 .bd-hint {
-  color: var(--muted-2);
+  color: var(--text-2);
 }
 .bd-num {
   font-variant-numeric: tabular-nums;
-  color: var(--text-2);
+  font-weight: 600;
+  color: var(--text);
 }
 .bd-num.ok {
   color: var(--ok-ink);
@@ -509,8 +539,8 @@ function refsOf(tpl: ShotTemplate): string {
 }
 .bd-empty {
   margin: 12px 2px;
-  font-size: 11.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-base);
+  color: var(--muted-2);
 }
 /* 一条一行：名字、档位、时长、状态、产物、判定全在一行，判的时候不用上下找 */
 .brow {
@@ -529,23 +559,25 @@ function refsOf(tpl: ShotTemplate): string {
   background: var(--accent-soft);
 }
 .br-no {
-  width: 16px;
-  font-size: 10px;
-  color: var(--muted-3);
+  width: 18px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--label);
   font-variant-numeric: tabular-nums;
   flex: 0 0 auto;
 }
 /* 与左栏、试拍台同一个类型标识：白模暖、提示词蓝 */
 .br-kind {
   flex: 0 0 auto;
-  width: 17px;
-  height: 17px;
-  line-height: 17px;
+  width: 19px;
+  height: 19px;
+  line-height: 19px;
   text-align: center;
-  border-radius: 4px;
-  font-size: 9.5px;
+  border-radius: 5px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
   background: var(--panel-3);
-  color: var(--muted);
+  color: var(--label);
 }
 .br-kind.k-white {
   background: var(--warn-soft);
@@ -559,7 +591,8 @@ function refsOf(tpl: ShotTemplate): string {
   border: none;
   background: transparent;
   padding: 0;
-  font-size: 12.5px;
+  font-size: var(--fs-lg);
+  font-weight: 600;
   color: var(--text);
   cursor: pointer;
   text-align: left;
@@ -571,42 +604,48 @@ function refsOf(tpl: ShotTemplate): string {
 }
 .br-name:hover {
   color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .br-cast {
-  width: 82px;
+  width: 86px;
   flex: 0 0 auto;
 }
 .br-cast.lock {
-  font-size: 10.5px;
-  color: var(--muted-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--label);
   width: auto;
 }
 .br-meta {
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--label);
   font-variant-numeric: tabular-nums;
   flex: 0 0 auto;
 }
 .br-meta.warn {
   color: var(--warn-ink);
+  font-weight: 600;
 }
 /* 「这一条还没英文终稿」：不是错误，是提醒提交时会多一步 */
 .br-en {
-  font-size: 9.5px;
-  line-height: 15px;
-  padding: 0 5px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 17px;
+  padding: 0 6px;
   border-radius: 999px;
   border: 1px dashed var(--warn-ink);
   color: var(--warn-ink);
   flex: 0 0 auto;
 }
 .br-state {
-  font-size: 10.5px;
-  padding: 0 6px;
-  line-height: 17px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  padding: 0 7px;
+  line-height: 19px;
   border-radius: 999px;
   background: var(--panel-3);
-  color: var(--muted);
+  color: var(--label);
   flex: 0 0 auto;
 }
 .br-state.queued {
@@ -623,25 +662,29 @@ function refsOf(tpl: ShotTemplate): string {
   color: var(--warn-ink);
 }
 .br-err {
-  font-size: 10px;
-  color: var(--err);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--err-ink);
   max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .br-drop {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--muted-3);
-  font-size: 14px;
+  color: var(--label);
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
-  padding: 0 2px;
+  padding: 0 4px;
+  border-radius: 5px;
   flex: 0 0 auto;
 }
 .br-drop:hover {
-  color: var(--err);
+  color: var(--err-ink);
+  background: var(--err-soft);
+  border-color: var(--err-line);
 }
 .br-clip {
   position: relative;
@@ -671,9 +714,12 @@ function refsOf(tpl: ShotTemplate): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
   cursor: default;
+}
+.br-clip:hover {
+  border-color: var(--accent-line);
 }
 /* 缩略图自己在动，所以播放键只在鼠标指过来时浮一下 —— 常驻会把动作盖住 */
 .br-play {
@@ -682,8 +728,9 @@ function refsOf(tpl: ShotTemplate): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10.5px;
-  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: #fff;
   background: rgba(0, 0, 0, 0.32);
   opacity: 0;
   transition: opacity 0.12s;
@@ -704,41 +751,45 @@ function refsOf(tpl: ShotTemplate): string {
 .br-note {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--muted-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .br-note.dim {
-  color: var(--muted-3);
+  color: var(--muted-2);
 }
 .br-judge {
   flex: 0 0 auto;
   display: flex;
-  gap: 2px;
+  gap: 3px;
 }
 .judge {
   border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted-2);
-  font-size: 10.5px;
-  padding: 1px 8px;
+  background: var(--panel);
+  color: var(--label);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  padding: 1px 9px;
+  line-height: 20px;
   border-radius: 999px;
   cursor: pointer;
 }
 .judge:hover {
-  border-color: var(--line-strong);
-  color: var(--text);
+  border-color: var(--click-line);
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 .judge.on {
   background: var(--ok-soft);
-  border-color: var(--ok-soft);
+  border-color: var(--ok-line);
   color: var(--ok-ink);
+  font-weight: 600;
 }
 .judge.on.fail {
   background: var(--warn-soft);
-  border-color: var(--warn-soft);
+  border-color: var(--warn-line);
   color: var(--warn-ink);
 }
 /* 放大后的动图：铺在这一行下面，不截断、不加控制条 */
@@ -760,16 +811,19 @@ function refsOf(tpl: ShotTemplate): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 7px;
-  font-size: 10px;
-  color: var(--muted-3);
+  padding: 3px 7px;
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
   background: var(--panel-2);
 }
 .br-loop-foot a {
-  color: var(--muted-2);
+  color: var(--accent);
+  font-weight: 600;
   text-decoration: none;
 }
 .br-loop-foot a:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 </style>

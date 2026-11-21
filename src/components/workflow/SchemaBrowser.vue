@@ -125,7 +125,7 @@ watch(openType!, (n) => {
         />
         <n-switch v-model:value="onlyInGraph" size="small" />
         <span class="muted" style="font-size: 12.5px">只看当前工作流有的</span>
-        <span class="muted" style="font-size: 12px">
+        <span class="muted" style="font-size: var(--fs-base)">
           共 {{ filtered.length }} 个类型
         </span>
       </div>
@@ -149,7 +149,7 @@ watch(openType!, (n) => {
       {{ schema.error }}
     </n-alert>
 
-    <div v-if="schema.source === 'source'" class="muted" style="font-size: 12px; margin-bottom: 10px">
+    <div v-if="schema.source === 'source'" class="muted" style="font-size: var(--fs-base); margin-bottom: 10px">
       源码静态扫描（ComfyUI 没连上）
       <InfoTip
         :width="380"
@@ -165,7 +165,7 @@ watch(openType!, (n) => {
     <div v-for="g in grouped" :key="g.group" class="sg-group">
       <div class="sg-head">
         <span>{{ g.label }}</span>
-        <span class="muted" style="font-size: 11.5px">{{ g.nodes.length }}</span>
+        <span class="muted" style="font-size: var(--fs-base)">{{ g.nodes.length }}</span>
       </div>
       <div class="sg-grid">
         <div
@@ -255,7 +255,7 @@ watch(openType!, (n) => {
         </div>
 
         <div class="row" style="justify-content: space-between; margin-top: 14px">
-          <span class="muted" style="font-size: 12px">
+          <span class="muted" style="font-size: var(--fs-base)">
             {{ openType.params.length }} 个参数 · 写入 {{ openType.type }}#0.* · 立即存入当前模板
           </span>
           <n-button size="small" quaternary @click="resetType(openType)">全部恢复默认</n-button>
@@ -290,10 +290,11 @@ watch(openType!, (n) => {
   background: var(--panel);
   padding: 10px 12px;
   cursor: pointer;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 .sg-card:hover {
-  border-color: var(--line-strong);
+  border-color: var(--accent-line);
+  background: var(--click-bg);
   box-shadow: var(--shadow);
 }
 .sg-card.ingraph {
@@ -302,13 +303,14 @@ watch(openType!, (n) => {
 }
 .sg-title {
   font-size: 13px;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .sg-type {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   margin-top: 3px;
   overflow: hidden;
@@ -320,7 +322,7 @@ watch(openType!, (n) => {
   align-items: center;
   gap: 8px;
   margin-top: 9px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .sg-edited {
@@ -353,7 +355,7 @@ watch(openType!, (n) => {
   border-radius: 50%;
   background: var(--hover);
   color: var(--muted-2);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   cursor: help;
 }
 .sb-control {
@@ -361,7 +363,7 @@ watch(openType!, (n) => {
 }
 .sb-note {
   grid-column: 2;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.5;
 }

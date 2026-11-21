@@ -11,7 +11,7 @@
  * 补齐失败就抛错，绝不拿中文顶上去（顶上去等于静默改了实验条件）。
  */
 import { computed, ref } from 'vue'
-import { defaultFrame, promptDigest, promptOf, type PromptEnState, type ShotTemplate } from '@/domain/shotTemplate'
+import { defaultFrame, promptDigest, type PromptEnState, type ShotTemplate } from '@/domain/shotTemplate'
 import { promptEnMissing, promptEnOf, promptEnState } from '@/domain/shotTemplateEn'
 import { CAST_SEED, castMemberOf, type TemplateCastMember } from '@/domain/templateCast'
 import { buildTermMessages, leftoverChinese, parseTermReply, type TermInput } from '@/core/llm/templateEn'
@@ -67,12 +67,25 @@ export function useTemplatePromptEn() {
       if (force || (!m.voiceEn?.trim() && m.voice.trim())) terms.push({ key: `${id}.voice`, zh: m.voice, kind: 'voice' })
     }
 
+    /*
+     * 手改过提示词时，交的是那一整段 —— 指令与画面描述已经被它取代，
+     * 不再单独译 `line` / `frame`（译了也不会被拼进终稿）。
+     */
+    const zhBrief = tpl.prompt.text.trim()
+    const briefFresh =
+      tpl.prompt.briefFrom === promptDigest(zhBrief) && !!tpl.prompt.briefEn?.trim()
+    if (tpl.prompt.locked) {
+      if (zhBrief && (force || !briefFresh)) terms.push({ key: 'tpl.brief', zh: zhBrief, kind: 'brief' })
+      return terms
+    }
+
     const zhLine = tpl.line.trim()
     const lineFresh = zhLine !== '' && tpl.prompt.lineFrom === promptDigest(zhLine) && !!tpl.prompt.lineEn?.trim()
     if (zhLine && (force || !lineFresh)) terms.push({ key: 'tpl.line', zh: zhLine, kind: 'line' })
 
-    const zhFrame = (tpl.frame || defaultFrame(tpl.cast)).trim()
-    const frameIsDefault = zhFrame === defaultFrame(tpl.cast).trim()
+    const groupN = tpl.stage.group?.n
+    const zhFrame = (tpl.frame || defaultFrame(tpl.cast, groupN)).trim()
+    const frameIsDefault = zhFrame === defaultFrame(tpl.cast, groupN).trim()
     const frameFresh = tpl.prompt.frameFrom === promptDigest(zhFrame) && !!tpl.prompt.frameEn?.trim()
     if (!frameIsDefault && (force || !frameFresh)) terms.push({ key: 'tpl.frame', zh: zhFrame, kind: 'frame' })
 
@@ -99,6 +112,7 @@ export function useTemplatePromptEn() {
         const byMember = new Map<string, Record<string, string>>()
         let lineEn = ''
         let frameEn = ''
+        let briefEn = ''
         for (const [key, en] of Object.entries(out)) {
           const dot = key.indexOf('.')
           const who = dot > 0 ? key.slice(0, dot) : key
@@ -106,6 +120,7 @@ export function useTemplatePromptEn() {
           if (who === 'tpl') {
             if (field === 'line') lineEn = en
             if (field === 'frame') frameEn = en
+            if (field === 'brief') briefEn = en
             continue
           }
           const bag = byMember.get(who) ?? {}
@@ -114,20 +129,22 @@ export function useTemplatePromptEn() {
         }
         for (const [id, patch] of byMember) await castStore.patch(id, patch)
 
-        if (lineEn || frameEn) {
+        if (lineEn || frameEn || briefEn) {
           templates.setPromptLines(tpl.id, {
             ...(lineEn ? { lineEn, lineFrom: promptDigest(tpl.line.trim()) } : {}),
-            ...(frameEn ? { frameEn, frameFrom: promptDigest((tpl.frame || defaultFrame(tpl.cast)).trim()) } : {})
+            ...(frameEn
+              ? { frameEn, frameFrom: promptDigest((tpl.frame || defaultFrame(tpl.cast, tpl.stage.group?.n)).trim()) }
+              : {}),
+            ...(briefEn ? { briefEn, briefFrom: promptDigest(tpl.prompt.text.trim()) } : {})
           })
         }
       }
 
-      /* 词条落地后重拼一次：固定段落永远用当前模板现拼，不吃旧缓存 */
-      const after = members()
-      const text = promptEnOf(tpl, after)
-      const missing = promptEnMissing(tpl, after)
-      if (!missing.length) templates.setPromptEn(tpl.id, text, promptDigest(promptOf(tpl, after)))
-      return text
+      /*
+       * 词条落地后现拼一份返回。不再往库里写整篇英文：那份缓存没有任何
+       * 读取方，只会在中文改动后留下一份对不上的旧稿。
+       */
+      return promptEnOf(tpl, members())
     } finally {
       translatingId.value = ''
     }

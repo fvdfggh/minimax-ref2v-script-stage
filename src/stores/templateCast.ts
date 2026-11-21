@@ -87,8 +87,18 @@ export const useTemplateCastStore = defineStore('templateCast', () => {
     }
   }
 
-  /** 改一个成员：只覆盖传进来的字段，其余保持 */
-  async function patch(id: string, next: Partial<TemplateCastMember>): Promise<void> {
+  /**
+   * 改一个成员：只覆盖传进来的字段，其余保持。
+   *
+   * `clearEn` 是给「界面上先把中文改完了、再回头落库」的调用方用的：
+   * 那种情况下对象里的中文已经是新值，上面那条「比较出变化才清英文」的
+   * 规则永远看不到差异，只能由调用方点名作废哪几栏英文。
+   */
+  async function patch(
+    id: string,
+    next: Partial<TemplateCastMember>,
+    opts: { clearEn?: Array<keyof TemplateCastMember> } = {}
+  ): Promise<void> {
     const index = items.value.findIndex((m) => m.id === id)
     if (index < 0) return
     const current = items.value[index]
@@ -110,6 +120,9 @@ export const useTemplateCastStore = defineStore('templateCast', () => {
       const changedZh = next[zh] !== undefined && next[zh] !== current[zh]
       const gaveEn = next[en] !== undefined
       if (changedZh && !gaveEn) delete (merged as unknown as Record<string, unknown>)[en as string]
+    }
+    for (const en of opts.clearEn ?? []) {
+      delete (merged as unknown as Record<string, unknown>)[en as string]
     }
     items.value[index] = merged
     await persist()

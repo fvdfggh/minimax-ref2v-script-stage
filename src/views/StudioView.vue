@@ -88,7 +88,7 @@ const hubRunning = computed(() => hub.active.length)
         <span class="page-head-sep" />
         <n-radio-group v-model:value="view" size="small">
           <n-radio-button value="comfy">
-            ComfyUI 运行<template v-if="comfyRunning">（{{ comfyRunning }}）</template>
+            出片运行<template v-if="comfyRunning">（{{ comfyRunning }}）</template>
           </n-radio-button>
           <n-radio-button value="hub">
             聚合模型运行<template v-if="hubRunning">（{{ hubRunning }}）</template>

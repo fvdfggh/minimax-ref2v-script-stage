@@ -293,7 +293,7 @@ function onTile(s: PickOption) {
   top: 50%;
   transform: translateY(-60%);
   text-align: center;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 12px;
   color: var(--warn-ink);
 }
@@ -305,7 +305,7 @@ function onTile(s: PickOption) {
   border-radius: 3px;
   background: rgba(255, 255, 255, 0.92);
   color: var(--accent-ink);
-  font-size: 9px;
+  font-size: var(--fs-xs);
   line-height: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -317,7 +317,7 @@ function onTile(s: PickOption) {
   right: 0;
   bottom: 0;
   padding: 0 3px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 14px;
   font-weight: 500;
   color: #fff;
@@ -351,17 +351,19 @@ function onTile(s: PickOption) {
   width: 15px;
   height: 14px;
   padding: 0;
-  border: 0;
+  border: 1px solid var(--click-line);
   border-radius: 3px;
-  background: rgba(255, 255, 255, 0.94);
-  color: var(--label);
-  font-size: 9.5px;
+  background: rgba(255, 255, 255, 0.96);
+  color: var(--click-ink);
+  font-size: var(--fs-xs);
+  font-weight: 600;
   line-height: 14px;
   text-align: center;
   cursor: pointer;
 }
 .pt-op:hover {
   color: var(--accent);
+  border-color: var(--accent);
 }
 
 /* 加号：没选东西时是一块带字的虚线，选了之后缩成一颗小方块 */
@@ -374,13 +376,14 @@ function onTile(s: PickOption) {
   width: 26px;
   height: 46px;
   padding: 0;
-  border: 1px dashed var(--line-strong);
+  border: 1px dashed var(--click-line);
   border-radius: 5px;
-  background: transparent;
-  color: var(--muted-3);
-  font-size: 10.5px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.12s, color 0.12s;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
 }
 .pt-add:not(:has(.pt-ph)) {
   width: 26px;
@@ -418,7 +421,7 @@ function onTile(s: PickOption) {
   line-height: 1;
 }
 .pt-ph {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1;
   white-space: nowrap;
 }
@@ -440,12 +443,12 @@ function onTile(s: PickOption) {
   padding: 1px 4px 5px;
 }
 .pt-pop-t {
-  font-size: 12px;
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text);
 }
 .pt-pop-n {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
   font-variant-numeric: tabular-nums;
 }
@@ -458,7 +461,7 @@ function onTile(s: PickOption) {
   border-radius: 5px;
   background: var(--panel);
   color: var(--text);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   outline: none;
 }
 .pt-q:focus {
@@ -477,20 +480,24 @@ function onTile(s: PickOption) {
   gap: 6px;
   width: 100%;
   padding: 4px 5px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
   color: var(--text);
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
 }
 .pt-row:hover {
-  background: var(--hover);
+  background: var(--click-bg);
+  border-color: var(--click-line);
 }
 .pt-row.is-on {
   background: var(--accent-soft);
+  border-color: var(--accent-line);
   color: var(--accent-ink);
+  font-weight: 600;
 }
 /* 替换态下"要被换掉的那个"：不是选中态，用黄色标出来，和 ✓ 区分 */
 .pt-row.is-cur {
@@ -516,7 +523,7 @@ function onTile(s: PickOption) {
 }
 .pt-row-img i {
   font-style: normal;
-  font-size: 9px;
+  font-size: var(--fs-xs);
   color: var(--muted-3);
 }
 .pt-row-name {
@@ -529,7 +536,7 @@ function onTile(s: PickOption) {
 .pt-row-name i {
   margin-left: 4px;
   font-style: normal;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
 }
 .pt-row.is-on .pt-row-name i {
@@ -539,18 +546,18 @@ function onTile(s: PickOption) {
 .pt-row-tick {
   flex: none;
   min-width: 12px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--accent);
   text-align: right;
 }
 .pt-row.is-cur .pt-row-tick {
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   color: var(--warn-ink);
 }
 .pt-row-empty {
   padding: 10px 4px;
   text-align: center;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
 }
 </style>

@@ -942,7 +942,7 @@ async function fixStrays(v: SegmentView) {
         />
         <span class="sfbar-spacer" />
           <div class="sfbar-acts">
-            <span class="muted" style="font-size: 11.5px">并发</span>
+            <span class="muted" style="font-size: var(--fs-base)">并发</span>
             <n-select
               size="tiny"
               style="width: 56px"
@@ -1025,7 +1025,7 @@ async function fixStrays(v: SegmentView) {
                 />
                 <span
                   class="muted"
-                  style="font-size: 12px"
+                  style="font-size: var(--fs-base)"
                   :title="
                     v.refPrev
                       ? '链内：首帧由上一段尾帧引导，不需要自己出起始图'
@@ -1034,7 +1034,7 @@ async function fixStrays(v: SegmentView) {
                 >
                   引用上段{{ v.refPrev ? '' : ' · 链头' }}
                 </span>
-                <span class="mono" style="font-size: 12px">
+                <span class="mono" style="font-size: var(--fs-base)">
                   {{ v.rawFrames }}
                   <span
                     v-if="v.padTotal"
@@ -1074,7 +1074,7 @@ async function fixStrays(v: SegmentView) {
                 >
                   ⏵ 参考视频 {{ refMergeText(v.group.id) }}
                 </span>
-                <span class="muted mono" style="font-size: 12px">
+                <span class="muted mono" style="font-size: var(--fs-base)">
                   {{ secondsFromFrames(v.frames, settings.fps).toFixed(3) }}s
                 </span>
                 <span
@@ -1370,7 +1370,7 @@ async function fixStrays(v: SegmentView) {
               @click="newMode = m.value"
             >
               <div style="font-weight: 500; font-size: 13.5px">{{ m.label }}</div>
-              <div class="muted" style="font-size: 12px">{{ m.desc }}</div>
+              <div class="muted" style="font-size: var(--fs-base)">{{ m.desc }}</div>
             </div>
           </div>
         </div>
@@ -1397,7 +1397,7 @@ async function fixStrays(v: SegmentView) {
         </div>
 
         <div>
-          <div class="muted" style="font-size: 12px; margin-bottom: 6px">
+          <div class="muted" style="font-size: var(--fs-base); margin-bottom: 6px">
             要插入的镜头（{{ insertPick.length }} / {{ insertCandidates.length }}）
           </div>
           <div v-if="!insertCandidates.length" class="empty" style="padding: 14px">
@@ -1421,7 +1421,7 @@ async function fixStrays(v: SegmentView) {
               </span>
               <span class="insert-title">{{ b.title || '（未命名）' }}</span>
               <span v-if="parkedIds.includes(b.id)" class="tag-chip insert-parked">待编排</span>
-              <span class="muted mono" style="font-size: 11px">{{ beatFrames(b, settings) }}f</span>
+              <span class="muted mono" style="font-size: var(--fs-base)">{{ beatFrames(b, settings) }}f</span>
             </label>
           </div>
           <div class="row" style="gap: 6px; margin-top: 8px">
@@ -1436,7 +1436,7 @@ async function fixStrays(v: SegmentView) {
         </div>
 
         <div>
-          <div class="muted" style="font-size: 12px; margin-bottom: 6px">插入方式</div>
+          <div class="muted" style="font-size: var(--fs-base); margin-bottom: 6px">插入方式</div>
           <div class="stack" style="gap: 6px">
             <label class="insert-mode" :class="{ 'is-on': insertMode === 'gap' }">
               <input v-model="insertMode" type="radio" value="gap" />
@@ -1511,7 +1511,7 @@ async function fixStrays(v: SegmentView) {
   align-items: center;
   gap: 10px;
   padding: 0 2px 6px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
   white-space: nowrap;
 }
@@ -1528,7 +1528,7 @@ async function fixStrays(v: SegmentView) {
   flex: none;
   margin-left: auto;
   padding: 0 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   color: var(--muted);
   background: var(--panel);
@@ -1582,13 +1582,13 @@ async function fixStrays(v: SegmentView) {
   min-width: 0;
 }
 .shot-idx {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 .shot-kind {
   flex: none;
   padding: 0 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   border-radius: 4px;
   white-space: nowrap;
@@ -1596,13 +1596,13 @@ async function fixStrays(v: SegmentView) {
 .shot-dur {
   flex: none;
   margin-left: auto;
-  font-size: 11px;
+  font-size: var(--fs-base);
   white-space: nowrap;
 }
 .shot-dur em {
   margin-left: 1px;
   font-style: normal;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--warn-ink);
 }
 .shot-title {
@@ -1618,7 +1618,7 @@ async function fixStrays(v: SegmentView) {
 }
 .shot-line {
   margin-top: 2px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 15px;
   color: var(--ok-ink);
   white-space: nowrap;
@@ -1627,7 +1627,7 @@ async function fixStrays(v: SegmentView) {
 }
 .shot-sub {
   margin-top: 2px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 14px;
   white-space: nowrap;
   overflow: hidden;
@@ -1647,10 +1647,11 @@ async function fixStrays(v: SegmentView) {
   height: 20px;
   padding: 0;
   font-size: 13px;
+  font-weight: 600;
   line-height: 1;
-  color: var(--muted);
-  background: var(--panel-2);
-  border: 1px solid var(--line);
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px solid var(--click-line);
   border-radius: 4px;
   cursor: pointer;
 }
@@ -1665,7 +1666,7 @@ async function fixStrays(v: SegmentView) {
   gap: 3px;
   height: 20px;
   padding: 0 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   border: 1px solid var(--line);
   border-radius: 5px;
   cursor: text;
@@ -1693,7 +1694,7 @@ async function fixStrays(v: SegmentView) {
 .shot-pad {
   width: 24px;
   padding: 0;
-  font-size: 11px;
+  font-size: var(--fs-base);
   text-align: center;
   color: inherit;
   background: transparent;
@@ -1704,7 +1705,7 @@ async function fixStrays(v: SegmentView) {
 }
 .shot-auto {
   padding: 0 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 18px;
   color: var(--muted-2);
   background: var(--panel-2);
@@ -1716,14 +1717,14 @@ async function fixStrays(v: SegmentView) {
   height: 15px;
   margin-top: 2px;
   padding: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 15px;
   text-align: center;
-  color: var(--muted);
+  color: var(--label);
   background: transparent;
   border: 0;
   border-radius: 4px;
-  opacity: 0.4;
+  opacity: 0.65;
   cursor: pointer;
 }
 .shot-cell:hover .shot-cut {
@@ -1742,7 +1743,7 @@ async function fixStrays(v: SegmentView) {
 .rm-chip {
   flex: none;
   padding: 0 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 17px;
   border-radius: 4px;
   color: var(--muted);
@@ -1767,7 +1768,7 @@ async function fixStrays(v: SegmentView) {
 .seg-state {
   flex: none;
   padding: 0 5px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
   border-radius: 4px;
   white-space: nowrap;
@@ -1799,7 +1800,8 @@ async function fixStrays(v: SegmentView) {
 }
 .seg-link {
   padding: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
   color: var(--accent);
   background: transparent;
   border: 0;
@@ -1814,7 +1816,7 @@ async function fixStrays(v: SegmentView) {
   gap: 8px;
   margin-top: 6px;
   padding: 5px 8px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 16px;
   color: var(--err-ink);
   background: var(--err-soft);
@@ -1831,7 +1833,8 @@ async function fixStrays(v: SegmentView) {
 .seg-invalid-btn {
   flex: none;
   padding: 0 7px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
   line-height: 18px;
   color: var(--err-ink);
   background: #fff;
@@ -1857,17 +1860,18 @@ async function fixStrays(v: SegmentView) {
 }
 .seg-slot-btn {
   flex: none;
-  padding: 0 10px;
-  font-size: 11px;
+  padding: 0 11px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 20px;
-  color: var(--muted);
-  background: transparent;
-  border: 1px dashed var(--line);
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border: 1px dashed var(--click-line);
   border-radius: 10px;
-  /* 0.42 太淡，不 hover 几乎看不见这一口能插段；抬到 0.55 仍然安静 */
-  opacity: 0.55;
+  /* 不 hover 也要看得见这一口能插段：用底色与描边撑起来，而不是靠透明度 */
+  opacity: 0.9;
   cursor: pointer;
-  transition: opacity 0.15s, color 0.15s, border-color 0.15s;
+  transition: opacity 0.15s, color 0.15s, border-color 0.15s, background 0.15s;
 }
 .seg-slot:hover .seg-slot-btn,
 .seg-slot:focus-within .seg-slot-btn,
@@ -1875,9 +1879,10 @@ async function fixStrays(v: SegmentView) {
   opacity: 1;
 }
 .seg-slot-btn:hover {
-  color: var(--accent);
+  color: var(--accent-ink);
   border-color: var(--accent);
   background: var(--accent-soft);
+  opacity: 1;
 }
 
 /* ---------------- 待编排片段 ---------------- */
@@ -1895,7 +1900,7 @@ async function fixStrays(v: SegmentView) {
   font-size: 12.5px;
 }
 .parked-head .muted {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .parked-chips {
   display: flex;
@@ -1929,12 +1934,14 @@ async function fixStrays(v: SegmentView) {
   padding: 5px 8px;
   border-bottom: 1px solid var(--line);
   cursor: pointer;
+  transition: background 0.12s, color 0.12s;
 }
 .insert-row:last-child {
   border-bottom: 0;
 }
 .insert-row:hover {
-  background: var(--panel-2);
+  background: var(--click-bg);
+  color: var(--click-ink);
 }
 .insert-title {
   flex: 1;
@@ -1957,6 +1964,11 @@ async function fixStrays(v: SegmentView) {
   border: 1px solid var(--line);
   border-radius: 6px;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+.insert-mode:hover {
+  border-color: var(--accent-line);
+  background: var(--click-bg);
 }
 .insert-mode.is-on {
   border-color: var(--accent);
@@ -1967,11 +1979,11 @@ async function fixStrays(v: SegmentView) {
 }
 .insert-mode-t {
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 600;
 }
 .insert-mode-d {
   margin-top: 1px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 16px;
 }
@@ -2011,7 +2023,7 @@ async function fixStrays(v: SegmentView) {
 
 /* 统计：纯文字，只有"要你处理"的才上色 */
 .sfbar-fact {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 
@@ -2034,28 +2046,30 @@ async function fixStrays(v: SegmentView) {
 .sfbar-chip {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
-  border: 1px solid transparent;
+  padding: 1px 8px;
+  border: 1px solid var(--click-line);
   border-radius: 5px;
-  background: none;
-  color: var(--muted);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 18px;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 
 .sfbar-chip b {
   margin-left: 5px;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
 }
 
 .sfbar-chip:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--panel-3);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
+  border-color: var(--accent);
 }
 
 .sfbar-chip:disabled {
@@ -2064,14 +2078,16 @@ async function fixStrays(v: SegmentView) {
 }
 
 .sfbar-chip.on {
-  border-color: var(--line-strong);
-  background: var(--panel-3);
-  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 
 .sfbar-chip.t-warn.on {
   color: var(--warn-ink);
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
 }
 
 .sfbar-spacer {
@@ -2092,7 +2108,8 @@ async function fixStrays(v: SegmentView) {
   border: 0;
   background: none;
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   color: var(--accent);
   cursor: pointer;
 }
@@ -2109,20 +2126,22 @@ async function fixStrays(v: SegmentView) {
 }
 
 .shot-padact {
-  padding: 0 6px;
-  border: 1px solid var(--line);
+  padding: 0 7px;
+  border: 1px solid var(--click-line);
   border-radius: 4px;
-  background: var(--panel);
-  color: var(--label);
+  background: var(--click-bg);
+  color: var(--click-ink);
   font-family: inherit;
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 17px;
   cursor: pointer;
 }
 
 .shot-padact:hover:not(:disabled) {
-  border-color: var(--accent-line);
-  color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--click-bg-hover);
 }
 
 .shot-padact:disabled {
@@ -2138,7 +2157,7 @@ async function fixStrays(v: SegmentView) {
   flex-wrap: wrap;
   margin: 0 0 6px;
   padding: 0 2px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--warn-ink);
 }

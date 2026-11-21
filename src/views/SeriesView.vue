@@ -204,7 +204,7 @@ const typeCounts = computed(() =>
             <section class="panel subj-bar">
               <div style="min-width: 0">
                 <div style="font-weight: 600; font-size: 14px">项目主体 {{ subjectCount }}</div>
-                <div class="muted" style="font-size: 12px; margin-top: 3px; line-height: 1.7">
+                <div class="muted" style="font-size: var(--fs-base); margin-top: 3px; line-height: 1.7">
                   <template v-for="(t, i) in typeCounts" :key="t.label">
                     <span v-if="i" class="muted"> · </span>{{ t.label }} {{ t.n }}
                   </template>
@@ -344,26 +344,28 @@ const typeCounts = computed(() =>
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 12px;
-  font-size: 13px;
-  color: var(--muted);
+  padding: 4px 13px;
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--label);
   background: transparent;
   border: 1px solid transparent;
   border-radius: 999px;
   cursor: pointer;
 }
 .ss-item:hover {
-  color: var(--text);
-  background: var(--panel-2);
+  color: var(--click-ink);
+  background: var(--click-bg);
+  border-color: var(--click-line);
 }
 .ss-item.on {
-  color: var(--accent);
+  color: var(--accent-ink);
   background: var(--accent-soft);
-  border-color: var(--accent-line);
-  font-weight: 500;
+  border-color: var(--accent);
+  font-weight: 600;
 }
 .ss-n {
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .ss-item.on .ss-n {

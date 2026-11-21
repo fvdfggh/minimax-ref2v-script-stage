@@ -200,7 +200,7 @@ const hint = computed(() => {
   display: flex;
   align-items: baseline;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--fs-base);
 }
 /* 作用方式下面再接「强度」时，两条标题之间留一点距离，别糊成一段 */
 .str-head.is-sub {
@@ -219,7 +219,7 @@ const hint = computed(() => {
   margin-left: auto;
   padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 16px;
 }
 .str-tag.is-hard {
@@ -240,17 +240,19 @@ const hint = computed(() => {
 .str-btn {
   flex: 1;
   padding: 3px 0;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--click-line);
   border-radius: 5px;
   background: #fff;
-  color: var(--label);
-  font-size: 11px;
-  line-height: 15px;
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 16px;
   cursor: pointer;
 }
 .str-btn:hover {
   border-color: var(--accent-line);
   color: var(--accent-ink);
+  background: var(--click-bg);
 }
 .str-btn.on {
   border-color: var(--accent-line);
@@ -266,12 +268,12 @@ const hint = computed(() => {
 
 .str-aug {
   margin-top: 2px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 .str-hint {
   margin-top: 3px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.45;
   color: var(--muted);
 }

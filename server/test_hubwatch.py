@@ -855,8 +855,12 @@ class WatchdogTest(unittest.TestCase):
         一个字不写。宁可丢这一条，也不能让整条队列陪葬。
         """
         q, _ = self.queue()
-        q.submit(img_meta(label="僵死的那条", body={"prompt": "a"}))
+        first = q.submit(img_meta(label="僵死的那条", body={"prompt": "a"}))
         nxt = q.submit(img_meta(label="后面那条", body={"prompt": "b"}))
+        # 两条常落在同一毫秒，FIFO 会用 id 兜底；这里把先后钉死，
+        # 测的才是「放弃之后队列能继续」，而不是「谁的 id 更小」
+        (q._find(first["id"]) or {})["submittedAt"] = 1_000
+        (q._find(nxt["id"]) or {})["submittedAt"] = 1_001
         running = q._take_next()
         stuck = q.get(running["id"]) or running
         q._in_execute = True

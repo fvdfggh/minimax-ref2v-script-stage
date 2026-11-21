@@ -162,7 +162,7 @@ class MediaLibUnitTest(unittest.TestCase):
         self.assertEqual(len(self.downloads), 2)
 
     def test_download_failure_returns_none(self) -> None:
-        """收不下来必须明确回 None —— 调用方据此退回原来的转发，而不是黑屏。"""
+        """收不下来必须明确回 None —— 调用方据此报 502，不拿远端流顶上。"""
 
         def boom(url: str, target: Path) -> int:
             raise OSError("连不上")
@@ -414,7 +414,7 @@ class ServeFromStoreTest(unittest.TestCase):
         self.assertEqual(body2, self.stub.body)
         self.assertEqual(headers2.get("X-Media-Source"), "media")
 
-        # 收不到片时仍要退回转发（不能让缓存层把播放打死）
+        # 收不到片就明确 502：绝不退回转发对面那份
         other = self._clip_url("http://127.0.0.1:9", index=5)
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._get(other)
@@ -430,8 +430,8 @@ class ServeFromStoreTest(unittest.TestCase):
         self.assertEqual(headers.get("X-Media-Source"), "comfy")
         self.assertFalse((app.HOLDER.ws.root / "media").exists())
 
-    def test_full_film_streams_first_then_local(self) -> None:
-        """整片几百兆：第一次先转发（不让页面为看一眼等下完），后台收完就本地化。"""
+    def test_full_film_collects_before_serving(self) -> None:
+        """整片几百兆：这一下先收完再播 —— 能播就说明字节已经在剧本台里。"""
         qs = urllib.parse.urlencode(
             {
                 "base": self.stub.base,
@@ -443,13 +443,11 @@ class ServeFromStoreTest(unittest.TestCase):
         url = f"http://127.0.0.1:{self.port}/api/comfy/view?{qs}"
         _status, body, headers = self._get(url)
         self.assertEqual(body, self.stub.body)
-        self.assertEqual(headers.get("X-Media-Source"), "comfy")
-
-        deadline = time.time() + 5
-        while time.time() < deadline and medialib.stats()["count"] < 1:
-            time.sleep(0.02)
+        self.assertEqual(headers.get("X-Media-Source"), "media")
         self.assertEqual(medialib.stats()["count"], 1, "整片应该已经收到本地")
 
+        # 收完之后来源断开也不影响：播的还是本地那份
+        self.stub.stop()
         _status, body2, headers2 = self._get(url)
         self.assertEqual(body2, self.stub.body)
         self.assertEqual(headers2.get("X-Media-Source"), "media")

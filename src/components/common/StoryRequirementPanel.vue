@@ -103,7 +103,7 @@ const {
 }
 .sr-len,
 .sr-state {
-  font-size: 11px;
+  font-size: var(--fs-base);
   opacity: 0.62;
   white-space: nowrap;
 }
@@ -115,10 +115,13 @@ const {
   padding: 0;
   border: 0;
   background: transparent;
-  color: inherit;
-  font-size: 11px;
-  opacity: 0.6;
+  color: var(--label);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  opacity: 0.85;
   cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .sr-clear:hover {
   opacity: 1;
@@ -136,30 +139,33 @@ const {
 }
 .sr-preset-lb {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-base);
   opacity: 0.55;
 }
 .sr-chip {
-  padding: 2px 6px;
-  border: 1px solid var(--line);
+  padding: 2px 8px;
+  border: 1px solid var(--click-line);
   border-radius: 4px;
-  background: var(--panel-2);
-  color: inherit;
-  font-size: 11px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 500;
   line-height: 1.5;
   cursor: pointer;
 }
 .sr-chip:hover {
   border-color: var(--accent, #4c8bf5);
+  color: var(--accent-ink, var(--click-ink));
 }
 .sr-chip.on {
   border-color: var(--accent, #4c8bf5);
+  background: var(--accent-soft, var(--click-bg));
   color: var(--accent, #4c8bf5);
-  opacity: 0.75;
+  font-weight: 600;
 }
 .sr-note {
   margin-top: 7px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   opacity: 0.6;
 }

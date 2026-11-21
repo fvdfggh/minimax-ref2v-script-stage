@@ -107,10 +107,11 @@ const waitNote = computed(() => {
   padding: 8px 4px;
   border-radius: 8px;
   cursor: pointer;
-  transition: background 0.12s;
+  transition: background 0.12s, box-shadow 0.12s;
 }
 .hjr:hover {
-  background: var(--panel-2);
+  background: var(--click-bg);
+  box-shadow: inset 3px 0 0 var(--click-line);
 }
 .hjr-dot {
   flex: 0 0 auto;
@@ -159,12 +160,13 @@ const waitNote = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: var(--fs-md);
+  font-weight: 600;
   color: var(--text);
 }
 .hjr-kind {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted-3);
   border: 1px solid var(--line);
   border-radius: 5px;
@@ -172,7 +174,7 @@ const waitNote = computed(() => {
 }
 .hjr-state {
   flex: 0 0 auto;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .hjr[data-tone='err'] .hjr-state {
@@ -183,7 +185,7 @@ const waitNote = computed(() => {
   align-items: baseline;
   gap: 8px;
   margin-top: 1px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .hjr-phase {
@@ -196,7 +198,7 @@ const waitNote = computed(() => {
 .hjr-slow {
   flex: 0 0 auto;
   color: var(--warn);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .hjr-dur {
   flex: 1 0 auto;
@@ -204,7 +206,7 @@ const waitNote = computed(() => {
 }
 .hjr-l3 {
   margin-top: 2px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -212,7 +214,7 @@ const waitNote = computed(() => {
 .hjr-out {
   color: var(--accent);
   text-decoration: none;
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .hjr-out:hover {
   text-decoration: underline;

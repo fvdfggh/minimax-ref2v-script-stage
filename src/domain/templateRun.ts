@@ -164,29 +164,32 @@ export function buildTemplateBatch(plans: TemplatePackOptions[]): PackBuildInput
 /**
  * 收产物要交给后端的参数：**出处** + 试次 id（后端据此定文件名）。
  *
- * 不给 ComfyUI 的文件名：目录结构与命名是那套节点的实现细节，让前端猜它，
- * 换一版节点就全错。段号 + 节点 + 工作流 + 运行台地址已经足够定位。
+ * 原生链路下产物的坐标就是「哪次任务 + 第几段」。任务表被清档时，后端还能
+ * 按 `h3JobId` + `base` 直接向 h3svc 取片；只给段号/节点/工作流的话，
+ * 换一版实现就全对不上了。
  */
 export interface TemplateClipSource {
   id: string
   base: string
-  nodeId: string
-  workflowName: string
+  /** runwatch 任务 id */
+  jobId?: string
+  /** h3svc 任务 id */
+  h3JobId?: string
   index: number
-  /** 一采 */
+  /** 一采（原生任务每段只有一份最终片，仅作备注） */
   variant: '1st'
   episodeId: string
 }
 
-/** 从试次的出处推出「怎么收这一份」；没有出处（没认出导演节点）就收不了 */
+/** 从试次的出处推出「怎么收这一份」；没有出处（没记下任务）就收不了 */
 export function clipSourceOf(trial: Pick<TemplateTrial, 'id' | 'clip'>): TemplateClipSource | null {
   const c = trial.clip
   if (!c) return null
   return {
     id: trial.id,
     base: c.baseUrl,
-    nodeId: c.nodeId,
-    workflowName: c.workflowName,
+    jobId: c.jobId,
+    h3JobId: c.h3JobId,
     index: c.index,
     variant: '1st',
     episodeId: c.episodeId
@@ -196,18 +199,18 @@ export function clipSourceOf(trial: Pick<TemplateTrial, 'id' | 'clip'>): Templat
 /**
  * 提交那一刻就能记下的**出处**（不是产物）：这一段将来从哪儿收。
  *
- * 不用等跑完、也不用问后台台账：段号 + 一采 + 工作流 + 节点是确定性的。
- * 收的时机是「跑完之后」—— 进生成模块时扫一遍，收到就写 `video`。
+ * 提交成功后任务 id 已经确定，不用等跑完；收的时机是「跑完之后」——
+ * 进生成模块时扫一遍，收到就写 `video`。
  */
 export function clipOfJob(
-  job: { baseUrl: string; directorNodeId: string; workflowName: string },
+  job: { id: string; promptId: string; baseUrl: string },
   index = 0,
   episodeId = ''
 ): TemplateClip {
   return {
     baseUrl: job.baseUrl,
-    nodeId: job.directorNodeId,
-    workflowName: job.workflowName,
+    jobId: job.id,
+    h3JobId: job.promptId,
     index,
     episodeId
   }

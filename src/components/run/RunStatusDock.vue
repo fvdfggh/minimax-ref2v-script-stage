@@ -24,7 +24,7 @@ import { NButton } from 'naive-ui'
 import { useRunStore, type RunJob } from '@/stores/run'
 import { useHubStore } from '@/stores/hub'
 import { useAuthStore } from '@/stores/auth'
-import { aggregate, isActiveStatus, recentFinish } from '@/domain/runStatus'
+import { aggregate, isActiveStatus, phaseText, recentFinish } from '@/domain/runStatus'
 import { hubIsActive } from '@/domain/hubStatus'
 import type { HubJob } from '@/domain/hubJob'
 import { serverByUrl, shortHost } from '@/domain/comfyServer'
@@ -75,7 +75,7 @@ const listJobs = computed<RunJob[]>(() => {
 /**
  * 按机器分组。
  *
- * 几台 ComfyUI 并行的时候，「3 个任务在跑」这种汇总没有意义 —— 用户要知道的是
+ * 几台 h3svc 并行的时候，「3 个任务在跑」这种汇总没有意义 —— 用户要知道的是
  * 「4090 上跑了两个、A100 空着」。只有一台机器时不出组标题，免得给常规场景
  * 平白加一行噪音。
  */
@@ -117,7 +117,7 @@ function openRun(episodeId?: string) {
   if (episodeId) router.push(`/p/${episodeId}`)
   else router.push('/studio?view=comfy')
 }
-/** 展开态底部那个入口：去运行台的 ComfyUI 任务列表（跨集，含看守状态） */
+/** 展开态底部那个入口：去运行台的出片任务列表（跨集，含看守状态） */
 function toStatusPage() {
   void router.push('/studio?view=comfy')
 }
@@ -227,7 +227,9 @@ onUnmounted(() => {
         </span>
         <span class="dock-line2">
           <template v-if="agg.count">
-            {{ agg.known ? `${agg.percent}%` : `${agg.count} 个待开跑` }}
+            <template v-if="agg.known">{{ agg.percent }}%</template>
+            <template v-else>{{ agg.count }} 个待开跑</template>
+            <template v-if="head && phaseText(head)"> · {{ phaseText(head) }}</template>
             <template v-if="agg.count > 1"> · {{ agg.count }} 个任务</template>
           </template>
           <template v-else-if="activeHub.length">
@@ -315,7 +317,8 @@ onUnmounted(() => {
   color: var(--text);
 }
 .dock-pill:hover {
-  border-color: var(--line-strong);
+  border-color: var(--click-line);
+  background: var(--click-bg);
 }
 .dock-dot {
   flex: 0 0 auto;
@@ -347,7 +350,7 @@ onUnmounted(() => {
   flex: 1 1 auto;
 }
 .dock-line1 {
-  font-size: 12px;
+  font-size: var(--fs-base);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -356,7 +359,7 @@ onUnmounted(() => {
   font-weight: 600;
 }
 .dock-line2 {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -398,16 +401,20 @@ onUnmounted(() => {
   font-weight: 600;
 }
 .dock-x {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1;
+  border: 1px solid var(--click-line);
+  border-radius: 4px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-base);
+  font-weight: 600;
+  line-height: 16px;
   cursor: pointer;
-  padding: 0 2px;
+  padding: 0 5px;
 }
 .dock-x:hover {
-  color: var(--text);
+  color: var(--err-ink);
+  border-color: var(--err-line);
+  background: var(--err-soft);
 }
 .dock-list {
   padding: 4px 8px;
@@ -420,7 +427,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   padding: 6px 4px 2px;
-  font-size: 11px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .dock-group-name {
@@ -437,7 +444,7 @@ onUnmounted(() => {
   background: var(--panel-2);
 }
 .dock-src {
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   white-space: nowrap;
 }
 </style>

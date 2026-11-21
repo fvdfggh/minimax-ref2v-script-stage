@@ -93,19 +93,19 @@ describe('试次底稿', () => {
 })
 
 /**
- * 产物口径：**剧本台自己存，不指向 ComfyUI 的缓存槽**。
+ * 产物口径：**剧本台自己存，不指向外部节点的缓存槽**。
  *
  * 试次里记两样东西：出处（`clip`，从哪儿收）和收好之后的本地文件名（`video`）。
- * 绝不记拼好的 `/api/comfy/clip?...` 地址 —— 那段缓存会被清、会被顶、换台机器
- * 打开就 404，而试次是几个月后还要回看的实验记录。
+ * 出处只记任务 id —— 缓存会被清、会被顶、换台机器打开就 404，而试次是几个月后
+ * 还要回看的实验记录。
  */
 describe('产物：记出处、存本地', () => {
   it('出处恒为 index 0 —— 一条模板只有一段', () => {
-    const clip = clipOfJob({ baseUrl: 'http://a:8188', directorNodeId: 'node7', workflowName: 'wf_x' })
+    const clip = clipOfJob({ id: 'job7', promptId: 'h3-7', baseUrl: 'http://a:8190' })
     expect(clip).toEqual({
-      baseUrl: 'http://a:8188',
-      nodeId: 'node7',
-      workflowName: 'wf_x',
+      baseUrl: 'http://a:8190',
+      jobId: 'job7',
+      h3JobId: 'h3-7',
       index: 0,
       episodeId: ''
     })
@@ -114,13 +114,13 @@ describe('产物：记出处、存本地', () => {
   it('交给后端的是出处参数，不是拼好的播放地址', () => {
     const src = clipSourceOf({
       id: 'tr_demo',
-      clip: clipOfJob({ baseUrl: 'http://a:8188', directorNodeId: 'node7', workflowName: 'wf_x' })
+      clip: clipOfJob({ id: 'job7', promptId: 'h3-7', baseUrl: 'http://a:8190' })
     })
     expect(src).toEqual({
       id: 'tr_demo',
-      base: 'http://a:8188',
-      nodeId: 'node7',
-      workflowName: 'wf_x',
+      base: 'http://a:8190',
+      jobId: 'job7',
+      h3JobId: 'h3-7',
       index: 0,
       variant: '1st',
       episodeId: ''

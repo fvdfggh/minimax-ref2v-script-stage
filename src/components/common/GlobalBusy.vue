@@ -116,14 +116,14 @@ onUnmounted(() => {
 }
 .gb-more,
 .gb-wait {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
 }
 .gb-wait {
   font-variant-numeric: tabular-nums;
 }
 .gb-hint {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 1.6;
   color: var(--muted-3);
 }

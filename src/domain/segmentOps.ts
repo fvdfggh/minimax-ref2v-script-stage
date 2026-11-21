@@ -312,55 +312,71 @@ export function patchPromptInputs(
 
 /* ------------------------------ 分段导出 ------------------------------ */
 
+/**
+ * h3svc 导出的一条成片。
+ *
+ * 原生链路不再有「ComfyUI 机器上的绝对路径」这回事：h3svc 把片拼在它自己的
+ * 导出目录里。前端只需要「这条片覆盖哪几段 + 是从哪次任务导的」——留档要靠
+ * 后一个，播放也走留档那一份（剧本台不放指向对面磁盘的播放地址）。
+ */
 export interface ExportedFile {
-  /** ComfyUI 机器上的绝对路径（原样，给"复制路径"用） */
-  path: string
-  /** 能经剧本台后端播放的文件名 */
+  /** 这条片覆盖的段索引（逐段模式恰好一个；连段模式是一串相邻段） */
+  segments: number[]
+  /** h3svc 上的文件名 */
   filename: string
-  /** `output/` 下的相对目录，交给 /api/comfy/view 的 subfolder */
-  subfolder: string
+  bytes: number
+  /** 从哪次任务导的（留档时交给后端在任务表里定位） */
+  jobId: string
+  h3JobId: string
+  base: string
 }
 
 export interface SegmentExportResult {
   files: ExportedFile[]
   skipped: Array<{ index: number; reason: string }>
-  /** 导出目录（ComfyUI 机器上的路径） */
+  /** 导出目录（h3svc 机器上的路径，只作展示） */
   exportDir: string
   mode: string
   source: string
 }
 
-/**
- * 导出文件的绝对路径 → `/api/comfy/view` 认识的三元组。
- *
- * 导出的 mp4 落在 `output/minimax_segment_export/<node>/`，而 `/view` 只认
- * "相对 output 的 subfolder + 文件名"。切不出这个前缀（用户配了自定义输出
- * 目录）就返回 null —— 那就只显示路径，别拼一个必然 404 的链接出来。
- */
-export function splitExportedPath(path: string): { filename: string; subfolder: string } | null {
-  const norm = String(path || '').replace(/\\/g, '/')
-  const marker = '/output/'
-  const at = norm.lastIndexOf(marker)
-  if (at < 0) return null
-  const rel = norm.slice(at + marker.length)
-  const slash = rel.lastIndexOf('/')
-  if (slash < 0) return null
-  const filename = rel.slice(slash + 1)
-  if (!filename) return null
-  return { filename, subfolder: rel.slice(0, slash) }
+/** 导出结果属于哪次任务（后端按任务分别导出，解析时要把它带进每条文件） */
+export interface ExportOwner {
+  jobId: string
+  h3JobId: string
+  base: string
 }
 
 /**
- * 解析 `segment_export` 的响应。
+ * 解析后端 `POST /api/run/jobs/{id}/export` 的响应。
  *
- * 节点返回 `{ files: string[], skipped: [{index, reason}], export_dir, mode, source }`；
- * 失败的段不是异常，而是列在 `skipped` 里 —— 千万别当成功一笔带过，
- * 否则用户以为导了 4 段，实际只出了 2 段。
+ * h3svc 回 `{files: [{name, bytes, content_type, segments}], skipped: [...],
+ * export_dir, mode, source}`。失败的段不是异常，而是列在 `skipped` 里 ——
+ * 千万别当成功一笔带过，否则用户以为导了 4 段，实际只出了 2 段。
  */
-export function parseExportResult(json: unknown): SegmentExportResult {
+export function parseExportResult(json: unknown, owner: ExportOwner): SegmentExportResult {
   const root = (json ?? {}) as Record<string, unknown>
   if (typeof root.error === 'string' && root.error) throw new Error(root.error)
-  const files = Array.isArray(root.files) ? root.files.map((f) => String(f)) : []
+  const filesRaw = Array.isArray(root.files) ? root.files : []
+  const files: ExportedFile[] = []
+  for (const raw of filesRaw) {
+    const row = (raw ?? {}) as Record<string, unknown>
+    const name = String(row.name ?? '').trim()
+    if (!name) continue
+    const segments = Array.isArray(row.segments)
+      ? row.segments
+          .map((v) => Number(v))
+          .filter((n) => Number.isInteger(n) && n >= 0)
+      : []
+    files.push({
+      segments,
+      filename: name,
+      bytes: Number(row.bytes ?? 0),
+      jobId: owner.jobId,
+      h3JobId: owner.h3JobId,
+      base: owner.base
+    })
+  }
   const skippedRaw = Array.isArray(root.skipped) ? root.skipped : []
   const skipped = skippedRaw.map((s) => {
     const row = (s ?? {}) as Record<string, unknown>
@@ -370,14 +386,7 @@ export function parseExportResult(json: unknown): SegmentExportResult {
     }
   })
   return {
-    files: files.map((path) => {
-      const tail = splitExportedPath(path)
-      return {
-        path,
-        filename: tail?.filename ?? path,
-        subfolder: tail?.subfolder ?? ''
-      }
-    }),
+    files,
     skipped,
     exportDir: String(root.export_dir ?? ''),
     mode: String(root.mode ?? ''),

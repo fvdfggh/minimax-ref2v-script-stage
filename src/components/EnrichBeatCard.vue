@@ -104,6 +104,7 @@ import {
   TEMPLATE_VIDEO_STRENGTH,
   VIDEO_LABEL_PREFIXES,
   applyGateOf,
+  beatSubjectsForTemplate,
   clipOfApply,
   stripWhiteCaption,
   trialOfApply,
@@ -113,7 +114,8 @@ import {
   videoRefNote,
   whiteClipLabelOf,
   whiteLabelOf,
-  whiteRefCaption
+  whiteRefCaption,
+  whiteTextForBeat
 } from '@/domain/templateApply'
 import PickTiles from '@/components/common/PickTiles.vue'
 import ImageGenModal from '@/components/ImageGenModal.vue'
@@ -1397,7 +1399,7 @@ const templates = useShotTemplateStore()
  * 只等弹窗打开才载入的话，胶囊上的模板名会先显示"已删除"再变回来 ——
  * `load()` 是幂等的（内部认 loaded 标记），几十张卡各调一次也只读一遍。
  */
-templates.load()
+void templates.load()
 
 function openTemplates(lane: TemplateLane) {
   tplLane.value = lane
@@ -1427,9 +1429,12 @@ function markTemplateUsed(t: ShotTemplate, mode: ApplyMode, trialId?: ID) {
 /**
  * 选用一条模板 —— 按**作用方式**分三条完全不同的路：
  *
- *   prompt —— 写进镜头 / 画面描述。落哪一栏由模板自己的 `lane` 决定，不由
- *             点开它的那颗图标决定（从摄像机进来点了一条招式，那句话写的是
- *             人身怎么动，塞进镜头栏就是错位的提示词）。
+ *   prompt —— 把模板的**文字**写进这一拍。
+ *             提示词模板带一句正文，按 `lane` 落进镜头或画面描述 —— 落哪一栏
+ *             由模板自己决定，不由点开它的那颗图标决定（从摄像机进来点了一条
+ *             招式，那句话写的是人身怎么动，塞进镜头栏就是错位的提示词）。
+ *             白模模板的正文是按槽位现拼的：站位进画面描述、机位进镜头描述，
+ *             `<Subject N>` 换成这一拍真正绑定的主体名字。
  *   video  —— 把模板的**影像**当参考视频：`actAs: 'reference'` 让它只进
  *             `refVideos`，不占时间轴、不抢帧位。影像有两种来源 —— 提示词模板
  *             是试拍成片（AI 按这句跑出来的），白模模板是预演录像（灰模在台上
@@ -1450,6 +1455,22 @@ async function onPickTemplate(t: ShotTemplate, mode: ApplyMode) {
   }
 
   if (mode === 'prompt') {
+    if (t.kind === 'white') {
+      const subjects = beatSubjectsForTemplate(b.value, props.entityById, langOf(props.settings))
+      const { stage, camera } = whiteTextForBeat(t, subjects)
+      // 画面描述在前、镜头描述在后：打包时 detailed_description 就是按这个顺序拼的
+      dVisual.value = stage
+      dDirection.value = camera
+      touch()
+      markTemplateUsed(t, mode)
+      message.success(
+        subjects.length
+          ? `已把「${t.name}」的站位写进画面描述、机位写进镜头描述（主体：${subjects.join('、')}），可继续编辑`
+          : `本拍还没绑定主体：只写进了「${t.name}」的机位；站位要先绑定主体再来`,
+        { duration: 4200 }
+      )
+      return
+    }
     const lane = laneOf(t)
     if (LANE_FIELD[lane] === 'visualDesc') dVisual.value = t.line
     else dDirection.value = t.line
@@ -2717,7 +2738,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-idx {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   min-width: 18px;
 }
 .ebc-title {
@@ -2744,7 +2765,7 @@ function setEnriched(v: boolean) {
 .ebc-dur {
   margin-left: auto;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   white-space: nowrap;
 }
 /*
@@ -2761,13 +2782,13 @@ function setEnriched(v: boolean) {
   gap: 2px;
   margin-left: auto;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   white-space: nowrap;
 }
 .ebc-dur-in {
   width: 42px;
   --n-height: 20px !important;
-  --n-font-size: 11.5px !important;
+  --n-font-size: var(--fs-base) !important;
   --n-padding-left: 3px !important;
   --n-padding-right: 2px !important;
   --n-color: transparent !important;
@@ -2783,7 +2804,7 @@ function setEnriched(v: boolean) {
   text-align: right;
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 /*
  * 焦点态兜底：naive-ui 靠 JS 打上的 .n-input--focus 类来翻底色 / 描边，
@@ -2804,31 +2825,33 @@ function setEnriched(v: boolean) {
 }
 .ebc-dur-unit {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-base);
 }
 .ebc-dur-sep {
   color: var(--line-strong);
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 .ebc-dur-sec {
   color: var(--muted-3);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
 }
 .ebc-dur-reset {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   padding: 0;
-  border: none;
+  border: 1px solid var(--click-line);
   border-radius: 3px;
-  background: transparent;
-  color: var(--muted-3);
-  font-size: 11px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 600;
   line-height: 14px;
   cursor: pointer;
 }
 .ebc-dur-reset:hover {
-  background: var(--hover);
-  color: var(--text-2);
+  background: var(--click-bg-hover);
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 /* 配音比片段长：台词会被截断，点一下按配音延长 */
 .ebc-dur-warn {
@@ -2840,7 +2863,7 @@ function setEnriched(v: boolean) {
   border-radius: 3px;
   background: var(--err-soft);
   color: var(--err-ink);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 14px;
   white-space: nowrap;
   cursor: pointer;
@@ -2850,7 +2873,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-state {
   flex: none;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 17px;
   padding: 0 8px;
   border-radius: 999px;
@@ -2862,7 +2885,7 @@ function setEnriched(v: boolean) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 17px;
   padding: 0 6px;
   border-radius: 999px;
@@ -2895,14 +2918,16 @@ function setEnriched(v: boolean) {
   background: none;
   padding: 0;
   margin-left: 1px;
-  font-size: 12px;
+  font-size: var(--fs-base);
+  font-weight: 600;
   line-height: 1;
-  color: inherit;
-  opacity: 0.55;
+  color: var(--label);
+  opacity: 0.85;
   cursor: pointer;
 }
 .ebc-tpl-x:hover {
   opacity: 1;
+  color: var(--err-ink);
 }
 .ebc-state.is-err {
   background: var(--err-soft);
@@ -2934,7 +2959,7 @@ function setEnriched(v: boolean) {
   align-items: center;
   gap: 3px;
   padding: 1px 7px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   line-height: 18px;
   color: var(--text);
   background: var(--panel-2);
@@ -2946,12 +2971,12 @@ function setEnriched(v: boolean) {
 .ebc-kv i {
   font-style: normal;
   color: var(--muted-3);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
 }
 .ebc-kv em {
   font-style: normal;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
 }
 .ebc-kv.dim {
   background: transparent;
@@ -3018,7 +3043,7 @@ function setEnriched(v: boolean) {
   white-space: nowrap;
 }
 .ebc-quote-s {
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   flex: none;
 }
@@ -3037,11 +3062,12 @@ function setEnriched(v: boolean) {
   flex: none;
 }
 .ebc-vo-modes button {
-  padding: 0 6px;
+  padding: 0 7px;
   height: 18px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   line-height: 18px;
-  color: var(--muted);
+  color: var(--label);
   background: transparent;
   border: 0;
   border-radius: 4px;
@@ -3049,6 +3075,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-vo-modes button:hover {
   color: var(--ok-ink);
+  background: var(--ok-soft);
 }
 .ebc-vo-modes button.on {
   color: var(--ok-ink);
@@ -3057,7 +3084,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-vo-note {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
   flex: none;
 }
@@ -3065,7 +3092,7 @@ function setEnriched(v: boolean) {
   margin-left: 5px;
   padding: 0 5px;
   font-style: normal;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   color: var(--ok-ink);
   background: var(--ok);
   border-radius: 3px;
@@ -3101,14 +3128,14 @@ function setEnriched(v: boolean) {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: var(--fs-base);
   color: var(--muted);
   line-height: 16px;
   white-space: nowrap;
 }
 .ebc-lb-sub {
   font-style: normal;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   color: var(--muted-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3121,7 +3148,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-need {
   font-style: normal;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   padding: 0 5px;
   color: var(--err-ink);
   background: var(--err-soft);
@@ -3129,7 +3156,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-hint {
   margin-top: 3px;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--muted);
 }
@@ -3266,7 +3293,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-mat-lb {
   flex: none;
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 15px;
   color: var(--muted-2);
   white-space: nowrap;
@@ -3315,7 +3342,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-mat-slot:hover {
   border-color: var(--accent);
-  background: var(--hover);
+  background: var(--click-bg-hover);
 }
 .ebc-mat-slot-main {
   display: flex;
@@ -3327,7 +3354,8 @@ function setEnriched(v: boolean) {
   padding: 5px 6px 2px;
   border: none;
   background: transparent;
-  color: var(--muted);
+  color: var(--label);
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
   overflow: hidden;
@@ -3365,7 +3393,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-mat-slot-lb {
   padding-left: 16px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 13px;
   color: var(--text-2);
 }
@@ -3375,7 +3403,7 @@ function setEnriched(v: boolean) {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   line-height: 12px;
   color: var(--muted-3);
   word-break: break-word;
@@ -3391,7 +3419,7 @@ function setEnriched(v: boolean) {
   border-radius: 4px;
   background: transparent;
   color: var(--muted-3);
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 12px;
   cursor: pointer;
   opacity: 0;
@@ -3426,7 +3454,7 @@ function setEnriched(v: boolean) {
   border-radius: 3px;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   line-height: 12px;
   white-space: nowrap;
@@ -3513,7 +3541,7 @@ function setEnriched(v: boolean) {
 .ebc-mat-sel :deep(.n-base-selection-input),
 .ebc-mat-sel :deep(.n-base-selection-input__content),
 .ebc-mat-sel :deep(.n-base-selection-placeholder) {
-  font-size: 10.5px !important;
+  font-size: var(--fs-sm) !important;
   font-weight: 600;
   color: var(--accent-ink);
   line-height: 18px;
@@ -3545,7 +3573,7 @@ function setEnriched(v: boolean) {
   border-radius: 3px;
   background: rgba(250, 244, 232, 0.95);
   color: var(--warn-ink);
-  font-size: 9px;
+  font-size: var(--fs-xs);
   line-height: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -3560,7 +3588,7 @@ function setEnriched(v: boolean) {
   height: 18px;
 }
 .ebc-mat-sel :deep(.n-base-suffix .n-base-icon) {
-  font-size: 11px;
+  font-size: var(--fs-base);
 }
 
 /* 删除：悬停才露，避免一排 × 抢注意力 */
@@ -3576,7 +3604,7 @@ function setEnriched(v: boolean) {
   border-radius: 50%;
   background: #fff;
   color: var(--err-ink);
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1;
   cursor: pointer;
   opacity: 0;
@@ -3620,7 +3648,7 @@ function setEnriched(v: boolean) {
   background: rgba(255, 232, 191, 0.96);
   border: 1px solid rgba(201, 138, 22, 0.55);
   color: var(--warn-ink);
-  font-size: 9px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   line-height: 12px;
   pointer-events: none;
@@ -3647,7 +3675,7 @@ function setEnriched(v: boolean) {
   border-radius: 3px;
   background: rgba(255, 255, 255, 0.92);
   color: var(--accent-ink);
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 14px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -3781,7 +3809,7 @@ function setEnriched(v: boolean) {
   padding: 0 3px;
   border-radius: 3px;
   background: var(--ok-line);
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   line-height: 14px;
 }
 .ebc-mat-card.is-video .ebc-mat-kind {
@@ -3790,7 +3818,7 @@ function setEnriched(v: boolean) {
 .ebc-mat-card-name {
   flex: 1;
   min-width: 0;
-  font-size: 10.5px;
+  font-size: var(--fs-sm);
   line-height: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3803,7 +3831,7 @@ function setEnriched(v: boolean) {
   padding: 0 3px;
   border-radius: 3px;
   background: rgba(255, 255, 255, 0.85);
-  font-size: 9px;
+  font-size: var(--fs-xs);
   line-height: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -3841,7 +3869,7 @@ function setEnriched(v: boolean) {
 }
 .ebc-mat-card-lb {
   flex: none;
-  font-size: 9.5px;
+  font-size: var(--fs-xs);
   line-height: 14px;
   color: var(--ok-ink);
 }
@@ -3862,11 +3890,12 @@ function setEnriched(v: boolean) {
   height: 56px;
   padding: 0;
   flex: none;
-  border: 1px dashed var(--line-strong);
+  border: 1px dashed var(--click-line);
   border-radius: 6px;
-  background: #fff;
-  color: var(--muted);
-  font-size: 10.5px;
+  background: var(--click-bg);
+  color: var(--click-ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
   cursor: pointer;
 }
 .ebc-mat-add .ebc-mat-plus {
@@ -3885,12 +3914,12 @@ function setEnriched(v: boolean) {
   flex-direction: row;
   gap: 1px;
   border-radius: 5px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 1;
   white-space: nowrap;
 }
 .ebc-mat-add.is-txt .ebc-mat-plus {
-  font-size: 11px;
+  font-size: var(--fs-base);
   line-height: 1;
 }
 /* 配置口用实线：它不传文件，是"先把要什么写下来"，和上传口长得一样会点错 */
@@ -3963,7 +3992,7 @@ function setEnriched(v: boolean) {
   top: -4px;
   width: 13px;
   height: 13px;
-  font-size: 10px;
+  font-size: var(--fs-sm);
 }
 .v-compact .ebc-mat-card {
   width: auto;
@@ -3981,7 +4010,7 @@ function setEnriched(v: boolean) {
   display: inline-block;
 }
 .v-compact .ebc-mat-card-name {
-  font-size: 10px;
+  font-size: var(--fs-sm);
   line-height: 12px;
 }
 .v-compact .ebc-mat-play {

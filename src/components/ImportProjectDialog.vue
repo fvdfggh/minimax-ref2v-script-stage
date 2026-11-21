@@ -87,7 +87,7 @@ function close(): void {
         <n-spin v-if="busy" size="small" />
         <template v-else>
           <div style="font-size: 13.5px; margin-bottom: 6px">把项目包拖到这里</div>
-          <div class="muted" style="font-size: 12px">
+          <div class="muted" style="font-size: var(--fs-base)">
             或点下面按钮选文件（.zip）
             <InfoTip size="sm" :width="280" text="项目包里有项目、各集、素材和音色包；导入是新建一份，不会覆盖本机已有的同名项目。" />
           </div>

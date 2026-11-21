@@ -30,6 +30,7 @@ import { useTemplateCastStore } from '@/stores/templateCast'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
 import { useViewActive } from '@/composables/keepAliveView'
+import { backendListTemplateAssets } from '@/core/backend'
 import { resolveConfigBase } from '@/domain/comfyServer'
 import type { ShotTemplate, TemplateCastKind, TemplateKind } from '@/domain/shotTemplate'
 
@@ -41,8 +42,28 @@ const run = useRunStore()
 const workflow = useWorkflowStore()
 const activated = useViewActive()
 
-store.load()
+/**
+ * 补录：assets 里有白模录像、库里却没试次。
+ *
+ * 早期构建只上传录像、不写试次，卡片拿不到 `whiteClip`，有白模也只能显示
+ * 占位。读一次文件清单交给 store 补——幂等，已经在试次里的不会再补。
+ * 失败不打扰用户：卡面退回占位，下次进页面再试。
+ */
+async function adoptRecordings(): Promise<void> {
+  try {
+    store.adoptRecordedClips(await backendListTemplateAssets())
+  } catch {
+    /* 后端暂时连不上，等下次载入 */
+  }
+}
+
+void store.load().then(adoptRecordings)
 void cast.load()
+
+/** 读库失败时的手动重试（后端刚起来、网络刚恢复都走这里） */
+function reloadLibrary(): void {
+  void store.load(true).then(adoptRecordings)
+}
 
 /* ── 运行：工作流 + 运行配置，整页唯一一份 ───────────────────────── *
  *
@@ -102,16 +123,12 @@ async function probeRun(): Promise<void> {
   }
 }
 
-let autoProbed = false
-watch(
-  runBase,
-  (url) => {
-    if (!url || autoProbed) return
-    autoProbed = true
-    void probeRun()
-  },
-  { immediate: true }
-)
+/*
+ * 换一台运行配置就重新探一次：以前只探开机后的第一台，切到另一台机器时
+ * 灯还挂着上一台的结论 —— 明明连不上，灯却是绿的。`probeServer` 自己
+ * 有并发去重与失败熔断，连点也不会打爆。
+ */
+watch(runBase, () => void probeRun(), { immediate: true })
 
 /* ── 地址栏 ───────────────────────────────────────────────────────── */
 
@@ -148,7 +165,7 @@ watch(
 )
 
 onActivated(() => {
-  store.load()
+  void store.load().then(adoptRecordings)
   void cast.load()
   openId.value = String(route.query.t ?? '')
   seedIds.value = String(route.query.r ?? '').split(',').filter(Boolean)
@@ -210,8 +227,13 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
     <header class="tpl-head">
       <TopTabs />
       <span class="tpl-note">
-        白模 {{ store.counts.white }} · 提示词 {{ store.counts.prompt }} · 试次 {{ store.counts.trials }}
+        <template v-if="!store.loaded">
+          {{ store.loading ? '模板库载入中…' : `模板库没载入：${store.error || '未知原因'}` }}
+        </template>
+        <template v-else>白模 {{ store.counts.white }} · 提示词 {{ store.counts.prompt }} · 试次 {{ store.counts.trials }}</template>
       </span>
+      <n-button v-if="!store.loaded && !store.loading" size="tiny" @click="reloadLibrary">重试</n-button>
+      <span v-else-if="store.error" class="tpl-note err" :title="store.error">后台存储异常</span>
     </header>
 
     <!-- 运行：工作流 + 运行配置 + 参数，独立一条横栏放在三栏之上，整页共用 -->
@@ -238,19 +260,34 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
         提交到 <span class="mono">{{ runCfg.baseUrl }}</span>
       </span>
       <!--
-        目标机状态灯：连不上时就地给结论 + 一个重试，不让「没连上」变成
-        无声的 502。没探过（live.at 为 0）就不显示，免得进页先闪一下红的。
+        目标机状态灯：常显，三种结论（没探过 / 在线 / 连不上）都能点。
+        以前「没探过」整颗灯不渲染，用户看不出是没探还是坏了；现在
+        没探过就明说「未探测 · 点一下」，连不上也能原地重试。
       -->
       <button
-        v-if="runLive?.at"
+        v-if="runBase"
         class="tpl-run-live"
-        :class="runLive.ok ? 'ok' : 'bad'"
-        :title="runLive.ok ? '点一下重新探活' : `${runLive.detail || '没有响应'}（点一下重试）`"
+        :class="!runLive?.at ? '' : runLive.ok ? 'ok' : 'bad'"
+        :title="
+          !runLive?.at
+            ? '还没探过这台机器，点一下探活'
+            : runLive.ok
+              ? '点一下重新探活'
+              : `${runLive.detail || '没有响应'}（点一下重试）`
+        "
         :disabled="probingRun"
         @click="probeRun"
       >
         <span class="dot" />
-        {{ probingRun ? '探测中…' : runLive.ok ? `在线 · 队列 ${runLive.queuePending}` : '连不上 · 重试' }}
+        {{
+          probingRun
+            ? '探测中…'
+            : !runLive?.at
+              ? '未探测 · 点一下'
+              : runLive.ok
+                ? `在线 · 队列 ${runLive.queuePending}`
+                : '连不上 · 重试'
+        }}
       </button>
     </div>
 
@@ -261,6 +298,7 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
         :items="shown"
         :active-id="openId"
         :selected-ids="selectedIds"
+        :selectable="!batchMode"
         @open="open"
         @toggle-select="toggleSelect"
         @start-batch="() => startBatch(selectedIds)"
@@ -289,19 +327,31 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
       />
 
       <div v-else class="tpl-right blank">
+        <!-- 地址栏带着 ?t= 却找不到：多半是这条已经删了，或换了数据目录。别只给一片空白 -->
+        <template v-if="store.loaded && openId">
+          <div class="blank-title">这条模板不在了</div>
+          <p class="blank-body">
+            地址里的 id（<span class="mono">{{ openId }}</span>）在库里找不到 —— 可能已被删除，
+            或者现在连的是另一份数据目录。
+          </p>
+          <n-button size="small" @click="backToLibrary">回到库首页</n-button>
+        </template>
+        <template v-else>
         <div class="blank-title">选一张卡片，右侧进试拍台</div>
         <p class="blank-body">
-          两类模板走同一副骨架：画面 → 节奏 → 提交 prompt；取证（条件、三条通道、试次）折在底部一条带子上。
+          两类模板走同一副骨架：画面 → 节奏 → 提示词正文；取证（条件、三条通道、试次）折在底部一条带子上。
           区别只在「画面」这一栏怎么表达 —— 白模摆出来，提示词写出来。
         </p>
         <p class="blank-body">
-          卡片上的动图是这条模板最近一次收进剧本台的片子（前 2.5 秒循环），点开看全片。
+          卡片上的动图是这条模板最近一次收进剧本台的片子（前 2.5 秒循环），点开看全片；
+          白模模板录过整镜预演的，卡上直接播那段录像。
         </p>
         <div class="blank-legend">
           <span class="lg"><b>模</b>白模模板 · 摆出来：站位、动作、机位可拖可看</span>
           <span class="lg"><b>词</b>提示词模板 · 写出来：一句话交给模型</span>
           <span class="lg"><b>验收</b>勾满才算验过，收录由人决定</span>
         </div>
+        </template>
       </div>
     </div>
 
@@ -340,9 +390,14 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
 }
 .tpl-note {
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--label);
   white-space: nowrap;
+}
+/* 后台存储异常（写不进去）：只提示、不挡编辑，下一次改动会自动重试 */
+.tpl-note.err {
+  color: var(--warn-ink);
 }
 /* 运行横栏：三栏之上单独一条，工作流 / 运行配置 / 参数 / 提交目标 */
 .tpl-run {
@@ -358,9 +413,9 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
 }
 .tpl-run-label {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   font-weight: 600;
-  color: var(--muted);
+  color: var(--label);
 }
 .tpl-run-sel {
   width: 190px;
@@ -370,8 +425,8 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
 }
 .tpl-run-to {
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--muted-3);
+  font-size: var(--fs-xs);
+  color: var(--muted-2);
   white-space: nowrap;
 }
 /* 状态灯：在线绿、连不上暖红；整块可点 = 重探一次 */
@@ -379,20 +434,21 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
+  gap: 6px;
+  padding: 3px 10px;
   border-radius: 999px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--click-line);
   background: var(--panel-2);
-  color: var(--muted-2);
-  font-size: 10.5px;
-  line-height: 16px;
+  color: var(--click-ink);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 18px;
   cursor: pointer;
   white-space: nowrap;
 }
 .tpl-run-live:hover {
-  border-color: var(--line-strong);
-  color: var(--text-2);
+  border-color: var(--accent);
+  background: var(--click-bg);
 }
 .tpl-run-live.ok {
   background: var(--ok-soft);
@@ -405,8 +461,8 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
   color: var(--warn-ink);
 }
 .tpl-run-live .dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: currentColor;
   flex: 0 0 auto;
@@ -429,16 +485,16 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
   max-width: 620px;
 }
 .blank-title {
-  font-size: 14px;
-  font-weight: 500;
+  font-size: var(--fs-xl);
+  font-weight: 600;
   color: var(--text);
   margin-bottom: 8px;
 }
 .blank-body {
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: var(--fs-base);
   line-height: 1.8;
-  color: var(--muted-2);
+  color: var(--text-2);
 }
 .blank-legend {
   display: flex;
@@ -447,14 +503,14 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--line);
-  font-size: 11px;
-  color: var(--muted-2);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
 }
 .blank-legend b {
   display: inline-block;
   min-width: 34px;
-  font-weight: 500;
-  color: var(--text-2);
+  font-weight: 600;
+  color: var(--text);
 }
 @media (max-width: 1280px) {
   .tpl-body {
