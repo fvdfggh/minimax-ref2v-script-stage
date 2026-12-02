@@ -15,6 +15,7 @@
 import { now, uid } from '@/core/id'
 import type { RunJob } from '@/domain/runJob'
 import { isActiveStatus } from '@/domain/runStatus'
+import { migrateLegacyComfyBase } from '@/domain/run'
 
 /** 地址归一：只去空白和尾部斜杠，和 cacheBind 的口径一致 */
 export function normalizeServerUrl(url: string): string {
@@ -39,17 +40,36 @@ export interface ComfyServer {
   updatedAt: number
 }
 
+export interface ServerLiveCard {
+  /** 物理卡号（目标机的 nvidia-smi 编号） */
+  index: number
+  /** 副本号；勾选写进 pipeline_cards 的是它 */
+  replica: number
+  device: string
+  name: string
+  vramTotal: number
+  /** 此刻空闲显存（字节）；目标服务不报时为 null */
+  vramFree?: number | null
+  loaded: boolean
+}
+
 export interface ServerLive {
   ok: boolean
   /** 这一份是多少时刻探到的（0 = 从没探过） */
   at: number
   detail: string
-  /** 这台看得见几张卡（= --cuda-device 的上限）；null = 不知道，别拿它校验 */
+  /** 这台暴露了几张卡（= 副本数，勾选的上限）；null = 不知道，别拿它校验 */
   cards: number | null
   gpuNames: string[]
+  /** 目标服务暴露的副本明细（勾选项就从这里来） */
+  devices: ServerLiveCard[]
+  /** 目标机全部可见物理卡；目标服务没报时为空，前端退回本机 nvidia-smi */
+  physical: Array<{ index: number; name: string; vramTotal: number; vramFree?: number | null }>
+  /** cards / devices 是从哪读来的：目标 h3svc 还是本机 nvidia-smi */
+  cardsSource: 'h3svc' | 'local' | 'none'
   vramFree: number
   vramTotal: number
-  /** ComfyUI 自己的队列条数：含剧本台之外提交的任务 */
+  /** h3svc 自己的队列条数：含剧本台之外提交的任务 */
   queueRunning: number
   queuePending: number
 }
@@ -61,6 +81,9 @@ export function emptyLive(): ServerLive {
     detail: '',
     cards: null,
     gpuNames: [],
+    devices: [],
+    physical: [],
+    cardsSource: 'none',
     vramFree: 0,
     vramTotal: 0,
     queueRunning: 0,
@@ -94,7 +117,7 @@ export function normalizeServers(raw: unknown): ComfyServer[] {
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
     const r = item as Record<string, unknown>
-    const baseUrl = normalizeServerUrl(String(r.baseUrl ?? ''))
+    const baseUrl = normalizeServerUrl(migrateLegacyComfyBase(String(r.baseUrl ?? '')))
     if (!baseUrl) continue
     const server: ComfyServer = {
       id: String(r.id ?? '') || uid('srv'),

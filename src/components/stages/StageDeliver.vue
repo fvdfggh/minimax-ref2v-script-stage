@@ -42,7 +42,8 @@ import {
   type SecondStage
 } from '@/domain/run'
 import { CANVAS_RATIOS, canvasMegapixels } from '@/domain/pipelineParams'
-import { MEGAPIXEL_PIXELS, sigmasStepCount } from '@/domain/secondPass'
+import { MEGAPIXEL_PIXELS, SECOND_SIGMAS_DEFAULT, sigmasStepCount } from '@/domain/secondPass'
+import { NO_LORA_VALUE } from '@/domain/modelConfig'
 import SectionNav, { type SectionNavItem } from '@/components/SectionNav.vue'
 import StageAdvice from '@/components/StageAdvice.vue'
 import FixIssuesDialog from '@/components/FixIssuesDialog.vue'
@@ -71,8 +72,6 @@ import type { SegmentView } from '@/stores/assembly'
 import InfoTip from '@/components/common/InfoTip.vue'
 import AiWrite from '@/components/common/AiWrite.vue'
 import RunConfigDialog from '@/components/run/RunConfigDialog.vue'
-import NodeDialog from '@/components/workflow/NodeDialog.vue'
-import type { NodeSpec } from '@/domain/workflow'
 
 const props = defineProps<{
   /** 只在真正处于交付页时才去探产物缓存（组件是 v-show 常驻的） */
@@ -139,14 +138,18 @@ const {
   pipeSummary,
   pipeReady,
   setPipe,
-  cardList,
+  cardCards,
+  cardCount,
   cardPicked,
   cardsUnknown,
-  visibleCardCount,
+  staleCards,
+  unexposedCards,
+  restartDevicesHint,
   cardsReading,
   refreshCards,
   toggleCardPipe,
   clearCards,
+  clearStaleCards,
   pipeMegapixels,
   pipeRatio,
   setPipeMegapixels,
@@ -155,27 +158,18 @@ const {
   secondStageOptions,
   secondSamplerOptions,
   secondSize,
-  secondSigmasWired,
   runStage,
-  taskTypeOptions,
   samplerOptions,
   schedulerOptions,
-  runModelOptions,
-  secondRunModelOptions,
   modelRows,
-  activeModelPort,
+  secondModelWired,
   unetCandidates,
-  loraCandidates,
+  loraOptions,
   accelCandidates,
   setModelKnob,
+  setLoraKnob,
   boundTemplate,
-  templateOptions,
-  boundTemplateId,
-  selectTemplate,
   saveAsTemplate,
-  sharedNodes,
-  setNodeParam,
-  resetNodeParams,
   submitTarget,
   submitLabels,
   submitSummary,
@@ -263,13 +257,6 @@ function openSaveTemplate() {
   showSaveTemplate.value = true
 }
 
-/** 选模板：节点参数和统一运行参数整套生效，只绑定当前这一集 */
-function onSelectTemplate(id: string | null) {
-  if (!id) return
-  selectTemplate(id)
-  message.success('已套用模板：节点参数与统一运行参数一起生效')
-}
-
 /** 另存：当前集的节点参数 + 统一运行参数打包成一份新的全局模板 */
 function commitSaveTemplate() {
   const name = saveTemplateName.value.trim()
@@ -283,31 +270,6 @@ function commitSaveTemplate() {
   }
   showSaveTemplate.value = false
   message.success(`已另存为模板「${name}」，全局可用`)
-}
-
-/* ------------------------------ 通用节点卡片 ------------------------------ */
-
-/**
- * 第 5 块：不接在三条模型支路上的节点，点卡片开参数弹窗。
- * 弹窗复用交付页的 NodeDialog，改的值写进这一集绑定的模板（和模型配置
- * 同一份 values），所以改完不用再去控制台点一遍。
- */
-const showNodeDialog = ref(false)
-const dialogNode = ref<NodeSpec | null>(null)
-
-function openSharedNode(n: NodeSpec) {
-  dialogNode.value = n
-  showNodeDialog.value = true
-}
-
-/** 这张卡片动过几个参数：和默认值比，改过的直接标在卡片脚上 */
-function changedCount(n: NodeSpec): number {
-  const values = boundTemplate.value?.values
-  if (!values) return 0
-  return n.params.filter((p) => {
-    const v = values[`${n.key}.${p.key}`]
-    return v !== undefined && v !== p.default
-  }).length
 }
 
 /* ------------------------------ 画布：像素密度 ------------------------------ */
@@ -357,18 +319,13 @@ const secondStageHint = computed(
  * 落成像素量档（否则改了没反应，比不改更糟）。
  */
 /**
- * 二采步数：节点上就是 sigmas 条数 − 1。
- *
- * 面板的 sigmas 留空 = 「用图上现有接线」，这时步数得看**那条线上写的是什么**：
- * 写死 3 步会和图上接的 `ManualSigmas`（常常 2 条 = 1 步）对不上 ——
- * 用户按 3 步做预期、实际跑 1 步，是最难自查的一类错。
- * 线上也不是 ManualSigmas（交给 BasicScheduler 之类）时，才退回节点默认的 3 步。
+ * 二采步数：面板填了 sigmas 就按它算（引擎会在末尾补 0），留空就是剧本台的
+ * 默认调度 `SECOND_SIGMAS_DEFAULT`（3 步）—— 与提交给 h3svc 的口径一致，
+ * 不去读图上的接线。
  */
 const secondSteps = computed(() => {
   const own = pipe.value.secondSigmas.trim()
-  if (own) return sigmasStepCount(own)
-  const wired = sigmasStepCount(secondSigmasWired.value)
-  return wired > 0 ? wired : 3
+  return sigmasStepCount(own || SECOND_SIGMAS_DEFAULT)
 })
 
 const secondMegapixelsShown = computed(() => {
@@ -498,7 +455,7 @@ async function changeAlignToNext(i: number, value: boolean) {
  * 英文终稿已经就绪的段数。
  *
  * 判的是**模型字段**（summary / overall_soundscape / non_diegetic_music）翻完了没有 ——
- * 派生字段（主体定义 / 留人分析 / 详细描述）永远由引擎按词条重拼，英文侧一定有内容，
+ * 派生字段（主体定义 / 留存分析 / 详细描述）永远由引擎按词条重拼，英文侧一定有内容，
  * 拿它们当"翻过了"的证据，等于每一段都显示已完成，这个数字就没意义了。
  */
 const enReadyCount = computed(() => {
@@ -655,7 +612,7 @@ const prodHint = computed(() => {
   // 整集一段成片都没有、但缓存目录是绑着的：多半是有任务被中断/失败过，
   // 节点在提交时就把段位表改成了新哈希（文件没写出来），旧缓存于是"看不见"了。
   if (prodFirstCount.value === 0 && prodSecondCount.value === 0 && binding.value) {
-    return '整集都没探到成片：若有任务中途失败/被中断，段位表可能被它改写了 —— 点「整片成片 → 重出整片」会按上次配方重跑（缓存命中，通常几十秒）'
+    return '整集都没探到成片：若有任务中途失败/被中断，段位表可能被它改写了 —— 点「整片成片 → 重出整片」会按上次配方整段重新采样'
   }
   if (activeSegment.value >= prodRows.value.length) {
     return `缓存里只有 ${prodRows.value.length} 段，当前是第 ${activeSegment.value + 1} 段`
@@ -1036,7 +993,7 @@ async function removeClip(key: string, label: string) {
   if (!pid) return
   try {
     await clips.remove(pid, key)
-    message.success(`已删掉「${label}」这份留档（ComfyUI 上的原件没动）`)
+    message.success(`已删掉「${label}」这份留档（服务上的原件没动）`)
   } catch (err) {
     message.error(`删除失败：${err instanceof Error ? err.message : String(err)}`)
   }
@@ -1532,8 +1489,8 @@ function genAllSummaries() {
 const aiField = ref('')
 
 const AI_FIELD_PRESETS: Record<string, string[]> = {
-  summary: ['别重复台词', '点明主体保留自哪张参考图'],
-  retention_analysis: ['说明悬念落在哪一拍', '别用夸张的宣传语'],
+  summary: ['别重复台词', '参考关系交给 retention_analysis，这里别写 retained from'],
+  retention_analysis: ['每个主体用 fully_preserved / partially_preserved 等官方标记', '标记后写清具体保留的长相与服装'],
   detailed_description: ['逐拍写，不要概括', '补上光线与质感', '台词拍别写动作'],
   overall_soundscape: ['补上环境底噪', '别写配乐', '台词段：留出说话的气口'],
   non_diegetic_music: ['这段不要配乐，填 N/A', '给一段克制的弦乐']
@@ -1837,7 +1794,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             一采 {{ prodFirstCount }}/{{ prodRows.length }}
           </n-tag>
           <!-- 后台正在把结果同步进台账：不是"没片"，别用 0/N 吓人 -->
-          <n-tag v-if="prodSyncing" size="small" :bordered="false" :title="'后台正在同步各台 ComfyUI 的产物结果'">
+          <n-tag v-if="prodSyncing" size="small" :bordered="false" :title="'后台正在同步各台服务的产物结果'">
             后台同步中…
           </n-tag>
           <n-tag
@@ -1888,7 +1845,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
         <n-button
           size="small"
           :loading="prodLoading"
-          title="重新读一遍 ComfyUI 缓存：段号与缓存槽是否还对得上"
+          title="重新读一遍服务缓存：段号与缓存槽是否还对得上"
           @click="refreshProducts(true)"
         >
           重新探测
@@ -1942,537 +1899,18 @@ function moveSchema(idx: number, dir: -1 | 1) {
       </div>
     </div>
 
-    <!-- 统一运行参数：一条通栏，作用于本集所有段（不是"这一次运行"的草稿） -->
-    <details v-if="views.length" class="pipe-bar">
-      <summary class="pipe-head">
+    <!-- 统一运行参数：一条通栏。编辑面只在通用弹窗里，这里只做入口与摘要 -->
+    <div v-if="views.length" class="pipe-bar">
+      <div class="pipe-head">
         <span class="pipe-title">统一运行参数</span>
-        <!-- 模板切换紧跟标题从左侧排；只有「展开 / 收起」留在最右 -->
-        <span class="pipe-tpl" @click.stop>
-          <n-select
-            size="tiny"
-            :value="boundTemplateId"
-            :options="templateOptions"
-            placeholder="选择模板"
-            style="width: 168px"
-            @update:value="(v: string | null) => onSelectTemplate(v)"
-          />
-          <n-button size="tiny" @click="openSaveTemplate">另存为模板</n-button>
-        </span>
         <span class="tag-chip pipe-chip" :class="{ ok: pipeReady }">{{ pipeSummary }}</span>
-        <!-- 选哪套 / 换一套 / 新建 / 改地址都在这里；展开区只管字段 -->
-        <n-button size="tiny" @click.stop="showRunConfig = true">
-          {{ runCfg ? `配置：${runCfg.name}` : '选择运行配置' }}
+        <n-button size="tiny" @click="openSaveTemplate">另存为模板</n-button>
+        <n-button size="tiny" type="primary" ghost @click="showRunConfig = true">
+          打开运行参数 · 模板：{{ boundTemplate?.name ?? "—" }}
         </n-button>
-        <span class="muted pipe-hint">本集所有段共用一套 · 改完立即写回运行配置</span>
-        <span class="pipe-toggle"></span>
-      </summary>
-
-      <div class="pipe-groups">
-        <!-- 一采：一次采样的全部旋钮，按「模型与采样 / 调度 / 画布」三段收进来 -->
-        <section class="mod mod-first mod-tall">
-          <header class="mod-head">
-            <span class="mod-tag">1</span>
-            <span class="mod-title">一采参数</span>
-            <InfoTip size="sm" :width="280" text="三个运行按钮都要先走这一段。" />
-            <span class="mod-meta mono">{{ pipe.width }} × {{ pipe.height }}</span>
-          </header>
-          <div class="mod-body">
-            <div class="fieldset">
-              <div class="fieldset-head">模型与采样</div>
-              <div class="pipe-grid">
-                <label class="param">
-                  <span>模型口</span>
-                  <n-select
-                    size="small"
-                    :value="pipe.runModel"
-                    :options="runModelOptions.map((s) => ({ label: s, value: s }))"
-                    @update:value="(v: string) => setPipe({ runModel: v })"
-                  />
-                </label>
-                <label class="param">
-                  <span>种子</span>
-                  <n-input-number
-                    size="small"
-                    :show-button="false"
-                    :value="pipe.seed"
-                    :disabled="pipe.randomSeed"
-                    @update:value="(v: number | null) => setPipe({ seed: v ?? 0 })"
-                  />
-                </label>
-                <label class="param">
-                  <span>随机种子</span>
-                  <n-switch
-                    size="small"
-                    :value="pipe.randomSeed"
-                    @update:value="(v: boolean) => setPipe({ randomSeed: v })"
-                  />
-                </label>
-                <label class="param">
-                  <span>步数</span>
-                  <n-input-number
-                    size="small"
-                    :min="1"
-                    :max="200"
-                    :value="pipe.steps"
-                    @update:value="(v: number | null) => setPipe({ steps: v ?? 1 })"
-                  />
-                </label>
-                <label class="param">
-                  <span>CFG</span>
-                  <n-input-number
-                    size="small"
-                    :min="0"
-                    :max="30"
-                    :step="0.05"
-                    :value="pipe.cfg"
-                    @update:value="(v: number | null) => setPipe({ cfg: v ?? 1 })"
-                  />
-                </label>
-                <label class="param">
-                  <span>采样器</span>
-                  <n-select
-                    size="small"
-                    filterable
-                    :value="pipe.sampler"
-                    :options="samplerOptions.map((s) => ({ label: s, value: s }))"
-                    @update:value="(v: string) => setPipe({ sampler: v })"
-                  />
-                </label>
-                <label class="param">
-                  <span>调度器</span>
-                  <n-select
-                    size="small"
-                    filterable
-                    :value="pipe.scheduler"
-                    :options="schedulerOptions.map((s) => ({ label: s, value: s }))"
-                    @update:value="(v: string) => setPipe({ scheduler: v })"
-                  />
-                </label>
-              </div>
-            </div>
-
-            <div class="fieldset">
-              <div class="fieldset-head">调度曲线</div>
-              <div class="pipe-grid">
-                <label class="param">
-                  <span>shift 视频</span>
-                  <n-input-number
-                    size="small"
-                    :min="0.01"
-                    :max="100"
-                    :step="0.5"
-                    :value="pipe.shiftVideo"
-                    @update:value="(v: number | null) => setPipe({ shiftVideo: v ?? 12 })"
-                  />
-                </label>
-                <label class="param">
-                  <span>shift 音频</span>
-                  <n-input-number
-                    size="small"
-                    :min="0.01"
-                    :max="100"
-                    :step="0.5"
-                    :value="pipe.shiftAudio"
-                    @update:value="(v: number | null) => setPipe({ shiftAudio: v ?? 3 })"
-                  />
-                </label>
-                <label class="param">
-                  <span>用 sigmas</span>
-                  <n-switch
-                    size="small"
-                    :value="pipe.useSigmas"
-                    @update:value="(v: boolean) => setPipe({ useSigmas: v })"
-                  />
-                </label>
-                <label class="param param-wide">
-                  <span>sigmas</span>
-                  <n-input
-                    size="small"
-                    :value="pipe.sigmas"
-                    placeholder="留空 = 不动图上现有调度；例：0.85, 0.5（1 步）"
-                    @update:value="(v: string) => setPipe({ sigmas: v })"
-                  />
-                </label>
-                <div v-if="pipe.sigmas.trim()" class="param-hint">
-                  接了 sigmas 之后步数 = 条数 − 1 =
-                  <b>{{ sigmasStepCount(pipe.sigmas) }}</b> 步，上面那个「步数」不再参与调度。
-                </div>
-              </div>
-            </div>
-
-            <div class="fieldset">
-              <div class="fieldset-head">
-                画布与任务
-                <InfoTip
-                  size="sm"
-                  :width="340"
-                  text="宽高由「密度 ÷ 比例」反解并按 32 取整（导演包会 snap 到 32）；改比例保持密度不变。&#10;帧率 / 总帧数 / 参考图上限在运行页。"
-                />
-              </div>
-              <div class="pipe-grid">
-                <label class="param param-wide">
-                  <span>任务类型</span>
-                  <n-select
-                    size="small"
-                    :value="pipe.taskType"
-                    :options="taskTypeOptions"
-                    @update:value="(v: string) => setPipe({ taskType: v })"
-                  />
-                </label>
-                <!-- 画布就在一采里：只给一个密度，右边直接读出分辨率 -->
-                <label class="param param-wide canvas-line">
-                  <span>像素密度</span>
-                  <div class="canvas-row">
-                    <n-input-number
-                      size="small"
-                      class="canvas-mp"
-                      :min="0.1"
-                      :max="16"
-                      :step="0.1"
-                      :value="mpValue"
-                      @update:value="(v: number | null) => setPipeMegapixels(v)"
-                    />
-                    <span class="canvas-unit">MP</span>
-                    <span class="canvas-arrow">→</span>
-                    <span class="canvas-out mono">{{ pipe.width }} × {{ pipe.height }}</span>
-                    <n-select
-                      size="small"
-                      class="canvas-ratio"
-                      :value="ratioValue"
-                      :options="ratioOptions"
-                      @update:value="(v: string) => applyRatio(v)"
-                    />
-                  </div>
-                </label>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 二采：节点上只有模型口 / 种子 / 采样器 / sigmas / 放大尺寸这几样，所以只给这几样 -->
-        <section class="mod mod-second">
-          <header class="mod-head">
-            <span class="mod-tag">2</span>
-            <span class="mod-title">二采参数</span>
-            <InfoTip
-              size="sm"
-              :width="400"
-              :text="
-                '跑不跑由底部三个运行按钮决定。\n\n' +
-                `种子是节点内置的固定值（${SECOND_SEED_FIXED}），不跟一采的随机种子。调度器不参与 —— 二采恒走显式 sigmas，σ 的形状就是那串 sigmas 本身（换采样器只换解法，不改 σ）。\n\n` +
-                `密度写在放大节点上，1.0 MP = 1024²（一采 ${pipe.width}×${pipe.height} → 二采 ${secondSize.width}×${secondSize.height}）；要精确 720p / 按倍率 / 指定尺寸，到交付页改同一个放大节点。`
-              "
-            />
-            <span class="mod-meta mono">
-              {{ secondSize.width }} × {{ secondSize.height }}
-            </span>
-          </header>
-          <div class="mod-body">
-            <div class="fieldset">
-              <div class="fieldset-head">模型与采样</div>
-              <div class="pipe-grid">
-                <label class="param">
-                  <span>模型口</span>
-                  <n-select
-                    size="small"
-                    :value="pipe.secondRunModel"
-                    :options="secondRunModelOptions.map((s) => ({ label: s, value: s }))"
-                    @update:value="(v: string) => setPipe({ secondRunModel: v })"
-                  />
-                </label>
-                <label class="param">
-                  <span>种子</span>
-                  <n-input-number
-                    size="small"
-                    :min="0"
-                    :step="1"
-                    :value="pipe.secondSeed"
-                    title="二采固定种子（节点内置 20240）：走自己的噪声场，不跟一采的种子，也不跟一采的「随机种子」"
-                    @update:value="(v: number | null) => setPipe({ secondSeed: v ?? SECOND_SEED_FIXED })"
-                  />
-                </label>
-                <label class="param">
-                  <span>采样器</span>
-                  <n-select
-                    size="small"
-                    :value="pipe.secondSampler"
-                    :options="secondSamplerOptions"
-                    title="二采自己的求解器。选「跟随一采」= 与一次采样同一个；节点未接 second_sigmas 时跟的是海螺二采默认的 euler"
-                    @update:value="(v: string) => setPipe({ secondSampler: v })"
-                  />
-                </label>
-                <!-- 二采没有步数输入：步数就是 sigmas 条数 − 1，这里只把它显示出来 -->
-                <div class="param">
-                  <span>步数</span>
-                  <span class="readout mono" title="步数 = sigmas 条数 − 1">
-                    {{ secondSteps }} 步
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div class="fieldset">
-              <div class="fieldset-head">σ 与放大</div>
-              <div class="pipe-grid">
-                <label class="param param-wide">
-                  <span>sigmas</span>
-                  <n-input
-                    size="small"
-                    :value="pipe.secondSigmas"
-                    placeholder="留空 = 用图上现有接线；例：0.85, 0.5（1 步）"
-                    @update:value="(v: string) => setPipe({ secondSigmas: v })"
-                  />
-                </label>
-                <!-- 二采的画布同理：一个密度，右边给放大后的分辨率 -->
-                <label class="param param-wide canvas-line">
-                  <span>像素密度</span>
-                  <div class="canvas-row">
-                    <n-input-number
-                      size="small"
-                      class="canvas-mp"
-                      :min="0.1"
-                      :max="16"
-                      :step="0.1"
-                      :value="secondMegapixelsShown"
-                      @update:value="(v: number | null) => setSecondMegapixels(v)"
-                    />
-                    <span class="canvas-unit">MP</span>
-                    <span class="canvas-arrow">→</span>
-                    <span class="canvas-out mono">
-                      {{ secondSize.width }} × {{ secondSize.height }}
-                    </span>
-                    <span class="canvas-times">×{{ secondSize.scale }}</span>
-                  </div>
-                </label>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 选卡：右列第二块（二采下面）。多卡只有复制型，没有可调的切分 -->
-        <section class="mod mod-cards mod-right2">
-          <header class="mod-head">
-            <span class="mod-tag">3</span>
-            <span class="mod-title">选卡</span>
-            <InfoTip
-              size="sm"
-              :width="380"
-              :text="
-                '复制型：每张卡装一份完整模型。\n勾几张就走几张，段按「段 n → 卡 n % 卡数」轮流落卡并走波前 —— 没有可调的切分。\n清缓存 = 提交前清掉本集这一跑的缓存（换 TE kernel / 量化后必清）。' +
-                (cardsUnknown ? '\n当前没读到 ComfyUI 的可见卡数，勾选仍会原样写进 pipeline_cards。' : '')
-              "
-            />
-            <span class="mod-meta mono">
-              {{ cardPicked.length ? `${cardPicked.length} 张` : '单卡' }}
-            </span>
-          </header>
-          <div class="mod-body">
-            <div class="fieldset">
-              <div class="fieldset-head">用哪几张</div>
-              <div class="card-picks">
-                <n-checkbox
-                  v-for="c in cardList"
-                  :key="c"
-                  size="small"
-                  :checked="cardPicked.includes(c)"
-                  @update:checked="() => toggleCardPipe(c)"
-                >
-                  卡 {{ c }}
-                  <!-- 配置里存着、但 ComfyUI 这次看不见：提交会被拦，先标出来 -->
-                  <span v-if="visibleCardCount > 0 && c >= visibleCardCount" class="card-unseen">
-                    不可见
-                  </span>
-                </n-checkbox>
-                <!-- ComfyUI 没连上时读不到可见卡数：给个手填口，别让这一项变成死路 -->
-                <n-input
-                  v-if="!cardList.length"
-                  size="small"
-                  style="width: 140px"
-                  :value="pipe.cards"
-                  placeholder="0,1,2 或 关闭"
-                  @update:value="(v: string) => setPipe({ cards: v })"
-                />
-                <span v-if="!cardList.length" class="card-empty">
-                  {{
-                    cardsReading
-                      ? '正在读可见卡…'
-                      : '没读到可见卡（ComfyUI 没连上）：点右边「重新读取」，或直接手填'
-                  }}
-                </span>
-                <!-- 动作贴着勾选行右端，不另起一行（另起一行会空出一条假分隔） -->
-                <span class="card-actions">
-                  <n-button size="tiny" quaternary :loading="cardsReading" @click="refreshCards">
-                    重新读取
-                  </n-button>
-                  <n-button size="tiny" quaternary :disabled="!cardPicked.length" @click="clearCards">
-                    全不选（单卡）
-                  </n-button>
-                </span>
-              </div>
-            </div>
-
-            <div class="fieldset">
-              <div class="pipe-grid">
-                <label class="param">
-                  <span>当前</span>
-                  <span class="readout mono">
-                    {{ cardPicked.length ? '卡 ' + cardPicked.join(',') : '关闭（单卡原样）' }}
-                  </span>
-                </label>
-                <label class="param">
-                  <span>清缓存</span>
-                  <n-switch
-                    size="small"
-                    :value="pipe.clearCacheOnSubmit"
-                    @update:value="(v: boolean) => setPipe({ clearCacheOnSubmit: v })"
-                  />
-                </label>
-              </div>
-            </div>
-          </div>
-        </section>
-        <!-- 模型配置：主 / B / C 三条支路各自的模型文件、LoRA 与 Star7 加速类型 -->
-        <section class="mod mod-model">
-          <header class="mod-head">
-            <span class="mod-tag">4</span>
-            <span class="mod-title">模型配置</span>
-            <InfoTip
-              size="sm"
-              :width="460"
-              :text="
-                '三条支路是按导演节点的 model / model_b / model_c 连线反查出来的，不是按节点序号硬编码 —— 换一份工作流也对得上（实测导出图里主=1、模型 C=18、模型 B=22，按序号猜一定会串位）。\n\n' +
-                '这里改的值写进这一集绑定的工作流模板，和交付页里改的是同一份；提交时一起套到图上。\n' +
-                '本机没扫到模型清单时，下拉可以直接输入文件名。'
-              "
-            />
-            <span class="mod-meta mono">
-              {{
-                modelRows.length
-                  ? `${activeModelPort === 'model_b' ? '模型 B' : activeModelPort === 'model_c' ? '模型 C' : '主模型'} 在跑`
-                  : '未导入工作流'
-              }}
-            </span>
-          </header>
-          <div class="mod-body">
-            <div v-if="!modelRows.length" class="mod-note">
-              当前模板还没有 API 工作流基线。补齐 API 工作流基线后，这里会按导演节点的三条模型口自动列出主模型 / 模型 B / 模型 C。
-            </div>
-            <div v-else class="model-matrix">
-              <div class="mm-row mm-head">
-                <span class="mm-label"></span>
-                <span v-for="r in modelRows" :key="r.port" class="mm-col">
-                  {{ r.label }}
-                  <span v-if="r.port === activeModelPort" class="mm-live">当前</span>
-                </span>
-              </div>
-
-              <div class="mm-row">
-                <span class="mm-label">模型文件</span>
-                <n-select
-                  v-for="r in modelRows"
-                  :key="r.port + '-unet'"
-                  size="small"
-                  filterable
-                  tag
-                  :value="r.unet || null"
-                  :options="withCurrent(r.unet, unetCandidates)"
-                  :disabled="!r.present"
-                  :placeholder="r.present ? '选模型文件' : '这一路没有 loader 节点'"
-                  @update:value="(v: string) => setModelKnob(r.port, 'unet', v)"
-                />
-              </div>
-
-              <div class="mm-row">
-                <span class="mm-label">LoRA</span>
-                <n-select
-                  v-for="r in modelRows"
-                  :key="r.port + '-lora'"
-                  size="small"
-                  filterable
-                  tag
-                  :value="r.lora || null"
-                  :options="withCurrent(r.lora, loraCandidates)"
-                  :disabled="!r.loraKey"
-                  :placeholder="r.loraKey ? '选 LoRA' : '这一路没接 LoRA'"
-                  @update:value="(v: string) => setModelKnob(r.port, 'lora', v)"
-                />
-              </div>
-
-              <div class="mm-row">
-                <span class="mm-label">Star7 加速</span>
-                <n-select
-                  v-for="r in modelRows"
-                  :key="r.port + '-accel'"
-                  size="small"
-                  filterable
-                  :value="r.accel || null"
-                  :options="withCurrent(r.accel, accelCandidates)"
-                  :disabled="!r.chunkKey"
-                  :placeholder="r.chunkKey ? '选加速类型' : '这一路没有 Star7 分块节点'"
-                  @update:value="(v: string) => setModelKnob(r.port, 'accel', v)"
-                />
-              </div>
-            </div>
-            <p v-if="modelRows.length" class="mod-note">
-              模型文件换的是 loader 上的 unet_name；LoRA 只换文件，强度仍在交付页里调；Star7 加速类型按支路各存一份（sm75 与 sm80+ 的档位不通用）。
-            </p>
-          </div>
-        </section>
-
-        <!-- 通用节点：不接在三条模型支路上的节点，点卡片配参数 -->
-        <section class="mod mod-shared">
-          <header class="mod-head">
-            <span class="mod-tag">5</span>
-            <span class="mod-title">通用节点</span>
-            <InfoTip
-              size="sm"
-              :width="430"
-              :text="
-                '按导演节点的 model / model_b / model_c 连线反查，三条支路以外的节点归到这里：CLIP / VAE、采样、输出、预览等。\n' +
-                '点卡片改参数，值写进这一集绑定的工作流模板，和交付页里的「通用」组是同一份。\n' +
-                '放大节点不在这里 —— 它在「二采」里单独配。'
-              "
-            />
-            <span class="mod-meta mono">{{ sharedNodes.length }} 个节点</span>
-          </header>
-          <div class="mod-body">
-            <div v-if="!sharedNodes.length" class="mod-note">
-              当前模板还没有 API 工作流基线。补齐 API 工作流基线后，这里会列出通用节点的参数卡片。
-            </div>
-            <div v-else class="shared-grid">
-              <div
-                v-for="n in sharedNodes"
-                :key="n.key"
-                class="shared-card"
-                @click="openSharedNode(n)"
-              >
-                <div class="sc-title">{{ n.title }}</div>
-                <div class="sc-type mono">{{ n.type }}</div>
-                <div class="sc-foot">
-                  <span>{{ n.params.length }} 个参数</span>
-                  <span v-if="changedCount(n)" class="sc-changed">{{ changedCount(n) }} 项已改</span>
-                  <span v-else class="sc-edit">点击配置</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
+        <span class="muted pipe-hint">一采 · 二采 · 选卡 · 模型 · 通用节点都在弹窗里改</span>
       </div>
-
-      <div class="pipe-foot" style="display: flex; align-items: center; gap: 4px">
-        <span>输出 / 预览等通用节点在上面的卡片里配，和交付页是同一份</span>
-        <InfoTip
-          :width="420"
-          :text="
-            '选段后「批量进流水线」就是一次提交：勾中的段在同一份时间线里依次生成，未勾选的段缓存原样保留。\n' +
-            '带「引用上段」的段在一采可以单段跑（上游不跑时沿用上次末帧），二采才按整条链补齐。' +
-            (runCfg ? `参数写入「${runCfg.name}」。\n` : '\n') +
-            '导演台剩下那批冷门参数（global_prompt、各种开关）在运行页的「导演台其余参数」里。'
-          "
-        />
-        <n-button size="tiny" text type="primary" @click="router.push('/studio?view=comfy')">运行台 →</n-button>
-      </div>
-    </details>
+    </div>
 
     <div v-if="!views.length" class="empty" style="flex: 1">
       <div>还没有可交付的段，先到「阶段三 · 组合与缝合」生成方案</div>
@@ -3139,7 +2577,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
             <n-input
               v-model:value="bindBase"
               size="small"
-              placeholder="ComfyUI 地址，如 http://127.0.0.1:8188"
+              placeholder="服务地址，如 http://127.0.0.1:8190"
             />
             <n-button size="small" :loading="cacheScanning" @click="scanCaches(bindBase)">
               扫描远程缓存
@@ -3233,7 +2671,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
 
         <template v-if="runRoute === 'rebuild'">
           <div class="kv">
-            <span>运行配置</span>
+            <span>模板参数</span>
             <span>{{ runCfg?.name || '（无）' }}</span>
           </div>
           <div class="kv">
@@ -3492,7 +2930,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
                   size="tiny"
                   quaternary
                   :loading="secondDetecting"
-                  title="二采可能是别处产出的，重新问一次 ComfyUI"
+                  title="二采可能是别处产出的，重新问一次服务"
                   @click="detectSecond(true)"
                 >
                   重新检测
@@ -3686,7 +3124,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
           size="tiny"
           :loading="redoing"
           :disabled="!lastJob || latestBusy"
-          title="沿用上次的配方重跑全段：段与采样都命中缓存，只重做解码与合成"
+          title="沿用上次的配方重跑全段：每一段都重新采样，再解码与合成"
           @click="redoFilm"
         >
           重出整片
@@ -3793,14 +3231,6 @@ function moveSchema(idx: number, dir: -1 | 1) {
       </template>
     </n-modal>
 
-    <NodeDialog
-      v-model:show="showNodeDialog"
-      :node="dialogNode"
-      :values="boundTemplate?.values ?? {}"
-      @change="setNodeParam"
-      @reset="resetNodeParams"
-    />
-
     <FixIssuesDialog
       v-model:show="showFix"
       :view="active"
@@ -3822,7 +3252,7 @@ function moveSchema(idx: number, dir: -1 | 1) {
     />
 
     <!-- 运行配置通用弹窗：选一套 / 改参数 / 保存，从「统一运行参数」通栏打开 -->
-    <RunConfigDialog v-model:show="showRunConfig" :default-id="runCfg?.id ?? null" />
+    <RunConfigDialog v-model:show="showRunConfig" />
   </div>
 </template>
 
@@ -4576,22 +4006,14 @@ button.dl-mini:hover {
   border-bottom: 1px solid var(--line);
   background: var(--panel-2, var(--panel-2));
 }
-.pipe-bar > summary {
+.pipe-head {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  list-style: none;
-  cursor: pointer;
   padding: 2px 0;
   font-size: var(--fs-base);
   color: var(--text);
-}
-.pipe-bar > summary::-webkit-details-marker {
-  display: none;
-}
-.pipe-bar > summary:hover .pipe-title {
-  color: var(--accent-ink);
 }
 .pipe-title {
   font-weight: 700;
@@ -4600,37 +4022,6 @@ button.dl-mini:hover {
 }
 .pipe-hint {
   font-size: var(--fs-base);
-}
-/* 模板下拉放在折叠头里：不展开也能整套切换配置。
-   和全站一样靠左起排，最右只留「展开 / 收起」指示器。 */
-.pipe-tpl {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding-right: 4px;
-}
-.pipe-toggle {
-  margin-left: auto;
-  font-size: var(--fs-base);
-  color: var(--accent);
-  padding: 0 8px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-  line-height: 16px;
-  opacity: 0.8;
-}
-.pipe-toggle::after {
-  content: '展开';
-}
-.pipe-bar[open] .pipe-toggle::after {
-  content: '收起';
-}
-.pipe-bar[open] .pipe-toggle {
-  color: var(--muted);
-}
-.pipe-bar[open] .pipe-hint,
-.pipe-bar[open] .pipe-chip {
-  display: none;
 }
 .pipe-chip {
   background: var(--panel-3);
@@ -5005,7 +4396,36 @@ button.dl-mini:hover {
   font-size: var(--fs-base);
   color: var(--muted);
 }
-/* 勾了 ComfyUI 看不见的卡：节点会直接报错，先在列表里标出来 */
+.card-id {
+  font-weight: 600;
+  color: var(--mod-ink, inherit);
+}
+.card-name {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+.card-stale,
+.card-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: var(--fs-base);
+  line-height: 1.5;
+}
+.card-stale {
+  color: var(--err, var(--err-ink));
+}
+.card-hint {
+  color: var(--muted);
+}
+.card-hint code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--mod-soft, rgba(0, 0, 0, 0.04));
+  color: var(--mod-ink, inherit);
+  user-select: all;
+}
+/* 勾了服务看不见的卡：节点会直接报错，先在列表里标出来（新面板已改成行外提示） */
 .card-unseen {
   margin-left: 3px;
   padding: 0 4px;

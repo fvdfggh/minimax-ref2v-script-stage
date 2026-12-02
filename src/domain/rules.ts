@@ -20,6 +20,7 @@ import {
 } from './beats'
 import { computeNumbering, normalizeVoiceDesc, pictureTag, subjectTag, sxTag } from './registry'
 import { entityVoiceDesc, hasCjkOutsideD, isZh, langOf } from './lang'
+import { isScenePerfNA } from './perf'
 import type { Beat, Entity, FieldSchema, ID, Lang, ProjectSettings, SeamAnalysis } from './types'
 import { DEFAULT_SETTINGS, isSceneEntity, isVoiceOnly } from './types'
 
@@ -93,6 +94,13 @@ const DIALOGUE_LINE_RE =
   /<Subject\s+\d+>\s*\(S\d+\)\s+says(?:\s+in\s+an\s+off-screen\s+voiceover)?:\s*<d>/
 const SPEAKER_SAYS_RE = /<Subject\s+(\d+)>\s*\(S(\d+)\)\s+says(?:\s+in\s+an\s+off-screen\s+voiceover)?:/
 const VOICEOVER_SAYS_RE = /says\s+in\s+an\s+off-screen\s+voiceover:/
+
+/**
+ * 官方 ref-en §4 的留存行：`<Subject N> (appears in [Shot 1], [Shot 3]): marker - 具体特征`。
+ * 标记是固定英文值，后面必须写保留了什么，不能只写一句「取自 <Picture N>」。
+ */
+const RETENTION_LINE_RE =
+  /^<(?:Subject|Picture)\s+\d+>\s*\([^)]*\):\s*(?:fully_preserved|partially_preserved|attribute_transfer|weak_reference)\s+-\s+\S/
 
 /* --------------------------- 单段校验 --------------------------- */
 
@@ -383,6 +391,20 @@ export function validateSegment(input: SegmentValidateInput, ctx: ValidateContex
         level: 'error',
         field: 'detailed_description',
         message: `台词属于 <Subject ${speakerN}>，但镜头里出现了 <Subject ${other}>`
+      })
+    }
+  }
+
+  // --- 留存分析：官方标记 + 具体保留特征 ---
+  for (const line of (fields.retention_analysis ?? '').split('\n')) {
+    const t = line.trim()
+    if (!t) continue
+    if (!RETENTION_LINE_RE.test(t)) {
+      issues.push({
+        ruleId: 'retention:shape',
+        level: 'warn',
+        field: 'retention_analysis',
+        message: `留存分析应为 <Subject N> (appears in [Shot 1]): fully_preserved - 保留的具体特征。→ ${t.slice(0, 60)}`
       })
     }
   }
@@ -678,6 +700,22 @@ export function validateGlobal(input: GlobalValidateInput, ctx: ValidateContext)
         level: 'error',
         message: `实体「${e.name}」缺英文${missing.join(' / ')}：主体定义由主体词条拼装，缺了会在英文终稿里回退中文`
       })
+    }
+
+    /*
+     * 全片场景总述同样由引擎拼进场景定义行：它是全片一条，不在实体表里，
+     * 所以上面那圈查不到，得单独报。
+     */
+    const sceneZh = (ctx.settings?.scenePerf ?? '').trim()
+    if (sceneZh && !isScenePerfNA(sceneZh)) {
+      const sceneEn = (ctx.settings?.scenePerfEn ?? '').trim()
+      if (!sceneEn || hasCjkOutsideD(sceneEn)) {
+        issues.push({
+          ruleId: 'lang:glossary-missing',
+          level: 'error',
+          message: '全片场景总述缺英文：它会拼进每段 subject_definitions 的场景定义行'
+        })
+      }
     }
   }
 

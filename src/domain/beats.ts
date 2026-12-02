@@ -3,6 +3,7 @@ import { beatFrames, countHanzi, dialogueFrames } from './timing'
 import { missingRefsOfBeat, SUBJECT_REF_LABEL, type IdLookup } from './subjectRefs'
 import type { Beat, BeatKind, Entity, ID, ProjectSettings } from './types'
 import { AUTO_KINDS, DEFAULT_SETTINGS, isVoiceOnly } from './types'
+import { VISUAL_PARTS } from './visual'
 import { voiceModeOf } from './voiceMode'
 
 /* ------------------------------------------------------------------ *
@@ -39,6 +40,10 @@ export function newBeat(
     transitionIn: patch.transitionIn || undefined,
     direction: patch.direction,
     visualDesc: patch.visualDesc,
+    visualAction: patch.visualAction,
+    visualExpression: patch.visualExpression,
+    visualGaze: patch.visualGaze,
+    visualDisplacement: patch.visualDisplacement,
     estFrames: patch.estFrames,
     manualFrames: patch.manualFrames ?? false,
     sceneId: patch.sceneId || undefined,
@@ -205,6 +210,11 @@ export function splitBeat(
     manualFrames: true,
     direction: p.direction ?? origin.direction,
     visualDesc: p.visualDesc ?? origin.visualDesc,
+    // 拆给的那句整段画面描述若和原拍四块对不上，就当旧写法：清掉四块，别再合成一次
+    visualAction: p.visualDesc !== undefined ? undefined : origin.visualAction,
+    visualExpression: p.visualDesc !== undefined ? undefined : origin.visualExpression,
+    visualGaze: p.visualDesc !== undefined ? undefined : origin.visualGaze,
+    visualDisplacement: p.visualDesc !== undefined ? undefined : origin.visualDisplacement,
     derivedFrom: origin.derivedFrom ?? origin.id,
     splitIndex: i + 1,
     locked: false,
@@ -333,6 +343,10 @@ export function normalizeBeat(beat: Beat): Beat {
     dialogue: beat.dialogue ?? undefined,
     direction: beat.direction ?? undefined,
     visualDesc: beat.visualDesc ?? undefined,
+    visualAction: beat.visualAction ?? undefined,
+    visualExpression: beat.visualExpression ?? undefined,
+    visualGaze: beat.visualGaze ?? undefined,
+    visualDisplacement: beat.visualDisplacement ?? undefined,
     note: beat.note ?? undefined,
     estFrames:
       typeof beat.estFrames === 'number' && Number.isFinite(beat.estFrames)
@@ -571,6 +585,42 @@ export function lastNarrativeBeat(beats: Beat[]): Beat | null {
 
 export function sceneOf(beat: Beat): ID | null {
   return beat.sceneId ?? null
+}
+
+/** 这一拍画面里有没有角色（旁白 / 画外音不算：它们不进画面） */
+export function beatHasCharacters(beat: Beat, entityById?: Map<ID, Entity> | null): boolean {
+  return (beat.entities ?? []).some((id) => {
+    const e = entityById?.get(id)
+    return !!e && e.type === 'character' && !isVoiceOnly(e)
+  })
+}
+
+/** 按角色的四块里有没有任意一块写了字（`perf` 只剩空对象也算没填） */
+export function hasBeatPerf(beat: Beat): boolean {
+  const rows = beat.perf
+  if (!rows) return false
+  return Object.values(rows).some(
+    (p) => !!p && VISUAL_PARTS.some((k) => !!String(p[k] ?? '').trim())
+  )
+}
+
+/**
+ * ② 的「AI 填充细节」还要不要再填这一段。
+ *
+ * 四块成为唯一来源之后，判断口径不能再是 `entities` 为空就算没填：
+ * 纯场景镜（establishing / 空镜）本来就没有角色，按旧口径会永远算待填——
+ * 顶部按钮「待填优先」于是永远只发那一条空镜，其它段一次也不再重填；
+ * 而空镜按提示词规则返回 `perf: {}`，落库时没有任何字段可写，
+ * 表现就是「点了填充什么都没发生」。
+ *
+ * - 自动镜头（预拍 / 尾切 / 黑屏）不归模型填，永远跳过；
+ * - 有角色的段：看按角色的四块有没有内容；
+ * - 没有角色的段：看这一拍的画面描述（`visualDesc`）有没有内容。
+ */
+export function needsStage2Fill(beat: Beat, entityById?: Map<ID, Entity> | null): boolean {
+  if (AUTO_KINDS.includes(beat.kind)) return false
+  if (beatHasCharacters(beat, entityById)) return !hasBeatPerf(beat)
+  return !String(beat.visualDesc ?? '').trim()
 }
 
 export const BEAT_KIND_LABEL: Record<BeatKind, string> = {

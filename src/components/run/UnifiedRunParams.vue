@@ -5,12 +5,12 @@
  * 五段：① 一采参数 ② 二采参数 ③ 选卡 ④ 模型配置 ⑤ 通用节点。
  * 交付页、镜头模板顶部运行栏、批次看板共用它，改一处三处同步。
  *
- * 数据：1-3 读写 `RunConfig`（run.patch，同一个真相源）；
- *       4-5 读写传入的工作流模板（workflow.setParamOn）。
+ * 数据：1-3 是统一运行参数、4-5 是模板节点参数，都落在「这一集的有效模板」上
+ *       （useEffectiveRun）：不点保存模板，改动只留本集。
  *
  * 这里刻意不做「本地草稿」：参数是这一套配置的属性，改完立刻写回。
  */
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   NButton,
   NCheckbox,
@@ -21,18 +21,16 @@ import {
   useMessage
 } from 'naive-ui'
 import { useRunStore } from '@/stores/run'
-import { useWorkflowStore } from '@/stores/workflow'
 import { useLocalStore } from '@/stores/local'
 import { useSchemaStore } from '@/stores/schema'
+import { useServiceModelsStore } from '@/stores/serviceModels'
 import InfoTip from '@/components/common/InfoTip.vue'
 import NodeDialog from '@/components/workflow/NodeDialog.vue'
 import { resolveConfigBase } from '@/domain/comfyServer'
 import {
   CARD_OFF,
-  RUN_MODEL_CHOICES,
   SAMPLERS,
   SCHEDULERS,
-  directorNodeId,
   formatCardList,
   parseCardList,
   type RunConfig
@@ -50,66 +48,86 @@ import {
 import {
   SECOND_SAMPLER_FOLLOW,
   SECOND_SEED_FIXED,
+  SECOND_SIGMAS_DEFAULT,
   secondTargetSize,
-  sigmasStepCount,
-  wiredSigmasText
+  sigmasStepCount
 } from '@/domain/secondPass'
 import {
   STAR7_ATTENTION_BACKENDS,
   groupNodesByBranch,
   modelBranchesOf,
   parseApiWorkflow,
+  supportedAttentionBackends,
   type ModelBranch,
   type NodeSpec,
   type ParamValue,
   type WorkflowTemplate
 } from '@/domain/workflow'
 import { refineParamsWithSchema } from '@/domain/schema'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
+import {
+  NO_LORA_VALUE,
+  nativeModelRows,
+  nativeTeBackend,
+  patchNativeModelKnob,
+  patchTeBackend,
+  type ModelConfigRow
+} from '@/domain/modelConfig'
 
 const props = defineProps<{
   config: RunConfig | null
   /** 4-5 模型配置 / 通用节点写进这份工作流模板；不给就只读展示 */
   template?: WorkflowTemplate | null
+  /** 正在编辑的集：改动落到这一集的草稿，不点保存模板不写回全局模板 */
+  episodeId?: string | null
+  /** 显式模板 id（模板库页用）；不给用全局 active */
+  templateId?: string | null
 }>()
 
 const run = useRunStore()
-const workflow = useWorkflowStore()
 const local = useLocalStore()
 const schema = useSchemaStore()
+const service = useServiceModelsStore()
 const message = useMessage()
+
+/** 写入落点：按集落草稿 / 无集写全局模板，保存模板才写回 */
+const eff = useEffectiveRun(() => props.episodeId, () => props.templateId)
 
 const cfg = computed(() => props.config)
 const api = computed(() => props.template?.api ?? null)
 
+/** 这一套配置打在哪台 h3svc 上 —— 模型 / LoRA / 参数枚举都向**这台**要 */
+const serviceBase = computed(() => resolveConfigBase(cfg.value, run.servers))
+
 const pipe = computed<PipelineParams>(() => pipelineParamsFromConfig(cfg.value))
 
-/** 任何一处改动都落到运行配置（run.patch 内部防抖持久化） */
+/** 任何一处改动都落到这一集的有效运行参数（按集落草稿） */
 function setPipe(patch: Partial<PipelineParams>): void {
   const c = cfg.value
   if (!c) return
   const mapped = pipelineParamsPatch(patch)
   if (!Object.keys(mapped).length) return
-  run.patch(c.id, mapped)
+  eff.patchConfig(mapped as Partial<RunConfig>)
 }
 
 /* ------------------------------ 候选 ------------------------------ */
 
-const runModelOptions = RUN_MODEL_CHOICES
-const samplerOptions = SAMPLERS
-const schedulerOptions = SCHEDULERS
-const secondSamplerOptions = [
-  { label: SECOND_SAMPLER_FOLLOW, value: '' },
-  ...SAMPLERS.map((s) => ({ label: s, value: s }))
-]
-
-const taskTypeOptions = computed(() => {
-  const a = api.value
-  const id = directorNodeId(a)
-  const raw = id ? a?.[id]?.inputs?.task_type : undefined
-  if (Array.isArray(raw) && raw.length) return raw.map((v) => ({ label: String(v), value: String(v) }))
-  const cur = pipe.value.taskType
-  return cur ? [{ label: cur, value: cur }] : []
+/*
+ * 采样器 / 调度器候选来自**当前这台服务**：不同 h3svc 版本支持的集合可能不同，
+ * 面板不该比服务多给也就能少给。服务没到货时退回本地常量，别让下拉空掉。
+ */
+const samplerOptions = computed(() => {
+  const fromService = service.samplersOf(serviceBase.value)
+  return fromService.length ? fromService : SAMPLERS
 })
+const schedulerOptions = computed(() => {
+  const fromService = service.schedulersOf(serviceBase.value)
+  return fromService.length ? fromService : SCHEDULERS
+})
+const secondSamplerOptions = computed(() => [
+  { label: SECOND_SAMPLER_FOLLOW, value: '' },
+  ...samplerOptions.value.map((s) => ({ label: s, value: s }))
+])
 
 /* ------------------------------ 画布：密度 ↔ 宽高 ------------------------------ */
 
@@ -157,13 +175,9 @@ const secondSize = computed(() =>
   })
 )
 
-const secondSigmasWired = computed(() => wiredSigmasText(api.value, directorNodeId(api.value), 'second_sigmas'))
-
 const secondSteps = computed(() => {
   const own = pipe.value.secondSigmas.trim()
-  if (own) return sigmasStepCount(own)
-  const wired = sigmasStepCount(secondSigmasWired.value)
-  return wired > 0 ? wired : 3
+  return sigmasStepCount(own || SECOND_SIGMAS_DEFAULT)
 })
 
 const secondMegapixelsShown = computed(() => {
@@ -180,32 +194,36 @@ function setSecondMegapixels(mp: number | null): void {
 /* ------------------------------ 选卡 ------------------------------ */
 
 const cardPicked = computed(() => parseCardList(pipe.value.cards))
-const visibleCardCount = computed(() => run.visibleCards ?? 0)
-const cardsUnknown = computed(() => (run.visibleCards ?? 0) <= 0)
+
+/** 选卡的卡数**只能来自目标机的 h3svc**：本机 nvidia-smi 是另一台机器的情况很常见 */
+const cardBase = computed(() => resolveConfigBase(cfg.value, run.servers))
+const cardLive = computed(() => run.liveOf(cardBase.value))
+const cardCards = computed(() => cardLive.value.devices)
+const cardCount = computed(() => cardCards.value.length)
 
 /**
- * 卡号勾选框最多铺几只。
+ * 勾选框只铺服务真实暴露的副本（卡 0..N-1）—— 有几张显示几张。
  *
- * 一台 8 卡机勾 8 个框，真用不到几十行；但配置里要是留着一串历史卡号
- * （或者手填写了个大数），这里会被撑成几千个复选框 —— 那不是参数面板该干的事。
- * 超出的部分由下面的输入框接管。
+ * 不再按历史勾选补齐：换到一台少卡的机器后，补齐会把「卡 1/2/3 不可见」的
+ * 假选项一直摆在那里。超出范围的旧勾选单独列出并一键清掉。
  */
-const CARD_PICK_LIMIT = 64
+const staleCards = computed(() =>
+  cardCount.value > 0 ? cardPicked.value.filter((c) => c >= cardCount.value) : []
+)
 
-const cardList = computed(() => {
-  const visible = run.visibleCards ?? 0
-  const picked = cardPicked.value
-  // 不用 Math.max(...picked)：卡号一多（或数据脏）展开参数会直接爆栈
-  const maxPicked = picked.reduce((m, v) => (v > m ? v : m), -1)
-  const top = Math.max(visible, maxPicked + 1)
-  return Array.from({ length: Math.min(top, CARD_PICK_LIMIT) }, (_, i) => i)
+/** 目标机有、但没被服务用上的物理卡 */
+const unexposedCards = computed(() => {
+  const exposed = new Set(cardCards.value.map((c) => c.index))
+  return cardLive.value.physical.filter((p) => !exposed.has(p.index))
 })
-
-/** 勾选框没铺全时告诉用户一声，别让人以为「只能选到 64」 */
-const cardListTruncated = computed(() => {
-  const picked = cardPicked.value
-  const maxPicked = picked.reduce((m, v) => (v > m ? v : m), -1)
-  return Math.max(run.visibleCards ?? 0, maxPicked + 1) > CARD_PICK_LIMIT
+/** 重启参数给**全部物理卡** —— 只列没被用上的那几张会把手上的卡也弄丢 */
+const restartDevicesHint = computed(() => {
+  if (!unexposedCards.value.length) return ''
+  const all = cardLive.value.physical.length
+    ? cardLive.value.physical.map((p) => p.index)
+    : [...new Set(cardCards.value.map((c) => c.index))]
+  all.sort((a, b) => a - b)
+  return `--devices ${all.map((i) => `cuda:${i}`).join(',')}`
 })
 
 function toggleCardPipe(card: number): void {
@@ -217,28 +235,70 @@ function toggleCardPipe(card: number): void {
 function clearCards(): void {
   setPipe({ cards: CARD_OFF })
 }
+function clearStaleCards(): void {
+  setPipe({ cards: formatCardList(cardPicked.value.filter((c) => c < cardCount.value)) })
+}
 function onCardsText(v: string): void {
   setPipe({ cards: v })
 }
 
-/** 重新读一次 ComfyUI 的可见卡 */
+/** 重新读一次目标 h3svc 的副本（= 可选的卡） */
 const cardsReading = ref(false)
 async function refreshCards(): Promise<void> {
-  const url = resolveConfigBase(cfg.value, run.servers)
+  const url = cardBase.value
   if (!url) {
-    message.warning('还没配 ComfyUI 地址')
+    message.warning('还没配 h3svc 地址')
     return
   }
   cardsReading.value = true
   try {
     const ok = await run.probe(url)
-    if (!ok) message.warning(`没连上 ComfyUI：${run.onlineDetail || '无响应'}，可以手填卡号`)
-    else if ((run.visibleCards ?? 0) > 0) message.success(`读到 ${run.visibleCards} 张可见卡`)
-    else message.warning('连上了，但 system_stats 没报设备：手填卡号即可')
+    const live = run.liveOf(url)
+    if (!ok) {
+      message.warning(`没连上 h3svc：${run.onlineDetail || '无响应'}，可以手填副本号`)
+    } else if (live.devices.length) {
+      const names = live.devices.map((d) => `卡${d.index} ${d.name}`).join('、')
+      message.success(`h3svc 暴露 ${live.devices.length} 张：${names}`)
+      if (unexposedCards.value.length) {
+        message.warning(
+          `这台机器还有 ${unexposedCards.value.length} 张卡没被服务用上，重启 h3svc 时加 ${restartDevicesHint.value}`
+        )
+      }
+    } else {
+      message.warning('连上了，但服务没报副本：手填副本号即可')
+    }
   } finally {
     cardsReading.value = false
   }
 }
+
+/**
+ * 打开面板就静默探一次目标 h3svc —— 选卡要「一进页面就有」。
+ *
+ * 不能只靠手动点「重新读取」：默认快照是空的，用户看到的就是一排旧勾选，
+ * 看上去像没识别到。已有 30 秒内的快照不重复探；服务清单是异步载入的，
+ * 所以要盯着 base 变化再试一次（这里不弹 toast）。
+ */
+let autoProbed = false
+function autoProbeCards(): void {
+  const url = cardBase.value
+  if (autoProbed || !url) return
+  autoProbed = true
+  if (Date.now() - run.liveOf(url).at > 30_000) void run.probeServer(url).catch(() => null)
+}
+onMounted(() => {
+  autoProbeCards()
+  if (serviceBase.value) void service.ensure(serviceBase.value)
+})
+watch(serviceBase, (url) => {
+  if (!url) return
+  void service.ensure(url)
+})
+watch(cardBase, (url) => {
+  if (!url) return
+  autoProbed = false
+  autoProbeCards()
+})
 
 /* ------------------------------ ④ 模型配置 ------------------------------ */
 
@@ -253,29 +313,67 @@ function templateValue(key: string | null, param: string): string {
   return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
 }
 
-const modelRows = computed(() =>
-  modelBranches.value.map((b) => ({
-    ...b,
-    unet: templateValue(b.loaderKey, 'unet_name'),
-    lora: templateValue(b.loraKey, 'lora_name'),
-    accel: templateValue(b.chunkKey, 'attention_backend'),
-    present: !!b.loaderKey
-  }))
+/**
+ * 两个模型配置挂在导演节点的这两条模型口上：model = 一采，model_b = 二采。
+ * 二采那一路没接线时，提交用一采的配置（跟随）。
+ */
+const PASS_MODEL_LABELS: Record<string, string> = {
+  model: '一采模型配置',
+  model_b: '二采模型配置'
+}
+
+const modelRows = computed<ModelConfigRow[]>(() => {
+  const rows = modelBranches.value
+    .filter((b) => b.port === 'model' || b.port === 'model_b')
+    .map<ModelConfigRow>((b) => {
+      const lora = templateValue(b.loraKey, 'lora_name')
+      return {
+        ...b,
+        label: PASS_MODEL_LABELS[b.port] ?? b.label,
+        // 模型文件下拉直接列服务上的 unet 文件名；服务按文件名自己找 checkpoint，不分种类
+        unet: templateValue(b.loaderKey, 'unet_name'),
+        lora,
+        // 接了 LoRA 节点却没选文件名 = 不加 LoRA（ComfyUI 空名就是不合并）
+        loraExplicitEmpty: !!b.loraKey && !lora,
+        accel: templateValue(b.chunkKey, 'attention_backend'),
+        present: !!b.loaderKey,
+        canUnet: !!b.loaderKey,
+        canLora: !!b.loraKey,
+        canAccel: !!b.chunkKey,
+        native: false
+      }
+    })
+  if (rows.length) return rows
+  // 没有 ComfyUI 的模型口：直接在 extras 上配，候选来自服务（不再等模板）
+  return nativeModelRows(cfg.value?.extras)
+})
+
+const secondModelWired = computed(
+  () => modelRows.value.find((r) => r.port === 'model_b')?.present === true
 )
 
-function modelPortOf(choice: string): string {
-  if (choice.includes('(model_b)')) return 'model_b'
-  if (choice.includes('(model_c)')) return 'model_c'
-  return 'model'
-}
-const activeModelPort = computed(() => modelPortOf(cfg.value?.runModel ?? ''))
-
-const unetCandidates = computed(() => local.candidatesFor('unet_name'))
-const loraCandidates = computed(() => local.candidatesFor('lora_name'))
+/*
+ * 候选全部来自**当前这台 h3svc**：它装了哪些 checkpoint、哪些 LoRA、能跑哪几种
+ * Star7 加速，由服务自报（`/v1/models`）。服务没连上 / 还没到货时退回本机扫描与
+ * schema，保证下拉不是空的 —— 一旦服务回了清单，就以服务为准。
+ */
+const unetCandidates = computed(() => {
+  // 模型文件下拉 = **这台服务**上的 unet 文件名（每台装的可能不同，换服务就换表）。
+  // 服务没连上才退回本机扫描（同样是文件名），不回种类。
+  const fromService = service.modelFilesOf(serviceBase.value)
+  return fromService.length ? fromService : local.candidatesFor('unet_name')
+})
+const loraCandidates = computed(() => {
+  const fromService = service.lorasOf(serviceBase.value)
+  return fromService.length ? fromService : local.candidatesFor('lora_name')
+})
 const accelCandidates = computed(() => {
+  const fromService = service.backendsOf(serviceBase.value)
+  if (fromService.length) return fromService
   const fromSchema = schema.nodeOf('MiniMaxH3ActivationChunkStar7')
     ?.params.find((p) => p.key === 'attention_backend')?.options
-  return fromSchema?.length ? fromSchema : STAR7_ATTENTION_BACKENDS
+  const trimmed = supportedAttentionBackends(fromSchema ?? [])
+  return trimmed.length ? trimmed : STAR7_ATTENTION_BACKENDS
 })
 
 /**
@@ -297,13 +395,69 @@ function withCurrent(cur: string, list: string[]): { label: string; value: strin
   return out.map((v) => ({ label: v, value: v }))
 }
 
+/** LoRA 下拉：永远带一项「不加 LoRA」，显式空靠哨兵值表达 */
+const NO_LORA_OPTION = { label: '不加 LoRA（显式空）', value: NO_LORA_VALUE }
+
+function loraOptions(row: ModelConfigRow): { label: string; value: string }[] {
+  return [NO_LORA_OPTION, ...withCurrent(row.lora, loraCandidates.value)]
+}
+
+/** 哨兵 → 空串：setModelKnob 的空值会落成 `loras: []` */
+function setLoraKnob(port: string, value: string): void {
+  setModelKnob(port, 'lora', value === NO_LORA_VALUE ? '' : value)
+}
+
 function setModelKnob(port: string, field: 'unet' | 'lora' | 'accel', value: string): void {
-  const tpl = props.template
   const row = modelRows.value.find((r) => r.port === port)
+  const c = cfg.value
+  // 合成行（无模板模型口）：直接写运行参数的 extras
+  if (row?.native) {
+    if (!c) return
+    eff.patchConfig({ extras: patchNativeModelKnob(c.extras, port, field, value) })
+    return
+  }
+  const tpl = props.template
   const key = field === 'unet' ? row?.loaderKey : field === 'lora' ? row?.loraKey : row?.chunkKey
   const param = field === 'unet' ? 'unet_name' : field === 'lora' ? 'lora_name' : 'attention_backend'
   if (!tpl || !key) return
-  workflow.setParamOn(tpl.id, key, param, value)
+  eff.setValue(key, param, value)
+}
+
+/*
+ * 文本编码器（整 job 级）：一次 job 一二采共用同一段 prompt 编码，所以它是运行
+ * 配置上的一个字段（extras.te_backend），不是一采/二采各一份。空 = 走服务默认
+ * （--te-backend）。候选只来自当前这台 h3svc 的 /v1/models capabilities。
+ */
+const TE_BACKEND_LABELS: Record<string, string> = {
+  native: '原生 Qwen3-VL',
+  pk: "Qwen3.5 + Plato's Key"
+}
+function teLabel(b: string): string {
+  return TE_BACKEND_LABELS[b] || b
+}
+const teBackendCandidates = computed(() => service.teBackendsOf(serviceBase.value))
+const teBackendDefault = computed(() => service.defaultTeBackendOf(serviceBase.value))
+const teBackendValue = computed(() => nativeTeBackend(cfg.value?.extras))
+const teBackendOptions = computed(() => {
+  const out: { label: string; value: string }[] = [
+    {
+      label: teBackendDefault.value
+        ? `服务默认（${teLabel(teBackendDefault.value)}）`
+        : '服务默认',
+      value: ''
+    }
+  ]
+  for (const b of teBackendCandidates.value) out.push({ label: teLabel(b), value: b })
+  const cur = teBackendValue.value
+  if (cur && !teBackendCandidates.value.includes(cur)) {
+    out.push({ label: teLabel(cur), value: cur })
+  }
+  return out
+})
+function setTeBackend(value: string): void {
+  const c = cfg.value
+  if (!c) return
+  eff.patchConfig({ extras: patchTeBackend(c.extras, value) })
 }
 
 /* ------------------------------ ⑤ 通用节点 ------------------------------ */
@@ -348,23 +502,17 @@ function changedCount(n: NodeSpec): number {
 }
 
 function onNodeChange(nodeKey: string, param: string, value: ParamValue): void {
-  const tpl = props.template
-  if (tpl) workflow.setParamOn(tpl.id, nodeKey, param, value)
+  if (props.template) eff.setValue(nodeKey, param, value)
 }
 
 function onNodeReset(nodeKey: string): void {
-  const tpl = props.template
-  const node = sharedNodes.value.find((n) => n.key === nodeKey)
-  if (!tpl || !node) return
-  for (const spec of node.params) workflow.setParamOn(tpl.id, nodeKey, spec.key, spec.default)
+  if (props.template) eff.resetNode(nodeKey)
 }
 </script>
 
 <template>
   <div class="urp">
-    <p v-if="!cfg" class="urp-empty">还没有运行配置 —— 先在上面选一套或新建一套。</p>
-
-    <div v-else class="pipe-groups">
+    <div class="pipe-groups">
       <!-- ① 一采 -->
       <section class="mod mod-first mod-tall">
         <header class="mod-head">
@@ -377,15 +525,6 @@ function onNodeReset(nodeKey: string): void {
           <div class="fieldset">
             <div class="fieldset-head">模型与采样</div>
             <div class="pipe-grid">
-              <label class="param">
-                <span>模型口</span>
-                <n-select
-                  size="small"
-                  :value="pipe.runModel"
-                  :options="runModelOptions.map((s) => ({ label: s, value: s }))"
-                  @update:value="(v: string) => setPipe({ runModel: v })"
-                />
-              </label>
               <label class="param">
                 <span>种子</span>
                 <n-input-number
@@ -486,20 +625,21 @@ function onNodeReset(nodeKey: string): void {
                 <n-input
                   size="small"
                   :value="pipe.sigmas"
-                  placeholder="留空 = 不动图上现有调度；例：0.85, 0.5（1 步）"
+                  placeholder="留空 = 按上面的步数 + 调度器；例：0.85, 0.5, 0（2 步）"
                   @update:value="(v: string) => setPipe({ sigmas: v })"
                 />
               </label>
               <div v-if="pipe.sigmas.trim()" class="param-hint">
-                接了 sigmas 之后步数 = 条数 − 1 =
-                <b>{{ sigmasStepCount(pipe.sigmas) }}</b> 步，上面那个「步数」不再参与调度。
+                sigmas 的步数 =
+                <b>{{ sigmasStepCount(pipe.sigmas) }}</b> 步（末尾不是 0 会自动补一个 0），
+                上面那个「步数」不再参与调度。
               </div>
             </div>
           </div>
 
           <div class="fieldset">
             <div class="fieldset-head">
-              画布与任务
+              画布
               <InfoTip
                 size="sm"
                 :width="340"
@@ -507,15 +647,6 @@ function onNodeReset(nodeKey: string): void {
               />
             </div>
             <div class="pipe-grid">
-              <label class="param param-wide">
-                <span>任务类型</span>
-                <n-select
-                  size="small"
-                  :value="pipe.taskType"
-                  :options="taskTypeOptions"
-                  @update:value="(v: string) => setPipe({ taskType: v })"
-                />
-              </label>
               <label class="param param-wide canvas-line">
                 <span>像素密度</span>
                 <div class="canvas-row">
@@ -558,15 +689,6 @@ function onNodeReset(nodeKey: string): void {
             <div class="fieldset-head">模型与采样</div>
             <div class="pipe-grid">
               <label class="param">
-                <span>模型口</span>
-                <n-select
-                  size="small"
-                  :value="pipe.secondRunModel"
-                  :options="runModelOptions.map((s) => ({ label: s, value: s }))"
-                  @update:value="(v: string) => setPipe({ secondRunModel: v })"
-                />
-              </label>
-              <label class="param">
                 <span>种子</span>
                 <n-input-number
                   size="small"
@@ -601,7 +723,7 @@ function onNodeReset(nodeKey: string): void {
                 <n-input
                   size="small"
                   :value="pipe.secondSigmas"
-                  placeholder="留空 = 用图上现有接线；例：0.85, 0.5（1 步）"
+                  :placeholder="`留空 = 默认 ${SECOND_SIGMAS_DEFAULT}（${sigmasStepCount(SECOND_SIGMAS_DEFAULT)} 步）；例：0.85, 0.5, 0（2 步）`"
                   @update:value="(v: string) => setPipe({ secondSigmas: v })"
                 />
               </label>
@@ -633,7 +755,11 @@ function onNodeReset(nodeKey: string): void {
         <header class="mod-head">
           <span class="mod-tag">3</span>
           <span class="mod-title">选卡</span>
-          <InfoTip size="sm" :width="380" text="复制型：每张卡装一份完整模型。勾几张就走几张，按段轮流落卡。" />
+          <InfoTip
+            size="sm"
+            :width="380"
+            text="复制型：每张卡装一份完整模型。\n勾选的是目标 h3svc 暴露的副本号（0 起），名字取那台机器自己的显卡；有几张就显示几张。"
+          />
           <span class="mod-meta mono">{{ cardPicked.length ? `${cardPicked.length} 张` : '单卡' }}</span>
         </header>
         <div class="mod-body">
@@ -641,41 +767,48 @@ function onNodeReset(nodeKey: string): void {
             <div class="fieldset-head">用哪几张</div>
             <div class="card-picks">
               <n-checkbox
-                v-for="c in cardList"
-                :key="c"
+                v-for="c in cardCards"
+                :key="c.replica"
                 size="small"
-                :checked="cardPicked.includes(c)"
-                @update:checked="() => toggleCardPipe(c)"
+                :checked="cardPicked.includes(c.replica)"
+                @update:checked="() => toggleCardPipe(c.replica)"
               >
-                卡 {{ c }}
-                <span v-if="visibleCardCount > 0 && c >= visibleCardCount" class="card-unseen">不可见</span>
+                <span class="card-id mono">卡 {{ c.index }}</span>
+                <span class="card-name">{{ c.name }}</span>
               </n-checkbox>
               <n-input
-                v-if="!cardList.length"
+                v-if="!cardCards.length"
                 size="small"
                 style="width: 140px"
                 :value="pipe.cards"
                 placeholder="0,1,2 或 关闭"
                 @update:value="onCardsText"
               />
-              <span v-if="!cardList.length" class="card-empty">
-                {{ cardsReading ? '正在读可见卡…' : '没读到可见卡：点「重新读取」，或直接手填' }}
+              <span v-if="!cardCards.length" class="card-empty">
+                {{ cardsReading ? '正在读 h3svc 副本…' : '没读到 h3svc 的副本：点「重新读取」，或直接手填副本号' }}
               </span>
               <span class="card-actions">
                 <n-button size="tiny" quaternary :loading="cardsReading" @click="refreshCards">重新读取</n-button>
                 <n-button size="tiny" quaternary :disabled="!cardPicked.length" @click="clearCards">全不选（单卡）</n-button>
               </span>
-              <span v-if="cardListTruncated" class="card-empty">
-                卡太多，勾选框只铺前 {{ CARD_PICK_LIMIT }} 只 —— 更大的卡号请在下面「当前」右侧手填
-              </span>
             </div>
+            <span v-if="staleCards.length" class="card-stale">
+              配置里还留着卡 {{ staleCards.join(',') }}，但这台服务只暴露了 {{ cardCount }} 张（副本 0–{{ cardCount - 1 }}）：
+              提交会被拦。
+              <n-button size="tiny" quaternary @click="clearStaleCards">清掉这些号</n-button>
+            </span>
+            <span v-else-if="unexposedCards.length" class="card-hint">
+              这台机器还有 {{ unexposedCards.length }} 张卡没被服务用上（
+              {{ unexposedCards.map((p) => `卡${p.index} ${p.name}`).join('、') }}）：
+              重启 h3svc 时加 <code class="mono">{{ restartDevicesHint }}</code>
+            </span>
           </div>
 
           <div class="fieldset">
             <div class="pipe-grid">
               <label class="param">
                 <span>当前</span>
-                <span class="readout mono">{{ cardPicked.length ? '卡 ' + cardPicked.join(',') : '关闭（单卡原样）' }}</span>
+                <span class="readout mono">{{ cardPicked.length ? '副本 ' + cardPicked.join(',') : '关闭（单卡原样）' }}</span>
               </label>
               <label class="param">
                 <span>清缓存</span>
@@ -697,27 +830,19 @@ function onNodeReset(nodeKey: string): void {
           <span class="mod-title">模型配置</span>
           <InfoTip
             size="sm"
-            :width="460"
-            text="三条支路按导演节点的 model / model_b / model_c 连线反查。改的值写进当前绑定的工作流模板。"
+            :width="470"
+            text="两个模型配置：一采 / 二采各一套 checkpoint / LoRA / Star7 加速。候选来自当前所选服务；有工作流模板则写进模板节点，没有模板直接写进运行配置，两者最终都译成 h3svc 的请求字段。二采不改就跟随一采。"
           />
           <span class="mod-meta mono">
-            {{
-              modelRows.length
-                ? `${activeModelPort === 'model_b' ? '模型 B' : activeModelPort === 'model_c' ? '模型 C' : '主模型'} 在跑`
-                : '未导入工作流'
-            }}
+            {{ secondModelWired ? '一采 / 二采各自配置' : '二采跟随一采' }}
           </span>
         </header>
         <div class="mod-body">
-          <div v-if="!modelRows.length" class="mod-note">
-            当前模板还没有 API 工作流基线。补齐后这里会按三条模型口自动列出主模型 / 模型 B / 模型 C。
-          </div>
-          <div v-else class="model-matrix">
+          <div class="model-matrix">
             <div class="mm-row mm-head">
               <span class="mm-label"></span>
               <span v-for="r in modelRows" :key="r.port" class="mm-col">
                 {{ r.label }}
-                <span v-if="r.port === activeModelPort" class="mm-live">当前</span>
               </span>
             </div>
             <div class="mm-row">
@@ -730,8 +855,8 @@ function onNodeReset(nodeKey: string): void {
                 tag
                 :value="r.unet || null"
                 :options="withCurrent(r.unet, unetCandidates)"
-                :disabled="!r.present"
-                :placeholder="r.present ? '选模型文件' : '这一路没有 loader 节点'"
+                :disabled="!r.canUnet"
+                :placeholder="r.canUnet ? '选模型文件' : '这一路没有 loader 节点'"
                 @update:value="(v: string) => setModelKnob(r.port, 'unet', v)"
               />
             </div>
@@ -743,11 +868,11 @@ function onNodeReset(nodeKey: string): void {
                 size="small"
                 filterable
                 tag
-                :value="r.lora || null"
-                :options="withCurrent(r.lora, loraCandidates)"
-                :disabled="!r.loraKey"
-                :placeholder="r.loraKey ? '选 LoRA' : '这一路没接 LoRA'"
-                @update:value="(v: string) => setModelKnob(r.port, 'lora', v)"
+                :value="r.lora || (r.loraExplicitEmpty ? NO_LORA_VALUE : null)"
+                :options="loraOptions(r)"
+                :disabled="!r.canLora"
+                :placeholder="r.canLora ? '选 LoRA（不选 = 服务默认）' : '这一路没接 LoRA'"
+                @update:value="(v: string) => setLoraKnob(r.port, v)"
               />
             </div>
             <div class="mm-row">
@@ -759,11 +884,31 @@ function onNodeReset(nodeKey: string): void {
                 filterable
                 :value="r.accel || null"
                 :options="withCurrent(r.accel, accelCandidates)"
-                :disabled="!r.chunkKey"
-                :placeholder="r.chunkKey ? '选加速类型' : '这一路没有 Star7 分块节点'"
+                :disabled="!r.canAccel"
+                :placeholder="r.canAccel ? '选加速类型' : '这一路没有 Star7 分块节点'"
                 @update:value="(v: string) => setModelKnob(r.port, 'accel', v)"
               />
             </div>
+          </div>
+
+          <div class="fieldset te-row">
+            <div class="fieldset-head">
+              文本编码器
+              <InfoTip
+                size="sm"
+                :width="380"
+                text="整 job 级，一二采共用一段 prompt 编码。原生 = 服务自带的 Qwen3-VL；PK = Qwen3.5 donor + Plato's Key（需服务上有对应权重）。留空跟随服务 --te-backend。"
+              />
+            </div>
+            <label class="param param-wide">
+              <span>后端</span>
+              <n-select
+                size="small"
+                :value="teBackendValue || ''"
+                :options="teBackendOptions"
+                @update:value="(v: string) => setTeBackend(v ?? '')"
+              />
+            </label>
           </div>
         </div>
       </section>
@@ -802,6 +947,7 @@ function onNodeReset(nodeKey: string): void {
       v-model:show="showNodeDialog"
       :node="dialogNode"
       :values="template?.values ?? {}"
+      :service-base="serviceBase"
       @change="onNodeChange"
       @reset="onNodeReset"
     />
@@ -1068,6 +1214,36 @@ function onNodeReset(nodeKey: string): void {
 .card-empty {
   font-size: var(--fs-base);
   color: var(--muted);
+}
+.card-id {
+  font-weight: 600;
+  color: var(--mod-ink);
+}
+.card-name {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+.card-stale,
+.card-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: var(--fs-base);
+  line-height: 1.5;
+}
+.card-stale {
+  color: var(--err);
+}
+.card-hint {
+  color: var(--muted);
+}
+.card-hint code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--mod-soft);
+  border: 1px solid var(--mod-line);
+  color: var(--mod-ink);
+  user-select: all;
 }
 .card-unseen {
   margin-left: 3px;

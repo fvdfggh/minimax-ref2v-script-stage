@@ -36,7 +36,7 @@ import { useShotTemplateStore } from '@/stores/shotTemplates'
 import { useTemplateCastStore } from '@/stores/templateCast'
 import { useRunStore } from '@/stores/run'
 import type { RunConfig } from '@/domain/run'
-import type { WorkflowTemplate } from '@/domain/workflow'
+import { modelExtrasOf, passModelKnobsOf, type WorkflowTemplate } from '@/domain/workflow'
 
 export type BatchStatus = 'idle' | 'packing' | 'submitting' | 'queued' | 'fail'
 
@@ -237,6 +237,8 @@ export function useTemplateBatch() {
           )
 
           setRow(row, { status: 'submitting' })
+          // 模板上的两套模型配置（一采 / 二采）要落进 h3svc 的 extras，否则跑的是服务默认权重
+          const knobs = modelExtrasOf(passModelKnobsOf(options.wf.api, options.wf.values ?? {}))
           const job = await run.submit({
             // 空 episodeId：不绑任何一集的缓存目录，批量试拍绝不盖掉正片的段缓存
             episodeId: '',
@@ -244,7 +246,10 @@ export function useTemplateBatch() {
             templateName: options.wf.name,
             timeline: built.timeline,
             packBlob: built.blob,
-            config: options.cfg
+            config: {
+              ...options.cfg,
+              extras: { ...(options.cfg.extras ?? {}), ...knobs }
+            }
           })
 
           setRow(row, { runId: job.promptId, status: 'queued' })

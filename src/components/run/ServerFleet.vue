@@ -169,7 +169,7 @@ onUnmounted(() => {
 <template>
   <section class="fleet">
     <div class="fleet-head">
-      <span class="fleet-title">ComfyUI 服务</span>
+      <span class="fleet-title">出片服务</span>
       <span class="muted fleet-note">
         每台各自排队 · 提交时选一台 · 产物缓存几台共享（同一个 output 目录）
       </span>
@@ -226,7 +226,7 @@ onUnmounted(() => {
                 <template v-if="row.live.queueRunning"> · 正在跑</template>
               </span>
             </template>
-            那台 ComfyUI 自己的队列长度，含在 ComfyUI 界面手点的任务
+            那台服务自己的队列长度（包含所有调用方提交的任务）
           </n-tooltip>
           <span class="fc-metric dim">{{ ago(row.live.at) }}</span>
         </div>
@@ -263,7 +263,7 @@ onUnmounted(() => {
 
       <button class="fleet-add" type="button" @click="startAdd">
         <span>+</span>
-        <span class="muted">再加一台 ComfyUI</span>
+        <span class="muted">再加一台出片服务</span>
       </button>
     </div>
 
@@ -271,7 +271,7 @@ onUnmounted(() => {
       :show="!!editing"
       preset="card"
       style="width: 460px"
-      :title="editing?.id ? '编辑服务' : '加入一台 ComfyUI'"
+      :title="editing?.id ? '编辑服务' : '加入一台出片服务'"
       @update:show="(v: boolean) => !v && (editing = null)"
     >
       <div v-if="editing" class="fe">
@@ -292,8 +292,8 @@ onUnmounted(() => {
           <n-input v-model:value="editing.note" size="small" placeholder="这台留给谁跑" />
         </label>
         <div class="muted fe-hint">
-          地址只决定「用哪台算」。产物缓存在各台 ComfyUI 的 output 目录里，
-          只要几台挂的是同一个目录，任意一台都能读、都能导出。
+          地址只决定「用哪台算」。产物落在那台服务自己的目录里，
+          剧本台取片时再拉回本地留档。
         </div>
         <div class="row" style="gap: 8px; justify-content: flex-end">
           <n-button size="small" quaternary @click="editing = null">取消</n-button>

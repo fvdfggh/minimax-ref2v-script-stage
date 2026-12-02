@@ -1,9 +1,9 @@
 /**
- * 运行 store：运行配置的持久化 + 把这一跑交给后端 + 读后端任务表。
+ * 运行 store：服务清单的持久化 + 把这一跑交给后端 + 读后端任务表。
  *
- * 和控制台 store 的关系：控制台管"参数长什么样"，这里管"这一跑怎么发"。
- * 提交时两者合并 —— 先套模板（节点参数），再套运行配置（导演旋钮），
- * 顺序不能反：运行配置里有个 workflow_name，模板不会碰它。
+ * 和控制台 store 的关系：参数归全局模板（`workflow` store），这里管"这一跑
+ * 怎么发"、打到哪台机器。提交时调用方把模板叠加出来的完整 `RunConfig` 传进来。
+ * 早先那一级独立的「运行配置」清单已经删了 —— 参数只存在模板里。
  *
  * **进度、产物、对账都不归这里管了**：下单、轮询 h3svc 的任务、收产物、
  * 判失联，全在后端 `server/runwatch.py` 那条线程里。这里只把
@@ -14,9 +14,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { kvGet, kvSet } from '@/db'
-import { now, uid } from '@/core/id'
-import { uniqueName, dedupeBatch } from '@/core/naming'
-import { deepClone } from '@/core/plain'
+import { now } from '@/core/id'
 import {
   runClearCache,
   runClearFinished,
@@ -40,35 +38,33 @@ import {
   normalizeServers,
   serverById,
   serversFromConfigs,
-  resolveConfigBase,
   type ComfyServer,
   type ServerLive,
+  type ServerLiveCard,
   type ServerQueueRow
 } from '@/domain/comfyServer'
 import {
-  defaultRunConfig,
   DEFAULT_H3_URL,
+  migrateLegacyComfyBase,
   resolveWorkflowNameWithBound,
-  runConfigFromApi,
   secondStageOf,
   validateRunConfig,
   type RunConfig
 } from '@/domain/run'
-import {
-  applyRunSelection,
-  timelineSegmentCount,
-  withEpisodeId
-} from '@/domain/segmentOps'
-import type { ApiWorkflow } from '@/domain/workflow'
+import { applyRunSelection, withEpisodeId } from '@/domain/segmentOps'
+import { missingServiceAssets } from '@/domain/modelConfig'
 import { type RunJob, type RunWatchStatus } from '@/domain/runJob'
 import { isActiveStatus } from '@/domain/runStatus'
 import { useCacheBindStore } from '@/stores/cacheBind'
+import { useServiceModelsStore } from '@/stores/serviceModels'
 
 export type { JobStatus, LogLine, RunJob, RunOutput, RunProgress } from '@/domain/runJob'
 
-const KV_CONFIGS = 'runConfigs'
-const KV_ACTIVE = 'runConfigActive'
-const KV_EPISODE_BIND = 'runConfigByEpisode'
+/**
+ * 旧版「运行配置」清单 —— 只读，用来把老工作区出现过的机器收进服务清单。
+ * 这一级已经删了：参数存在全局模板里，这里不再写回。
+ */
+const KV_LEGACY_CONFIGS = 'runConfigs'
 /** 服务清单：这台剧本台能用哪几台 ComfyUI */
 const KV_SERVERS = 'comfyServers'
 /** 上次「用哪台出片」，下次开运行台默认还是它 */
@@ -121,9 +117,6 @@ export interface SubmitInput {
 }
 
 export const useRunStore = defineStore('run', () => {
-  const configs = ref<RunConfig[]>([])
-  const activeId = ref<string | null>(null)
-  const episodeBind = ref<Record<string, string>>({})
   const jobs = ref<RunJob[]>([])
   const loaded = ref(false)
   const saving = ref(false)
@@ -152,7 +145,7 @@ export const useRunStore = defineStore('run', () => {
     return cardsByBase.value[key] ?? null
   })
 
-  /** 服务清单：地址的权威。运行配置只是指向这里的某一条 */
+  /** 服务清单：地址的权威。参数指向这里选中的某一台 */
   const servers = ref<ComfyServer[]>([])
   /** 这一跑打算用哪台（运行时选择，不改配置） */
   const targetServerId = ref<string | null>(null)
@@ -169,12 +162,6 @@ export const useRunStore = defineStore('run', () => {
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let polling = false
 
-  let saveTimer: ReturnType<typeof setTimeout> | null = null
-
-  const active = computed(
-    () => configs.value.find((c) => c.id === activeId.value) ?? configs.value[0] ?? null
-  )
-
   const running = computed(() => jobs.value.filter((j) => isActiveStatus(j.status)))
   const hasActive = computed(() => running.value.length > 0)
 
@@ -185,8 +172,8 @@ export const useRunStore = defineStore('run', () => {
    *
    * 为什么要它：全局浮窗、运行页、剧本台首页现在都可能同时触发 load()，
    * 而 `loaded` 要等整个读盘结束才置 true —— 三个调用会同时穿过那道检查，
-   * 各自读一遍 kv，还会各自判一次"没有配置就新建"，最后写出两份空配置。
-   * 让后到的调用直接等同一个 Promise 就够了。
+   * 各自读一遍 kv，还会各自把一份空服务清单写出去。让后到的调用直接等同一个
+   * Promise 就够了。
    */
   let loading: Promise<void> | null = null
 
@@ -194,24 +181,17 @@ export const useRunStore = defineStore('run', () => {
     if (loaded.value) return
     if (loading) return loading
     loading = (async () => {
-      configs.value = await kvGet<RunConfig[]>(KV_CONFIGS, [])
-      const act = await kvGet<string | null>(KV_ACTIVE, null)
-      activeId.value =
-        act && configs.value.some((c) => c.id === act) ? act : (configs.value[0]?.id ?? null)
-      episodeBind.value = await kvGet<Record<string, string>>(KV_EPISODE_BIND, {})
-      const freshWorkspace = !configs.value.length
-      if (freshWorkspace) {
-        const c: RunConfig = { ...defaultRunConfig(), id: uid('runc') }
-        configs.value = [c]
-        activeId.value = c.id
-      }
       /*
-       * 服务清单：老数据里「一台机器」就长成「一套配置」，所以第一次读的时候
-       * 把配置里出现过的地址都收进来，一台都不会漏。清单本身是独立的 kv，
-       * 收进来之后配置怎么改都不影响它。
+       * 服务清单：老数据里「一台机器」就长成「一套运行配置」，所以第一次读的时候
+       * 把旧配置里出现过的地址都收进来，一台都不会漏。运行配置这一级已经删了，
+       * 这里只读旧键做迁移，不再写回。
        */
+      const legacy = await kvGet<RunConfig[]>(KV_LEGACY_CONFIGS, [])
       const stored = normalizeServers(await kvGet<unknown>(KV_SERVERS, []))
-      const migrated = serversFromConfigs(stored, configs.value)
+      const migrated = serversFromConfigs(
+        stored,
+        legacy.map((c) => ({ name: c.name, baseUrl: migrateLegacyComfyBase(c.baseUrl) }))
+      )
       const finalServers = migrated.servers.length
         ? migrated.servers
         : [makeServer(DEFAULT_H3_URL, { name: '本机 h3svc' })]
@@ -223,10 +203,8 @@ export const useRunStore = defineStore('run', () => {
         nextTarget !== tgt || JSON.stringify(stored) !== JSON.stringify(finalServers)
       servers.value = finalServers
       targetServerId.value = nextTarget
-      if (changed || freshWorkspace) await flush()
+      if (changed) await flush()
       loaded.value = true
-      // 存量重名整理（历史上一口气攒过六个「e2e 双卡」）。只加序号，不动配置内容。
-      tidyNames()
       // 任务表读后端的：这一跑可能是在另一个标签、甚至页面关掉之后跑完的
       await pollJobs()
       startWatch()
@@ -264,9 +242,6 @@ export const useRunStore = defineStore('run', () => {
         do {
           flushDirty = false
           await Promise.all([
-            kvSet(KV_CONFIGS, configs.value),
-            kvSet(KV_ACTIVE, activeId.value),
-            kvSet(KV_EPISODE_BIND, episodeBind.value),
             kvSet(KV_SERVERS, servers.value),
             kvSet(KV_TARGET_SERVER, targetServerId.value)
           ])
@@ -277,154 +252,6 @@ export const useRunStore = defineStore('run', () => {
       }
     })()
     return flushing
-  }
-
-  function scheduleSave() {
-    if (saveTimer) clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => {
-      saveTimer = null
-      void flush()
-    }, 400)
-  }
-
-  /* ------------------------------ 配置 CRUD ------------------------------ */
-
-  function select(id: string) {
-    if (!configs.value.some((c) => c.id === id)) return
-    activeId.value = id
-    void flush()
-  }
-
-  function create(name: string, api: ApiWorkflow | null = null): RunConfig {
-    const base = runConfigFromApi(api, defaultRunConfig())
-    const c: RunConfig = {
-      ...base,
-      id: uid('runc'),
-      // 同模板列表：左栏只靠名字区分，重名等于没名字。
-      name: uniqueName(name || '未命名运行配置', configs.value.map((x) => x.name)),
-      createdAt: now(),
-      updatedAt: now()
-    }
-    configs.value = [...configs.value, c]
-    activeId.value = c.id
-    void flush()
-    return c
-  }
-
-  function duplicate(id: string): RunConfig | null {
-    const src = configs.value.find((c) => c.id === id)
-    if (!src) return null
-    const c: RunConfig = {
-      // src 取自 configs.value（响应式代理），必须剥代理再拷，否则 DataCloneError
-      ...deepClone(src),
-      id: uid('runc'),
-      name: uniqueName(`${src.name} 副本`, configs.value.map((x) => x.name)),
-      createdAt: now(),
-      updatedAt: now()
-    }
-    configs.value = [...configs.value, c]
-    activeId.value = c.id
-    void flush()
-    return c
-  }
-
-  function remove(id: string) {
-    configs.value = configs.value.filter((c) => c.id !== id)
-    for (const [ep, cid] of Object.entries(episodeBind.value)) {
-      if (cid === id) delete episodeBind.value[ep]
-    }
-    if (activeId.value === id) activeId.value = configs.value[0]?.id ?? null
-    void flush()
-  }
-
-  /**
-   * 改名是**逐字符**进来的（弹窗里的输入框），所以只排一次延迟写。
-   * 原来这里直接 flush：打 8 个字就是 8 轮 × 5 个 key 的写请求，
-   * 后端一慢，输入框自己先卡住。
-   */
-  function rename(id: string, name: string) {
-    const c = configs.value.find((x) => x.id === id)
-    if (!c) return
-    c.name = name || c.name
-    c.updatedAt = now()
-    scheduleSave()
-  }
-
-  /** 整理存量重名（历史遗留的六个「e2e 双卡」就是靠它收拾），返回改了几个 */
-  function tidyNames(): number {
-    const plan = dedupeBatch(configs.value)
-    if (!plan.size) return 0
-    const ts = now()
-    for (const c of configs.value) {
-      const next = plan.get(c.id)
-      if (next) {
-        c.name = next
-        c.updatedAt = ts
-      }
-    }
-    configs.value = [...configs.value]
-    void flush()
-    return plan.size
-  }
-
-  /** 改一个字段。表单项很多，逐个写方法不现实。 */
-  function patch(id: string, changes: Partial<RunConfig>) {
-    const c = configs.value.find((x) => x.id === id)
-    if (!c) return
-    Object.assign(c, changes, { updatedAt: now() })
-    scheduleSave()
-  }
-
-  /** 用导入的工作流把配置刷成工作流里的真实值 */
-  function syncFromApi(id: string, api: ApiWorkflow | null) {
-    const c = configs.value.find((x) => x.id === id)
-    if (!c) return
-    Object.assign(c, runConfigFromApi(api, c), { updatedAt: now() })
-    void flush()
-  }
-
-  function bindEpisode(episodeId: string, configId: string | null) {
-    if (!configId) delete episodeBind.value[episodeId]
-    else episodeBind.value[episodeId] = configId
-    void flush()
-  }
-
-  function configForEpisode(episodeId: string): RunConfig | null {
-    const cid = episodeBind.value[episodeId]
-    if (!cid) return null
-    return configs.value.find((c) => c.id === cid) ?? null
-  }
-
-  /**
-   * 套用全局模板里的「统一运行参数」。
-   *
-   * 模板是全局共享的，运行配置是按集改的 —— 不能直接把模板值写进这一集
-   * 当前那条配置（会把别的集的配置一起改掉）。所以一份模板对应一条自己的
-   * 配置，切模板时复用它并绑定到当前集，跨集选择也不会互相污染。
-   */
-  function applyTemplateConfig(
-    episodeId: string,
-    templateId: string,
-    templateName: string,
-    cfg: Record<string, unknown> | null | undefined
-  ) {
-    if (!cfg || !episodeId) return
-    let c = configs.value.find((x) => x.templateId === templateId)
-    if (!c) {
-      c = {
-        ...defaultRunConfig(),
-        id: uid('runc'),
-        name: uniqueName(`${templateName} · 模板`, configs.value.map((x) => x.name)),
-        templateId,
-        createdAt: now(),
-        updatedAt: now()
-      }
-      configs.value = [...configs.value, c]
-    }
-    Object.assign(c, cfg, { updatedAt: now() })
-    activeId.value = c.id
-    bindEpisode(episodeId, c.id)
-    void flush()
   }
 
   /* ---------------------------- 服务清单 ---------------------------- */
@@ -508,10 +335,6 @@ export const useRunStore = defineStore('run', () => {
     ).length
     servers.value = servers.value.filter((x) => x.id !== id)
     if (targetServerId.value === id) targetServerId.value = servers.value[0]?.id ?? null
-    // 指向这台的配置回落成自己的 baseUrl（服务没了，清单不再是权威）
-    configs.value = configs.value.map((c) =>
-      c.serverId === id ? { ...c, serverId: undefined, baseUrl: s.baseUrl } : c
-    )
     void flush()
     return busy
   }
@@ -540,44 +363,95 @@ export const useRunStore = defineStore('run', () => {
       const [gpuRes, healthRes] = await Promise.allSettled([runGpus(key), runHealth(key)])
       const gpu: RunGpuSnapshot | null = gpuRes.status === 'fulfilled' ? gpuRes.value : null
       const health = healthRes.status === 'fulfilled' ? healthRes.value : null
-      const rows = gpu?.gpus ?? []
-      const devices = health?.devices ?? []
-      // 可见卡数以 h3svc 自己报的副本数为准；读不到就退回本机物理卡
-      const visible = gpu?.h3?.online ? gpu.h3.visible : devices.length
-      const cards = visible > 0 ? visible : (rows.length || null)
-      const gpuNames = rows.length ? rows.map((g) => g.name) : devices.map((d) => String(d))
+      const localRows = gpu?.gpus ?? []
+      /*
+       * 选卡的卡数只能来自**目标机**：本机 nvidia-smi 说的是剧本台后端那台，
+       * 多机部署时未必就是 h3svc 那台。后端会把目标服务的副本明细透传过来
+       * （每个副本的物理卡号 + 卡名）；旧后端没有明细时退回裸设备串。
+       */
+      const h3 = gpu?.h3
+      const targetRows: ServerLiveCard[] = h3?.online
+        ? (h3.devices.length ? h3.devices : []).map((d, i) => ({
+            index: d.index,
+            replica: d.replica ?? i,
+            device: d.device || `cuda:${d.index}`,
+            name: d.name || d.device || `cuda:${d.index}`,
+            vramTotal: d.vramTotal || 0,
+            vramFree: typeof d.vramFree === 'number' ? d.vramFree : null,
+            loaded: !!d.loaded
+          }))
+        : []
+      const healthRows: ServerLiveCard[] = (health?.gpus ?? []).map((g, i) => ({
+        index: typeof g.index === 'number' ? g.index : i,
+        replica: g.replica ?? i,
+        device: String(g.device || `cuda:${i}`),
+        name: String(g.name || g.device || `cuda:${i}`),
+        vramTotal: Number(g.vramTotal || 0),
+        vramFree: typeof g.vramFree === 'number' ? g.vramFree : null,
+        loaded: !!g.loaded
+      }))
+      const devices = targetRows.length ? targetRows : healthRows
+      const physical = h3?.physical?.length
+        ? h3.physical
+        : (health?.cuda_devices ?? []).map((d, i) => ({
+            index: typeof d.index === 'number' ? d.index : i,
+            name: String(d.name || `cuda:${i}`),
+            vramTotal: Number(d.vramTotal || 0),
+            vramFree: typeof d.vramFree === 'number' ? d.vramFree : null
+          }))
+      const visible = h3?.online ? h3.visible : devices.length
+      // 目标服务没报副本时不要拿本机物理卡数当勾选上限：那会放过目标机上不存在的号
+      const cards = h3?.online && visible > 0 ? visible : devices.length ? devices.length : null
+      const gpuNames = devices.length
+        ? devices.map((d) => d.name)
+        : localRows.length
+          ? localRows.map((g) => g.name)
+          : []
       const ok = !!health?.ok
       const detail = ok
         ? ''
         : healthRes.status === 'rejected'
           ? reasonOf(healthRes.reason)
           : (gpu?.reason || 'h3svc 没响应')
+      /*
+       * 显存读数按**目标服务**：本机 nvidia-smi 读的是剧本台后端那台，多机
+       * 部署时并不是出片那台，拿它显示会张冠李戴。按物理卡算总和；目标机每张
+       * 卡都报了空闲才算得出占用 —— 少一张就报「未知」，不拿本机数字顶上去。
+       */
+      const vramBasis = physical.length ? physical : devices
+      const freeKnown =
+        vramBasis.length > 0 && vramBasis.every((c) => typeof c.vramFree === 'number')
+      const vramTotal = freeKnown
+        ? vramBasis.reduce((s, c) => s + (c.vramTotal || 0), 0)
+        : 0
+      const vramFree = freeKnown
+        ? vramBasis.reduce((s, c) => s + Math.max(0, c.vramFree || 0), 0)
+        : 0
       const snapshot: ServerLive = {
         ok,
         at: Date.now(),
         detail,
         cards,
         gpuNames,
-        // 字节口径：nvidia-smi 报的是 MiB
-        vramTotal: rows.reduce((s, g) => s + (g.memoryTotal || 0), 0) * 1024 * 1024,
-        vramFree:
-          rows.reduce(
-            (s, g) => s + Math.max(0, (g.memoryTotal || 0) - (g.memoryUsed || 0)),
-            0
-          ) * 1024 * 1024,
+        devices,
+        physical,
+        cardsSource: devices.length ? 'h3svc' : localRows.length ? 'local' : 'none',
+        vramTotal,
+        vramFree,
         queueRunning: (health?.replicas ?? []).filter((r) => !!r?.current).length,
         queuePending: Number(health?.queue?.waiting ?? 0)
       }
       live.value = { ...live.value, [key]: snapshot }
       cardsByBase.value = { ...cardsByBase.value, [key]: cards }
+      // 显卡明细也按目标机报的物理卡来（设置抽屉显示的就是这一台插了什么），
+      // 不再拿本机 nvidia-smi 充数；目标没报就是空，界面如实留白。
       statsByBase.value = {
         ...statsByBase.value,
-        [key]: rows.length
+        [key]: physical.length
           ? {
-              devices: rows.map((g) => ({
-                name: g.name,
-                vram_total: (g.memoryTotal || 0) * 1024 * 1024,
-                memory_used: (g.memoryUsed || 0) * 1024 * 1024
+              devices: physical.map((c) => ({
+                name: c.name,
+                vram_total: c.vramTotal || 0
               }))
             }
           : null
@@ -595,7 +469,7 @@ export const useRunStore = defineStore('run', () => {
   }
 
   /** 探一台，并把配置页那盏灯切到它上面 */
-  async function probe(base = resolveConfigBase(active.value, servers.value)) {
+  async function probe(base = targetBase.value) {
     probing.value = true
     probeBase.value = normalizeServerUrl(base)
     try {
@@ -661,7 +535,15 @@ export const useRunStore = defineStore('run', () => {
     try {
       const list = await runListJobs()
       const st = await runWatchStatus()
-      jobs.value = list
+      /*
+       * 任务表里也留着 ComfyUI 年代的地址。这些任务不会再去探（都收工了），
+       * 但交付页拿"最近一次任务"的地址去找产物 —— 还是那个 8188 的话，
+       * 明明在 h3svc 上的片也会被说成"没探到"。只换成迁移后的这一个地址。
+       */
+      jobs.value = list.map((j) => {
+        const baseUrl = migrateLegacyComfyBase(j.baseUrl)
+        return baseUrl === j.baseUrl ? j : { ...j, baseUrl }
+      })
       watch.value = st
       watchError.value = ''
     } catch (err) {
@@ -692,8 +574,8 @@ export const useRunStore = defineStore('run', () => {
   /* ------------------------------ 提交 ------------------------------ */
 
   async function submit(input: SubmitInput): Promise<RunJob> {
-    const picked = input.config ?? active.value
-    if (!picked) throw new Error('没有运行配置')
+    const picked = input.config
+    if (!picked) throw new Error('没有运行参数')
     /*
      * 落点：界面上选的那台 > 配置自己指向的那台 > 配置里写死的地址。
      * 这一步只换 baseUrl，参数一个字不动 —— 同一套配置可以在几台机器上各跑一次。
@@ -734,8 +616,36 @@ export const useRunStore = defineStore('run', () => {
     // h3svc 只按 24 fps 出片；帧率不对先去改配置，别等对面 400
     if (Number(cfgEff.frameRate) !== 24) {
       throw new Error(
-        `h3svc 只按 24 fps 出片；当前帧率是 ${cfgEff.frameRate}。请把运行配置的帧率改成 24 再提交。`
+        `h3svc 只按 24 fps 出片；当前帧率是 ${cfgEff.frameRate}。请把模板参数里的帧率改成 24 再提交。`
       )
+    }
+
+    /**
+     * 提交前核对权重：这套配置点名的 checkpoint / LoRA / Star7 加速，在**要打
+     * 的那台**上到底有没有。
+     *
+     * 以前不查，素材传完、对面当场校验 LoRA 才 400；现在先在本地拦下，把缺什么
+     * 连同服务上可选的写清楚。清单拿不到（服务没起 / 老版没 capabilities）就
+     * 放行 —— 那种情况本来也提交不出去，不该再叠一层误拦。
+     */
+    const serviceModels = useServiceModelsStore()
+    await serviceModels.ensure(cfgEff.baseUrl)
+    if (serviceModels.dataOf(cfgEff.baseUrl)) {
+      const missing = missingServiceAssets(
+        cfgEff,
+        {
+          modelFiles: serviceModels.modelFilesOf(cfgEff.baseUrl),
+          loras: serviceModels.lorasOf(cfgEff.baseUrl),
+          backends: serviceModels.backendsOf(cfgEff.baseUrl),
+          teBackends: serviceModels.teBackendsOf(cfgEff.baseUrl)
+        },
+        secondStageOf(cfgEff) !== 'off'
+      )
+      if (missing.length) {
+        throw new Error(
+          `这套配置点名的权重在目标服务（${cfgEff.baseUrl}）上没有：${missing.join('；')}`
+        )
+      }
     }
 
     /**
@@ -750,7 +660,7 @@ export const useRunStore = defineStore('run', () => {
       ? (timeline.runSelection as number[])
       : []
     timeline = withEpisodeId(timeline, input.episodeId)
-    const segmentTotal = timelineSegmentCount(timeline)
+    const segmentTotal = Array.isArray(timeline.segments) ? timeline.segments.length : 0
     const seed = cfgEff.randomSeed ? randomSeed() : cfgEff.seed
 
     /**
@@ -958,10 +868,6 @@ export const useRunStore = defineStore('run', () => {
   }
 
   return {
-    configs,
-    activeId,
-    active,
-    episodeBind,
     jobs,
     running,
     hasActive,
@@ -995,17 +901,6 @@ export const useRunStore = defineStore('run', () => {
     watchError,
     load,
     flush,
-    select,
-    create,
-    duplicate,
-    remove,
-    rename,
-    tidyNames,
-    patch,
-    syncFromApi,
-    bindEpisode,
-    configForEpisode,
-    applyTemplateConfig,
     probe,
     submit,
     resubmit,

@@ -47,6 +47,21 @@ export const DEFAULT_COMFY_URL = 'http://127.0.0.1:8188'
 export const DEFAULT_H3_URL = 'http://127.0.0.1:8190'
 
 /**
+ * 老数据里的「本机 ComfyUI」地址。
+ *
+ * 剧本台已经不再连 ComfyUI，但盘上的服务清单、运行配置、缓存绑定全是那个年代
+ * 留下的 —— 记的都是 8188。原样送去后端，探活只会得到「连不上 ComfyUI」，
+ * 交付页于是永远说"没探到成片"。读盘时把这**一个**地址换成 h3svc 的默认口；
+ * 局域网那台、别人的 ComfyUI 一律不动（哪些机器在跑，用户自己知道）。
+ */
+const LEGACY_LOCAL_COMFY = /^https?:\/\/(127\.0\.0\.1|localhost):8188$/i
+
+export function migrateLegacyComfyBase(url: string): string {
+  const u = String(url ?? '').trim().replace(/\/+$/, '')
+  return LEGACY_LOCAL_COMFY.test(u) ? DEFAULT_H3_URL : u
+}
+
+/**
  * 三态（只一采 / 一采+二采 / 二采直出）定义在 `secondPass.ts` —— `run.ts`
  * 要 import 它去改图，反过来定义就成了循环依赖。这里只做转出，调用方仍然
  * 可以从 `domain/run` 拿到。
@@ -154,11 +169,19 @@ export function cardsOutOfRange(cards: number[], visible: number): number[] {
   return cards.filter((c) => c >= visible)
 }
 
-export const RUN_MODEL_CHOICES = [
-  '主模型 (model)',
-  '备用模型 1 (model_b)',
-  '备用模型 2 (model_c)'
-]
+/**
+ * 运行配置里的「模型口」。
+ *
+ * 导演节点的图上还留着 model_b / model_c 两条备用支路，但 h3svc 只实现了
+ * 主模型：发 `备用模型 1 (model_b)` 过去服务端直接 400。这里只主模型一档，
+ * 旧配置/导入工作流里带的备用模型由 `normalizeRunModel` 折回来。
+ */
+export const RUN_MODEL_CHOICES = ['主模型 (model)']
+
+/** 把任意历史取值折回主模型（'备用模型 1 (model_b)' 之类一律不算数）。 */
+export function normalizeRunModel(choice: unknown): string {
+  return RUN_MODEL_CHOICES.includes(String(choice ?? '')) ? String(choice) : RUN_MODEL_CHOICES[0]
+}
 
 /** ComfyUI KSampler.SAMPLERS 的常用子集；H3 官方模板用 res_multistep */
 export const SAMPLERS = [
@@ -195,6 +218,18 @@ export const SCHEDULERS = [
 
 export type WorkflowNameMode = 'episode' | 'custom'
 
+/**
+ * 参考图尺寸 —— 只有导演台的那两档：
+ * - `match`：按画布面积等比缩进画布预算（默认）；
+ * - `max`：短边不超过 2048 px（源图更小时就是原尺寸）。
+ * 数字「最长边」档导演台没有，老的 1024 一律折回 `match`。
+ */
+export type RefImageSize = 'match' | 'max'
+
+export function normalizeRefImageSize(raw: unknown): RefImageSize {
+  return String(raw ?? '').trim().toLowerCase() === 'max' ? 'max' : 'match'
+}
+
 export interface RunConfig {
   id: string
   name: string
@@ -229,7 +264,7 @@ export interface RunConfig {
   frameRate: number
   width: number
   height: number
-  refMaxSize: number
+  refImageSize: RefImageSize
   /** 0 = 跟随时间线实际总帧数 */
   totalFrames: number
   runModel: string
@@ -327,7 +362,7 @@ export function defaultRunConfig(): RunConfig {
     frameRate: 24,
     width: 864,
     height: 480,
-    refMaxSize: 1024,
+    refImageSize: 'match',
     totalFrames: 0,
     runModel: RUN_MODEL_CHOICES[0],
     useSigmas: false,
@@ -353,6 +388,39 @@ export function defaultRunConfig(): RunConfig {
     createdAt: ts,
     updatedAt: ts
   }
+}
+
+/**
+ * 把模板里存的统一运行参数补成一份完整的 RunConfig。
+ *
+ * 模板的 `config` 只存改过的字段，这里用默认值补全；runtime 侧的落点
+ * （地址 / 服务）由调用方通过 `base` 覆盖。
+ */
+export function materializeRunConfig(
+  partial: Record<string, unknown> | null | undefined,
+  base?: Partial<RunConfig>
+): RunConfig {
+  return normalizeRunConfig({
+    ...defaultRunConfig(),
+    ...(partial ?? {}),
+    ...(base ?? {})
+  } as RunConfig)
+}
+
+/**
+ * 把存量配置里服务端不认的旋钮折回唯一支持的那档。
+ *
+ * 老数据里可能躺着「备用模型 1」「切分覆盖 24,26」，直接发会被 h3svc 400。
+ * 只改这三项，其余原样；没变就返回原对象，方便调用方判断要不要回写。
+ */
+export function normalizeRunConfig(cfg: RunConfig): RunConfig {
+  const runModel = normalizeRunModel(cfg.runModel)
+  const secondRunModel = normalizeRunModel(cfg.secondRunModel)
+  const split = 'auto'
+  if (runModel === cfg.runModel && secondRunModel === cfg.secondRunModel && split === cfg.split) {
+    return cfg
+  }
+  return { ...cfg, runModel, secondRunModel, split }
 }
 
 /* ------------------------------------------------------------------ *
@@ -406,17 +474,18 @@ export function runConfigFromApi(
     frameRate: num(inputs.frame_rate, base.frameRate),
     width: num(inputs.width, base.width),
     height: num(inputs.height, base.height),
-    refMaxSize: num(inputs.ref_max_size, base.refMaxSize),
+    refImageSize: normalizeRefImageSize(inputs.ref_image_size ?? base.refImageSize),
     totalFrames: num(inputs.total_frames, base.totalFrames),
-    runModel: str(inputs.run_model, base.runModel),
-    secondRunModel: str(inputs.second_run_model, base.secondRunModel),
+    runModel: normalizeRunModel(inputs.run_model),
+    secondRunModel: normalizeRunModel(inputs.second_run_model),
     secondSeed: secondSeedOf({ secondSeed: inputs.second_seed ?? base.secondSeed }),
     secondSampler: secondSamplerOf(str(inputs.second_sampler, base.secondSampler)),
     secondOnly: typeof inputs.second_only === 'boolean' ? inputs.second_only : base.secondOnly,
     secondStage: inputs.second_only === true ? 'pair' : base.secondStage,
     useSigmas: typeof inputs.use_sigmas === 'boolean' ? inputs.use_sigmas : base.useSigmas,
     cards: str(inputs.pipeline_cards, base.cards),
-    split: str(inputs.pipeline_split, base.split),
+    // h3svc 只接受 auto（按字节均衡切分），图里写死的块数表带过来只会 400
+    split: 'auto',
     // 工作流里那个被写死的 UUID 不能继承 —— 它正是 3.2G 缓存目录的来源
     workflowNameMode: 'episode',
     workflowNameCustom: '',
@@ -440,7 +509,7 @@ export const OWNED_DIRECTOR_KEYS = new Set([
   'frame_rate',
   'width',
   'height',
-  'ref_max_size',
+  'ref_image_size',
   'total_frames',
   'run_model',
   'use_sigmas',
@@ -622,10 +691,11 @@ export function applyRunConfigToApi(
   put('frame_rate', cfg.frameRate)
   put('width', cfg.width)
   put('height', cfg.height)
-  put('ref_max_size', cfg.refMaxSize)
-  put('run_model', cfg.runModel)
+  put('ref_image_size', cfg.refImageSize)
+  // h3svc 只做主模型与 auto 切分：无论配置里存的是什么，发出去的都是这两档
+  put('run_model', RUN_MODEL_CHOICES[0])
   put('use_sigmas', cfg.useSigmas)
-  put('second_run_model', cfg.secondRunModel)
+  put('second_run_model', RUN_MODEL_CHOICES[0])
   put('second_seed', secondSeedOf(cfg))
   // 新加的 widget：老工作流的模板里还没有这个键，用 allowCreate 补上
   // （节点没声明它时 ComfyUI 会忽略未知输入，不会报错）
@@ -634,7 +704,7 @@ export function applyRunConfigToApi(
   // （「二采直出」靠时间线的 secondSample，不是这个开关，见 secondPass.ts）
   put('second_only', secondStageOf(cfg) === 'pair')
   put('pipeline_cards', cfg.cards)
-  put('pipeline_split', cfg.split)
+  put('pipeline_split', 'auto')
 
   // 0 = 跟随时间线；否则用配置里写死的帧数
   const frames = cfg.totalFrames > 0 ? cfg.totalFrames : Number(opts.timelineFrames ?? 0)
@@ -728,24 +798,28 @@ export function validateRunConfig(
     out.push('这一次要跑二采，但工作流里没有放大节点（MiniMaxH3LatentUpscaleModelOpt），二采阶段会直接报错。')
   }
   const cards = parseCardList(cfg.cards)
-  if (cards.length >= 2 && cfg.split.trim() && cfg.split.trim() !== 'auto') {
-    const parts = cfg.split.split(',').map((s) => Number(s.trim()))
-    if (parts.some((p) => !Number.isFinite(p) || p <= 0)) {
-      out.push(`切分覆盖「${cfg.split}」不是合法的块数列表，形如 24,26。`)
-    }
+  // 这两样 h3svc 只认唯一一档，别的值发过去就是 400（备用模型/手填块数）
+  if (cfg.split.trim() !== 'auto') {
+    out.push(`切分覆盖只支持 auto（服务端按字节均衡自动切分），现在是「${cfg.split}」。`)
+  }
+  if (!RUN_MODEL_CHOICES.includes(cfg.runModel)) {
+    out.push(`模型口「${cfg.runModel}」出片服务不支持，只有${RUN_MODEL_CHOICES[0]}。`)
+  }
+  if (!RUN_MODEL_CHOICES.includes(cfg.secondRunModel)) {
+    out.push(`二采模型口「${cfg.secondRunModel}」出片服务不支持，只有${RUN_MODEL_CHOICES[0]}。`)
   }
   // 选了服务看不见的卡：节点会直接报错（不会悄悄降级），这里提前拦下。
   // 提示里直接给"该用哪几张"的启动参数，省得用户自己拼。
   const bad = cardsOutOfRange(cards, ctx.visibleCards ?? 0)
   if (bad.length) {
     // 建议值取「0..最大所选」的连续区间：CUDA 可见卡本来就是从 0 连续编的
-    const want = formatCardList(Array.from({ length: Math.max(...cards) + 1 }, (_, i) => i))
+    const indices = Array.from({ length: Math.max(...cards) + 1 }, (_, i) => i)
     out.push(
       ctx.native
-        ? `选了服务看不见的卡 ${bad.join('、')}（这台只对 ${ctx.visibleCards} 张卡可见）。` +
-            `要用它请给 h3svc 加上 --cuda-device ${want} 后重启。`
+        ? `选了服务没有的副本 ${bad.join('、')}（这台只暴露 ${ctx.visibleCards} 张）。` +
+            `要用它请给 h3svc 加上 --devices ${indices.map((i) => `cuda:${i}`).join(',')} 后重启。`
         : `选了 ComfyUI 看不见的卡 ${bad.join('、')}（当前只对 ${ctx.visibleCards} 张卡可见）。` +
-            `要用它请重启 ComfyUI 并带上 --cuda-device ${want}。`
+            `要用它请重启 ComfyUI 并带上 --cuda-device ${indices.join(',')}。`
     )
   }
   if (cfg.workflowNameMode === 'custom' && !cfg.workflowNameCustom.trim()) {

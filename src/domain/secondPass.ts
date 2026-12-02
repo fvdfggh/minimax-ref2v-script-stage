@@ -10,8 +10,8 @@
  *     `mode.<子键>` + `align`），导演节点只是把它的输出接到 `upscale_model`；
  *   · **sigmas** 在 `ManualSigmas` 节点的 `sigmas` 字符串上，接进 `sigmas`
  *     （一采）或 `second_sigmas`（二采）。节点侧没有这两个口，就回退到默认调度；
- *   · **步数** = sigmas 条数 − 1（接了 sigmas 时），否则用节点自带的
- *     `DEFAULT_SECOND_SIGMAS`（3 步）。
+ *   · **步数** = sigmas 条数 − 1（末尾不是 0 时引擎会先补一个 0），留空则用
+ *     `DEFAULT_SECOND_SIGMAS`（`SECOND_SIGMAS_DEFAULT`，3 步）。
  *
  * 这个模块就是把这些"图上的活"收成纯函数：改节点、接线、给时间线打 `secondSample`。
  * 全部是深拷贝后改，绝不碰调用方手上那份（模板是共享的）。
@@ -309,36 +309,29 @@ export function applySigmasText(
 }
 
 /**
- * 图上 `second_sigmas` 口**实际接到**的 sigmas 文本（只读，不改图）。
+ * 二采默认 σ 序列 —— 与 h3svc `SECOND_PASS_SIGMAS`、后端 `DEFAULT_SECOND_SIGMAS`
+ * 逐字一致（3 步）。
  *
- * 面板上「sigmas 留空 = 用图上现有接线」是刻意的：空不写就等于交给图。
- * 但那样一来「步数」就没得算了 —— 只能写死「3 步」，而图上接的
- * `ManualSigmas` 常常是 2 条（1 步）。用户看到 3 步、实际跑 1 步，
- * 想改步数还会以为自己填错了。所以留空时把线上的文本读出来算。
- *
- * 接的不是 `ManualSigmas`（比如 BasicScheduler）⇒ 返回 ''：调度交给那个节点，
- * 前端不猜。
+ * 面板留空 = 不写 `second_sigmas`，服务端就用这一串；面板上的「步数」也必须
+ * 按这一串算。剧本台上配置完就按剧本台跑，不去读图上的接线。
  */
-export function wiredSigmasText(
-  api: Record<string, NodeLike> | null | undefined,
-  directorId: string | null | undefined,
-  which: 'sigmas' | 'second_sigmas'
-): string {
-  if (!api || !directorId || !api[directorId]) return ''
-  const linked = api[directorId].inputs?.[which]
-  const linkedId = Array.isArray(linked) && typeof linked[0] === 'string' ? linked[0] : null
-  if (!linkedId || !api[linkedId]) return ''
-  if (api[linkedId].class_type !== SIGMAS_NODE_TYPE) return ''
-  const value = api[linkedId].inputs?.sigmas
-  return typeof value === 'string' ? value : ''
-}
+export const SECOND_SIGMAS_DEFAULT = '0.85, 0.725, 0.4219, 0'
 
-/** sigmas 文本 → 步数（节点侧：步数 = len(sigmas) − 1） */
-export function sigmasStepCount(text: string): number {  const nums = String(text ?? '')
+/**
+ * sigmas 文本 → 实际步数。
+ *
+ * 引擎侧（h3svc ``_sigmas`` / 导演台 ``normalize_sigmas``）对字符串输入会在
+ * 末尾补 0 再算步数，所以 `"0.85, 0.5"` 是 **2 步**、`"0.85, 0.725, 0.4219, 0"`
+ * 是 3 步。少于两个数的文本按无效处理（返回 0）。
+ */
+export function sigmasStepCount(text: string): number {
+  const nums = String(text ?? '')
     .split(/[,\s;]+/)
     .map((s) => Number(s))
     .filter((n) => Number.isFinite(n))
-  return nums.length > 1 ? nums.length - 1 : 0
+  if (nums.length < 2) return 0
+  const total = Math.abs(nums[nums.length - 1]) > 1e-8 ? nums.length + 1 : nums.length
+  return total - 1
 }
 
 /**

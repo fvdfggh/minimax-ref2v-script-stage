@@ -310,7 +310,7 @@ export const useOutputsStore = defineStore('outputs', () => {
     lastPlan.value = plan
     if (!plan.length) return
     if (!c.baseUrl) {
-      error.value = '没有可用的 h3svc 地址：先到「运行」建一个运行配置。'
+      error.value = '没有可用的 h3svc 地址：先到「运行」里配一台出片服务。'
       return
     }
     if (!c.timeline) {

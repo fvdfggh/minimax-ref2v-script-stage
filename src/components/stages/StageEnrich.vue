@@ -10,7 +10,8 @@
  *     参考素材（只借给模型看或听、不占时间轴：参考图、参考音频 / 视频）
  *     —— 两格都收图片 / 音频 / 视频，别按文件类型去猜它该去哪一格
  *   - 「待补」筛选直接把缺绑定的一段段捞出来，填完自动从列表消失
- *   - 镜头描述 Enter、画面描述 Ctrl+Enter 跳到下一段同一栏，一列填到底
+ *   - 镜头描述 Enter 跳到下一段同一栏；角色四块的 Enter 在**本卡这个角色**的
+ *     四个框里往下走（别的卡可能停在别的角色，不跨卡）
  *   - 「紧凑」形态保留一眼扫全片的能力（只看摘要，不占屏）
  *   - 列表按**自己的宽度**自动铺列（每列至少 430，窗口越宽越多列），
  *     一屏能同时照看的段数翻几倍；卡片内部再按"卡有多宽"自行降字段列数
@@ -30,7 +31,7 @@ import StageAdvice from '@/components/StageAdvice.vue'
 import EnrichBeatCard from '@/components/EnrichBeatCard.vue'
 import BatchKeyframeDialog from '@/components/BatchKeyframeDialog.vue'
 import AssetPreview from '@/components/AssetPreview.vue'
-import { beatIssueLabel, isSplitPair, makeEntityResolver, splitPieceMap } from '@/domain/beats'
+import { beatIssueLabel, isSplitPair, makeEntityResolver, needsStage2Fill, splitPieceMap } from '@/domain/beats'
 import { blockingGroupsOf } from '@/domain/blocking'
 import { frameLabel, keyframesOf, slotDraftsOf, startFrameLabel } from '@/domain/references'
 import { keyframeDrift } from '@/domain/keyframeDrift'
@@ -73,8 +74,14 @@ const filterMode = ref<FilterMode>('all')
 
 const hasIssue = (b: Beat) => !!beatIssueLabel(b, registry.entityById)
 
-/** 还要 AI 填一遍的段：没填过，或者填了但主体还是空的 */
-const needsFill = (b: Beat) => !b.enriched || !b.entities.length
+/**
+ * 还要 AI 填一遍的段。
+ *
+ * 口径按**四块内容**判，不再看 `enriched` / `entities` 是否为空：
+ * 纯场景镜没有角色、却永远被算成待填，顶部按钮就只发那一条空镜、
+ * 其它段再也不重填（而那一条按规则只回 perf={}，看着就是"什么都没返回"）。
+ */
+const needsFill = (b: Beat) => needsStage2Fill(b, registry.entityById)
 
 const missingCount = computed(() => list.value.filter(hasIssue).length)
 const readyCount = computed(() => list.value.length - missingCount.value)
@@ -265,10 +272,13 @@ function connectorOf(i: number): { index: number; total: number } | null {
 }
 
 /** 同一镜头的相邻拍标题：只喂给卡片上的单点 AI 判断来去，界面上不显示 */
-function neighborTitle(beat: Beat, dir: -1 | 1): string | undefined {
+function neighborBeat(beat: Beat, dir: -1 | 1): Beat | null {
   const i = list.value.findIndex((x) => x.id === beat.id)
-  const target = i < 0 ? undefined : list.value[i + dir]
-  return target?.title || undefined
+  return i < 0 ? null : list.value[i + dir] ?? null
+}
+
+function neighborTitle(beat: Beat, dir: -1 | 1): string | undefined {
+  return neighborBeat(beat, dir)?.title || undefined
 }
 
 function setFilter(v: FilterMode) {
@@ -549,7 +559,7 @@ async function fillBeats(targets: Beat[]): Promise<boolean> {
       const r = resolveWith(name)
       if (r.match === 'none' && name.trim()) unmatched.add(name.trim())
       return r.id
-    })
+    }, (id) => registry.entityById.get(id)?.name ?? '')
     emit('changed')
     message.success(`已填充 ${touched} / ${targets.length} 个片段`)
     if (fuzzyPairs.length || unmatched.size) {
@@ -856,7 +866,7 @@ async function confirmAllReady() {
           <n-progress type="line" :percentage="progress" :height="5" :show-indicator="false" />
         </div>
         <span class="muted" style="font-size: var(--fs-base); white-space: nowrap">
-          镜头描述 Enter / 画面描述 Ctrl+Enter 跳到下一段的同一栏
+          镜头描述 Enter 跳到下一段 · 角色四块 Enter 在本卡内往下
         </span>
       </div>
 
@@ -922,6 +932,7 @@ async function confirmAllReady() {
               :picked="picked.has(b.id)"
               :prev-title="neighborTitle(b, -1)"
               :next-title="neighborTitle(b, 1)"
+              :prev-beat="neighborBeat(b, -1)"
               @pick="togglePick"
               @patch="patch"
               @preview="(a: Asset) => (previewAsset = a)"

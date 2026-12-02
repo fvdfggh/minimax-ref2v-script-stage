@@ -22,7 +22,7 @@ import type {
   Entity
 } from './types'
 import { AUTO_KINDS, DEFAULT_SETTINGS, isVoiceOnly } from './types'
-import { beatShotText, blackText, langOf, preshootText, tailCutText } from './lang'
+import { beatDirection, beatShotText, beatVisualDesc, blackText, langOf, preshootText, tailCutText } from './lang'
 import { OFF_SCREEN_VOICEOVER, lipsClosedClause, voiceModeOf } from './voiceMode'
 
 /* ------------------------------------------------------------------ *
@@ -585,6 +585,20 @@ export function beatShotLine(
           focus && entityIdsOf(beat).length > 1 ? ` Only ${nameOf(focus)} is in frame.` : ''
         const lips = voiceModeOf(beat) === 'inner' || onScreen ? lipsClosedClause(nameOf(who)) : ''
         return `${head}${only} ${tag} ${sx} ${OFF_SCREEN_VOICEOVER} <d>[Chinese] ${text}</d>${lips}`
+      }
+      /*
+       * 官方 ref-en §5：每一拍都要写清构图、主体位置、环境、动作、运镜。
+       * 以前这里只要没台词就写 `Only X is in frame.`，把 beat 的画面描述整段
+       * 丢掉 —— 模型手上没有可画的内容，就退回照抄参考图（整张三视图贴在
+       * 画面上），连带着在「人物卡」上烧出字幕似的字。有画面描述就按描述写，
+       * `Only X is in frame.` 只在真的只有一个人、又没别的描述时用。
+       */
+      const visual = [beatVisualDesc(beat, lang), beatDirection(beat, lang)]
+        .map((s) => (s ?? '').trim())
+        .filter(Boolean)
+        .join(' ')
+      if (visual) {
+        return `${head} ${visual.replace(/[.。]+$/, '')}. ${tag} ${sx} says: <d>[Chinese] ${text}</d>`
       }
       // says: / <d> 是结构锚点，只有台词本体保持中文
       return `${head} Only ${nameOf(who)} is in frame. ${tag} ${sx} says: <d>[Chinese] ${text}</d>`

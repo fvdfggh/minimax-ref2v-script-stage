@@ -11,6 +11,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { kvGet, kvSet } from '@/db'
 import { comfyHistoryAll } from '@/core/comfy'
+import { migrateLegacyComfyBase } from '@/domain/run'
 import {
   bindingFromCandidate,
   bindingFromSubmit,
@@ -45,7 +46,20 @@ export const useCacheBindStore = defineStore('cacheBind', () => {
     if (loaded.value) return
     if (loading) return loading
     loading = (async () => {
-      const remote = await kvGet<Record<string, CacheBinding>>(KV_BINDS, {})
+      const raw = await kvGet<Record<string, CacheBinding>>(KV_BINDS, {})
+      /*
+       * 绑定记的是「这集的片在哪台机器上」—— ComfyUI 年代落下的都是本机 8188。
+       * 那一版之后出片全走 h3svc，地址不换掉，产物探测就永远打在一个没人听的
+       * 端口上。只迁移本机 ComfyUI 的默认口，别的机器原样留着。
+       */
+      let migrated = false
+      const remote: Record<string, CacheBinding> = {}
+      for (const [ep, b] of Object.entries(raw)) {
+        const baseUrl = migrateLegacyComfyBase(b?.baseUrl ?? '')
+        const next = b && baseUrl !== b.baseUrl ? { ...b, baseUrl } : b
+        if (next !== b) migrated = true
+        if (next) remote[ep] = next
+      }
       /*
        * 本地已有的键优先。
        *
@@ -56,6 +70,7 @@ export const useCacheBindStore = defineStore('cacheBind', () => {
        */
       binds.value = { ...remote, ...binds.value }
       loaded.value = true
+      if (migrated) scheduleSave()
     })().finally(() => {
       loading = null
     })

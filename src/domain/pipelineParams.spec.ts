@@ -29,12 +29,13 @@ describe('pipelineParamsFromConfig', () => {
     cfg.shiftAudio = 2.5
     cfg.useSigmas = true
     cfg.sigmas = '0.85, 0.5'
+    // 这三个是服务端只认唯一一档的旋钮：老配置里的值搬过来时必须折回
     cfg.runModel = '备用模型 1 (model_b)'
     cfg.taskType = 'i2v'
     cfg.width = 640
     cfg.height = 352
     cfg.frameRate = 30
-    cfg.refMaxSize = 768
+    cfg.refImageSize = 'max'
     cfg.totalFrames = 121
     cfg.cards = '0,1'
     cfg.split = '24,26'
@@ -58,17 +59,17 @@ describe('pipelineParamsFromConfig', () => {
       shiftAudio: 2.5,
       useSigmas: true,
       sigmas: '0.85, 0.5',
-      runModel: '备用模型 1 (model_b)',
+      runModel: '主模型 (model)',
       taskType: 'i2v',
       width: 640,
       height: 352,
       frameRate: 30,
-      refMaxSize: 768,
+      refImageSize: 'max',
       totalFrames: 121,
       cards: '0,1',
-      split: '24,26',
+      split: 'auto',
       secondStage: 'direct',
-      secondRunModel: '备用模型 2 (model_c)',
+      secondRunModel: '主模型 (model)',
       secondSeed: 999,
       secondSampler: 'euler',
       secondSigmas: '0.9, 0.4, 0',
@@ -142,7 +143,7 @@ describe('pipelineParamsPatch', () => {
         width: 640,
         height: 352,
         frameRate: 30,
-        refMaxSize: 768,
+        refImageSize: 'max',
         totalFrames: 121,
         split: '24,26',
         secondRunModel: '备用模型 1 (model_b)',
@@ -162,10 +163,10 @@ describe('pipelineParamsPatch', () => {
       width: 640,
       height: 352,
       frameRate: 30,
-      refMaxSize: 768,
+      refImageSize: 'max',
       totalFrames: 121,
-      split: '24,26',
-      secondRunModel: '备用模型 1 (model_b)',
+      split: 'auto',
+      secondRunModel: '主模型 (model)',
       secondSeed: 7,
       secondSigmas: '0.9, 0.4, 0',
       secondUpscaleMode: 'megapixels',
@@ -227,7 +228,7 @@ describe('pipelinePromptInputs', () => {
       width: 640,
       height: 352,
       frameRate: 30,
-      refMaxSize: 768,
+      refImageSize: 'max',
       secondSeed: 99,
       secondStage: 'pair',
       useSigmas: true,
@@ -242,11 +243,11 @@ describe('pipelinePromptInputs', () => {
       width: 640,
       height: 352,
       frame_rate: 30,
-      ref_max_size: 768,
+      ref_image_size: 'max',
       second_seed: 99,
       second_only: true,
       use_sigmas: true,
-      run_model: '备用模型 1 (model_b)'
+      run_model: '主模型 (model)'
     })
     // 任务类型不进"沿用配方"：时间线是按旧任务类型编的，改了会配不上
     expect('task_type' in inputs).toBe(false)

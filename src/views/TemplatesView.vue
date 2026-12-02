@@ -30,8 +30,8 @@ import { useTemplateCastStore } from '@/stores/templateCast'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
 import { useViewActive } from '@/composables/keepAliveView'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
 import { backendListTemplateAssets } from '@/core/backend'
-import { resolveConfigBase } from '@/domain/comfyServer'
 import type { ShotTemplate, TemplateCastKind, TemplateKind } from '@/domain/shotTemplate'
 
 const route = useRoute()
@@ -71,30 +71,24 @@ function reloadLibrary(): void {
  * 现在提到页面顶部一条运行栏，两边都只读它 —— 换一套配置，所有视图同步。
  */
 const runWfId = ref<string | null>(null)
-const runCfgId = ref<string | null>(null)
 const showRunConfig = ref(false)
 
 const wfOptions = computed(() =>
   workflow.templates.filter((w) => !!w.api).map((w) => ({ label: w.name, value: w.id }))
 )
-const cfgOptions = computed(() => run.configs.map((c) => ({ label: c.name, value: c.id })))
 const runWf = computed(() => workflow.templates.find((w) => w.id === runWfId.value) ?? null)
-const runCfg = computed(() => run.configs.find((c) => c.id === runCfgId.value) ?? null)
+/** 参数存在全局模板里：工作流选哪条，参数就是那条模板的 */
+const runCfg = useEffectiveRun(() => null, () => runWfId.value).config
 
 /*
- * 两个 store 常常在进这一页之前就读完了（全局浮窗登录后开始读），
+ * 工作流 store 常常在进这一页之前就读完了（全局浮窗登录后开始读），
  * 所以只判一次 setup 会漏，要 watch length 再兜一次；只在「还没选」时兜底。
  */
 function pickRunWf(): void {
   if (!runWfId.value) runWfId.value = workflow.templates.find((w) => !!w.api)?.id ?? null
 }
-function pickRunCfg(): void {
-  if (!runCfgId.value) runCfgId.value = run.active?.id ?? run.configs[0]?.id ?? null
-}
 pickRunWf()
-pickRunCfg()
 watch(() => workflow.templates.length, pickRunWf)
-watch(() => run.configs.length, pickRunCfg)
 
 onMounted(() => {
   void workflow.load().catch(() => undefined)
@@ -108,7 +102,7 @@ onMounted(() => {
  * 有一盏灯，进页探一次（一台机器就两条请求，探活的并发已经去重、失败会熔断
  * 10 秒，不会拖累别的接口）。灯坏了不影响改参数、看模板 —— 只是"现在打不了"。
  */
-const runBase = computed(() => resolveConfigBase(runCfg.value, run.servers))
+const runBase = computed(() => runCfg.value.baseUrl)
 const runLive = computed(() => (runBase.value ? run.liveOf(runBase.value) : null))
 const probingRun = ref(false)
 
@@ -236,7 +230,7 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
       <span v-else-if="store.error" class="tpl-note err" :title="store.error">后台存储异常</span>
     </header>
 
-    <!-- 运行：工作流 + 运行配置 + 参数，独立一条横栏放在三栏之上，整页共用 -->
+    <!-- 运行：工作流 + 参数，独立一条横栏放在三栏之上，整页共用 -->
     <div class="tpl-run">
       <span class="tpl-run-label">运行</span>
       <n-select
@@ -247,16 +241,8 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
         placeholder="工作流"
         :consistent-menu-width="false"
       />
-      <n-select
-        v-model:value="runCfgId"
-        size="small"
-        class="tpl-run-sel wide"
-        :options="cfgOptions"
-        placeholder="运行配置"
-        :consistent-menu-width="false"
-      />
-      <n-button size="small" :disabled="!runCfg" @click="showRunConfig = true">参数</n-button>
-      <span v-if="runCfg" class="tpl-run-to">
+      <n-button size="small" @click="showRunConfig = true">参数</n-button>
+      <span class="tpl-run-to">
         提交到 <span class="mono">{{ runCfg.baseUrl }}</span>
       </span>
       <!--
@@ -310,7 +296,6 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
         class="tpl-right"
         :ids="seedIds"
         :wf-id="runWfId"
-        :cfg-id="runCfgId"
         @back="backToLibrary"
         @open="open"
       />
@@ -321,7 +306,6 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
         :key="selected.id"
         :template="selected"
         :wf-id="runWfId"
-        :cfg-id="runCfgId"
         @open="open"
         @manage-cast="castOpen = true"
       />
@@ -355,11 +339,10 @@ function createTemplate(kind: TemplateKind, castKind: TemplateCastKind): void {
       </div>
     </div>
 
-    <!-- 运行配置弹窗：选一套 / 改参数 / 保存，和交付页同一份组件 -->
+    <!-- 运行参数弹窗：换工作流 / 改参数 / 保存模板，和交付页同一份组件 -->
     <RunConfigDialog
       v-model:show="showRunConfig"
-      :default-id="runCfgId"
-      :template-id="runWfId"
+      v-model:template-id="runWfId"
     />
 
     <!-- 主体：测试班子是跨模板的条件，不该占一个一级 tab -->

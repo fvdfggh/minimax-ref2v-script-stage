@@ -16,48 +16,39 @@ import { useMessage } from 'naive-ui'
 import InfoTip from '@/components/common/InfoTip.vue'
 import { resolveWorkflowName, type RunConfig } from '@/domain/run'
 import { resolveConfigBase, serverById } from '@/domain/comfyServer'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
 
 const run = useRunStore()
 const message = useMessage()
 
-const cfg = computed(() => run.active)
-/** 这条配置落在服务清单里的哪一台（老配置按地址认） */
-const cfgServer = computed(() => {
-  const c = cfg.value
-  if (!c) return null
-  return serverById(run.servers, c.serverId) ?? null
-})
+/** 全局设置：直接编辑当前模板的统一运行参数（不区分集） */
+const eff = useEffectiveRun(() => null)
+const cfg = eff.config
+/** 「用哪台服务」是全局落点，不写进模板 */
+const cfgServer = computed(() => serverById(run.servers, run.targetServerId) ?? null)
 const serverOptions = computed(() =>
   run.servers.map((s) => ({
     label: `${s.name}${s.enabled ? '' : '（已停用）'} · ${s.baseUrl}`,
     value: s.id
   }))
 )
-/** 真正会被提交的地址：清单优先，配置里的 baseUrl 只是老数据的兜底 */
-const effectiveBase = computed(() => resolveConfigBase(cfg.value, run.servers))
+/** 真正会被提交的地址：清单优先，模板里手填的 baseUrl 只是兜底 */
+const effectiveBase = computed(() => run.targetBase || resolveConfigBase(cfg.value, run.servers))
 
 function pickServer(id: string | null) {
-  const c = cfg.value
-  if (!c) return
+  run.selectTarget(id)
   const s = serverById(run.servers, id)
-  if (!s) {
-    // 清空选择 = 这条配置不再挂在任何服务上，按自己的地址走
-    run.patch(c.id, { serverId: undefined })
-    return
-  }
-  run.patch(c.id, { serverId: s.id, baseUrl: s.baseUrl })
-  void run.probe(s.baseUrl)
+  if (s) void run.probe(s.baseUrl)
 }
 
 function set(key: keyof RunConfig, value: unknown) {
-  if (!cfg.value) return
-  run.patch(cfg.value.id, { [key]: value } as Partial<RunConfig>)
+  eff.patchConfig({ [key]: value } as Partial<RunConfig>)
 }
 
-/** 手填地址 = 脱离清单：否则清单里那台一改地址，这里的手填值就被悄悄顶掉 */
+/** 手填地址 = 脱离清单：清掉落点选择，改用这份地址 */
 function setBase(value: string) {
-  if (!cfg.value) return
-  run.patch(cfg.value.id, { baseUrl: value, serverId: undefined })
+  eff.patchConfig({ baseUrl: value, serverId: undefined })
+  run.selectTarget(null)
 }
 
 async function doProbe() {

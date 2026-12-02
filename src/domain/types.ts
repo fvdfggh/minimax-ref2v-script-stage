@@ -1,3 +1,5 @@
+import type { VisualPart } from './visual'
+
 export type ID = string
 
 /**
@@ -668,8 +670,29 @@ export interface Beat {
   blockingLabel?: string
   /** 阶段二填充：镜头描述（景别/运镜） */
   direction?: string
-  /** 阶段二填充：画面细节描述 */
+  /**
+   * 阶段二填充：画面描述 —— **四块合成结果**，下游（打包 / 出图 / 本地化 /
+   * 预演）只读这一项。四块原文见下面四个字段；改块会重算这一项。
+   */
   visualDesc?: string
+  /** 画面四块：动作（一个明确的动作或姿态） */
+  visualAction?: string
+  /** 画面四块：表情 */
+  visualExpression?: string
+  /** 画面四块：视线（看向哪里） */
+  visualGaze?: string
+  /** 画面四块：位移（位置变化；没有变化就照写上一拍结束时的位置） */
+  visualDisplacement?: string
+  /**
+   * 角色表演四块（按角色，卡片级）：键 = 实体 ID，值为动作 / 表情 / 视线 / 位移。
+   *
+   * 与整拍四块并列：整拍写「画面里发生了什么」，这里写「每个角色怎么演」。
+   * 每张卡片（一拍）各自一份，互不共享；存库时四块分开，下游读合成后的
+   * `visualDesc`（角色行已经并进去）。
+   */
+  perf?: Record<ID, Partial<Record<VisualPart, string>>>
+  /** 角色表演四块的合成文本（带角色标签），并入 visualDesc；重算时复用 */
+  perfText?: string
   /**
    * 这一拍用过哪条镜头模板、以什么方式作用（见 `BeatTemplateUse`）。
    *
@@ -1238,6 +1261,18 @@ export interface ProjectSettings {
    *   manual    —— 手动：新图放段首，位置自己调
    */
   keyframeLayout: KeyframeLayout
+  /**
+   * 全片场景总述：所有场景共用一条，而不是每个场景各写一份。
+   *
+   * 它描述的是「整部片子的环境怎么演」——光线、天气、空间质感这类不随镜头变的东西。
+   * 拼进每段 subject_definitions 里场景主体那一行（与角色表演底稿同一段），
+   * 所以最终提示词仍是六段式，不会多出一个「场景」小节。
+   *
+   * 全片环境没有变化时写 NA：不参与提示词。
+   */
+  scenePerf?: string | null
+  /** 阶段⑤本地化产物：英文场景总述 */
+  scenePerfEn?: string | null
 }
 
 export const DEFAULT_SETTINGS: ProjectSettings = {
@@ -1285,7 +1320,7 @@ export const DEFAULT_FIELD_SCHEMA: FieldSchema[] = [
     label: 'summary',
     order: 2,
     source: 'llm',
-    promptHint: '本段剧情概述，需以 [reference generation] 开头，并说明主体来自参考图。',
+    promptHint: '本段剧情概述，需以 [reference generation] 开头；参考图与主体的对应关系交给 retention_analysis，不在这里重复。',
     editable: true,
     required: true,
     lang: 'en'
@@ -1439,12 +1474,6 @@ export interface Project {
    * 现在读素材写稿 / 模型认主体 / 拆解分镜都会带上；老项目没有这个字段按空处理。
    */
   storyRequirement?: string
-  /**
-   * 这一集选用的工作流模板（stores/workflow.ts）。
-   * 缺省 = 用控制台里的当前模板；存 id 是为了让"这集当时用哪套参数"可追溯，
-   * 模板改名/复制都不会悄悄改变已绑定的集。
-   */
-  workflowTemplateId?: ID
   stage: ProjectStage
   settings: ProjectSettings
   fieldSchema: FieldSchema[]

@@ -15,6 +15,7 @@ import { subjectTag, sxTag } from '@/domain/registry'
 import { BEAT_KIND_LABEL, resolveSubjectId } from '@/domain/beats'
 import { VOICE_MODE_LABEL, voiceModeOf } from '@/domain/voiceMode'
 import { SPEECH_STYLE_TAGS } from '@/domain/voiceStyle'
+import { composePerfText } from '@/domain/visual'
 import type { ChatMessage } from './types'
 
 /* ------------------------------------------------------------------ *
@@ -453,14 +454,27 @@ ${knownEntityNames.length ? knownEntityNames.join('、') : '（暂无）'}
 
 /* --------------------------- 阶段二 --------------------------- */
 
+export interface Stage2PerfParts {
+  action?: string
+  expression?: string
+  gaze?: string
+  displacement?: string
+}
+
 export interface Stage2BeatDetail {
   id: string
   entities: string[]
   speaker?: string
   focus?: string
   direction?: string
-  visualDesc?: string
+  /**
+   * 按角色的四块：key 是这一拍画面里的角色名（纯场景镜给空对象）。
+   * 卡片按角色一格格编辑，整段画面由前端合成，不再有整拍的 visualXxx 字段。
+   */
+  perf?: Record<string, Stage2PerfParts>
   scene?: string
+  /** 纯场景镜（画面里没有角色）的画面内容；有角色的片段不输出这个字段 */
+  visualDesc?: string
 }
 
 export interface Stage2Options {
@@ -554,14 +568,33 @@ export function buildStage2Messages(
    ★ 默认是固定机位的切镜：绝大多数镜头**不写运镜**，换景别 / 换角度就够了。
    只有这一拍的剧情明确需要镜头移动时才加**一个**运镜（缓推 / 拉远 / 横移 / 跟拍 / 手持），
    例如 "${free === '中文' ? '特写，缓慢推近' : 'close-up, slow push in'}"；不要连着几拍都在动。
-7. visualDesc 写画面内容，${free}，简短，描述保留参考图中的哪些特征。
-8. ★ dialogue 类型的 Beat，visualDesc 只写**说话这一瞬间**：景别、构图、说话人的表情与视线。
-   - 不得写身体动作（抬头 / 转身 / 伸手 / 递 / 推 / 走 / 坐 / 擦 / 握 / 拿 / 放下…）：
+7. 画面描述按**画面里出现的角色**分别拆成四块（都用${free}写，每块一句短语、不加句号），填进 perf：
+   - key 是这一拍画面里的角色名（entities 里除场景、除 only-voice 之外的主体，一个不落）；
+   - 每个角色四块：action（动作）/ expression（表情）/ gaze（视线）/ displacement（位移）；
+   - ★ 四块只写**这个角色本人此刻的动作 / 表情 / 视线 / 位置**，不写环境、也不写角色状态：
+     雨水、光线、烟雾、地面水渍、帽檐滴水、背景人群、道具状态一律属于场景总述；
+     长相、体型、服装、湿透 / 受伤这类身体状态在主体定义里已经写好，这里**根本不写**。
+   - action 只写不改变位置的身体或手上动作（擦拭、抬头、递东西），**不写进出 / 走动**；
+   - displacement 写人物与空间的关系：这一拍的位置变化（推门进来、从门口走到柜台、退后半步）；
+     没有变化就**沿用上一拍结束时的位置**（上一拍站在柜台后、坐在角落，这一拍原样照写），
+     不要用「站着」「坐着」这类泛词兜底，也不要每拍重新猜位置；
+     只要跟进出、走动有关，整句都归 displacement ——「推门进来」就是 displacement，不许拆成 action「推门」+ displacement「走进店里」；
+   - 纯场景、画面里没有人的 Beat：perf 给空对象 {}，改用 visualDesc 写**这一拍画面本身**
+     （环境、光线、天气、静物、构图；不写人、不写剧情动作）；有角色的 Beat 不要输出 visualDesc；
+   - ★ 任何角色的 displacement 都不许留空：没有变化就照写上一刻的位置。
+   - ★ **不要复述主体的外貌、体型、服装**：实体名单里的 visual / costume 只用来帮你认人，
+     画面里用名字指代（台词拍可写 <Subject N>）就够了；外观在主体定义里已经写过一遍，
+     每拍再写一遍就是同一张脸反复描述。
+8. ★ dialogue 类型的 Beat，四块按**说话这一瞬间**写：
+   - 说话人：action 只写手停在哪、此刻保持的姿态；不得写身体动作
+     （抬头 / 转身 / 伸手 / 递 / 推 / 走 / 坐 / 擦 / 握 / 拿 / 放下…）：
      那些动作在这一拍之前的镜头里已经做完了，写进来就等于「一边动一边说」。
-   - 也不要把听者的反应写进台词拍 —— 反应属于它自己的 reaction Beat。
+   - 画面里的听者：只写 expression / gaze（听的状态）与上一拍延续下来的位置（原地不动），不写 action
+     —— 听者的动作属于它自己的 reaction Beat。
+   - 说话人的 expression / gaze 写他自己的表情与视线，不要把听者的反应并进说话人那一格。
    - voice 为 inner / voiceover 时，画面里的人在「说话」这件事上不张嘴：
      只写表情、视线与口型闭合，不要写说话、张嘴、念白这类动作。
-   - 非台词 Beat 不受此限，照常写动作。
+   - 非台词 Beat 不受此限：每个角色照常写 action。
 9. 不得引入名单外的实体；不得改动 Beat 的 kind 与顺序；不得编造新剧情。
 10. 必须为每一个输入的 Beat id 返回一条结果，id 原样返回。${
         batched
@@ -585,7 +618,15 @@ ${refNotes}
       "focus": "实体名",
       "scene": "实体名",
       "direction": "${free}镜头描述",
-      "visualDesc": "${free}画面描述"
+      "perf": {
+        "角色名": {
+          "action": "${free}动作",
+          "expression": "${free}表情",
+          "gaze": "${free}视线",
+          "displacement": "${free}位置：这一拍从哪到哪（推门进来 / 走到柜台）；没有变化就照写上一拍结束时的位置"
+        }
+      },
+      "visualDesc": "纯场景镜专用：这一拍画面里的环境 / 光线 / 静物；有角色的片段省略这个字段"
     }
   ]
 }`
@@ -608,10 +649,11 @@ function stage2ContextBlock(details: Stage2BeatDetail[] | undefined, entities: E
   }
   const byId = new Map(entities.map((e) => [e.id, e]))
   const lines = details
-    .filter((d) => d.direction || d.visualDesc)
+    .filter((d) => d.direction || Object.keys(d.perf ?? {}).length)
     .map((d) => {
       const who = d.focus ? (byId.get(d.focus)?.name ?? d.focus) : ''
-      const body = [d.direction, d.visualDesc].filter(Boolean).join(' / ')
+      const visual = composePerfText(d.perf, (name) => name)
+      const body = [d.direction, visual].filter(Boolean).join(' / ')
       return `- ${who ? `${who}：` : ''}${body}`
     })
   if (!lines.length) return '【说明】本批是全片开头，没有上一批。\n\n'
@@ -655,12 +697,12 @@ function fillLang(input: { language?: Lang }): Lang {
 /** 每个字段的写作要求，优先于 Schema 里的 promptHint（按工作语言分叉） */
 const FIELD_RULES: Record<Lang, Record<string, string>> = {
   en: {
-    summary: `必须以字面量 [reference generation] 开头（含方括号），紧接着用 2-4 句英文概述本段：谁、在哪、做了什么、结果如何。必须点明主体保留自哪张参考图，例如 <Subject 1> is retained from <Picture 1>。不得重复台词原文，不得出现 leave / disappear / fade out 这类反向叙事表述。`,
+    summary: `必须以字面量 [reference generation] 开头（含方括号），紧接着用 2-4 句英文概述本段：谁、在哪、做了什么、结果如何。主体与参考图的对应关系由 retention_analysis 表述，summary 里不要再逐张写 retained from <Picture N>。不得重复台词原文，不得出现 leave / disappear / fade out 这类反向叙事表述。`,
     overall_soundscape: `1-4 句英文，描写环境声、物理动作声、非语言人声（呼吸、脚步、衣物摩擦）。不得重复任何对白原文，不得描写配乐。`,
     non_diegetic_music: `无配乐时只填 N/A（三个字符）。有配乐则用 1-3 句英文描述乐器、速度、节奏与情绪走向。`
   },
   zh: {
-    summary: `必须以字面量 [reference generation] 开头（含方括号），紧接着用 2-4 句中文概述本段：谁、在哪、做了什么、结果如何。必须点明主体保留自哪张参考图，例如 <Subject 1> 保留自 <Picture 1>。<Subject N> / <Picture N> 是结构标记，原样保留。不得重复台词原文，不得出现 离开 / 消失 / 淡出 这类反向叙事表述。`,
+    summary: `必须以字面量 [reference generation] 开头（含方括号），紧接着用 2-4 句中文概述本段：谁、在哪、做了什么、结果如何。主体与参考图的对应关系由 retention_analysis 写，summary 里不要再逐张写「保留自 <Picture N>」。<Subject N> / <Picture N> 是结构标记，原样保留。不得重复台词原文，不得出现 离开 / 消失 / 淡出 这类反向叙事表述。`,
     overall_soundscape: `1-4 句中文，描写环境声、物理动作声、非语言人声（呼吸、脚步、衣物摩擦）。不得重复任何对白原文，不得描写配乐。`,
     non_diegetic_music: `无配乐时只填 N/A（三个字符）。有配乐则用 1-3 句中文描述乐器、速度、节奏与情绪走向。`
   }
@@ -1006,6 +1048,8 @@ export interface GlossaryInput {
   fixedNames?: Record<string, string>
   /** 分批标注，例如 "实体词条 2 / 5" */
   scopeLabel?: string
+  /** 全片场景总述：与词条一起译。NA / 空不传 */
+  scene?: string
 }
 
 export interface GlossaryEntityPatch {
@@ -1062,8 +1106,17 @@ ${Object.entries(fixedNames)
 
   const jsonShape = JSON.stringify(
     {
-      entities: [{ id: '', name: '', voiceDesc: '', textDesc: '', costumeDesc: '' }],
-      beats: [{ id: '', title: '', direction: '', visualDesc: '' }]
+      entities: [
+        {
+          id: '',
+          name: '',
+          voiceDesc: '',
+          textDesc: '',
+          costumeDesc: ''
+        }
+      ],
+      beats: [{ id: '', title: '', direction: '', visualDesc: '' }],
+      scene: ''
     },
     null,
     2
@@ -1096,10 +1149,12 @@ ${Object.entries(fixedNames)
      costumeDesc，也不要留在 textDesc 里。
    两段都不要写动作、表情、情绪、镜头、剧情 —— 原文里若混着这些，译的时候直接丢掉。
    原字段为空就返回空字符串。
-5. 镜头描述 direction / visualDesc、片段标题 title：译成简短自然的英文，保留原意与细节，不要加戏。
-6. 原字段为空就返回空字符串，不要凭空补内容。
-7. 不得出现中文。台词（对白原文）不属于本步骤，不要在这里翻译。
-8. 输出必须是合法 JSON，不要输出解释文字或 Markdown 代码块标记。
+5. 场景总述 scene：全片所有场景共用的一条环境描述（光线 / 天气 / 空间质感）。
+   译成一句自然英文；原文是 NA 就原样返回 NA。
+6. 镜头描述 direction / visualDesc、片段标题 title：译成简短自然的英文，保留原意与细节，不要加戏。
+7. 原字段为空就返回空字符串，不要凭空补内容。
+8. 不得出现中文。台词（对白原文）不属于本步骤，不要在这里翻译。
+9. 输出必须是合法 JSON，不要输出解释文字或 Markdown 代码块标记。
 
 输出 JSON 结构：
 ${jsonShape}`
@@ -1107,9 +1162,11 @@ ${jsonShape}`
     {
       role: 'user',
       content: `${fixedBlock}
-${entityRows ? `【实体词条】\n${entityRows}\n\n` : ''}${
-        beatRows ? `【片段词条】\n${beatRows}\n\n` : ''
-      }请逐条输出英文词条。${input.fixedNames && Object.keys(input.fixedNames).length ? '已定稿译名不必重复输出。' : ''}`
+${input.scene ? `【全片场景总述】\n- ${input.scene}\n\n` : ''}${
+        entityRows ? `【实体词条】\n${entityRows}\n\n` : ''
+      }${beatRows ? `【片段词条】\n${beatRows}\n\n` : ''}请逐条输出英文词条。${
+        input.fixedNames && Object.keys(input.fixedNames).length ? '已定稿译名不必重复输出。' : ''
+      }`
     }
   ]
 }

@@ -741,13 +741,19 @@ def local_gpus() -> dict:
 
 
 def h3_gpu_view(base: str) -> dict:
-    """h3svc 侧：几个副本、各自绑在哪个设备上。
+    """h3svc 侧：副本明细（选中号 = 副本号，名字取目标机自己的显卡）。
 
-    h3svc 的 ``/v1/health`` 只给设备串（``cuda:0``），没有显存与利用率 ——
-    那部分由 :func:`local_gpus` 从 nvidia-smi 补。服务没起时返回 online=False，
-    前端退化成只列本机卡 + 手填。
+    ``/v1/health`` 现在直接给 ``gpus``（每副本的物理卡号 / 名字 / 已加载）以及
+    ``cuda_devices``（目标机全部可见卡）。旧服务只给设备串，按 ``devices`` 兜底；
+    两者都没有时才返回空壳，前端退化成手填。
     """
-    info: dict[str, Any] = {"online": False, "visible": 0, "devices": []}
+    info: dict[str, Any] = {
+        "online": False,
+        "visible": 0,
+        "devices": [],
+        "physical": [],
+        "exposed": 0,
+    }
     try:
         status, _, data = comfy_call(base, "GET", "/v1/health", timeout=8)
         if status >= 400:
@@ -755,23 +761,76 @@ def h3_gpu_view(base: str) -> dict:
         snapshot = json.loads(data.decode("utf-8", "replace"))
     except Exception:  # noqa: BLE001
         return info
-    devices = snapshot.get("devices") if isinstance(snapshot, dict) else None
-    replicas = snapshot.get("replicas") if isinstance(snapshot, dict) else None
+    if not isinstance(snapshot, dict):
+        return info
+    gpus = snapshot.get("gpus")
+    devices = snapshot.get("devices")
+    replicas = snapshot.get("replicas")
     rows: list[dict[str, Any]] = []
-    if isinstance(devices, list) and devices:
+    if isinstance(gpus, list) and gpus:
+        for i, raw in enumerate(gpus):
+            row = raw if isinstance(raw, dict) else {}
+            index = row.get("index")
+            free = row.get("vramFree")
+            rows.append(
+                {
+                    "index": int(index) if isinstance(index, int) else i,
+                    "replica": int(row.get("replica", i) or 0),
+                    "device": str(row.get("device") or f"cuda:{i}"),
+                    "name": str(row.get("name") or row.get("device") or f"cuda:{i}"),
+                    "vramTotal": int(row.get("vramTotal") or 0),
+                    "vramFree": int(free) if isinstance(free, (int, float)) else None,
+                    "loaded": bool(row.get("loaded")),
+                }
+            )
+    elif isinstance(devices, list) and devices:
         rows = [
-            {"index": i, "name": str(d), "vramTotal": 0}
+            {
+                "index": i,
+                "replica": i,
+                "device": str(d),
+                "name": str(d),
+                "vramTotal": 0,
+                "loaded": bool(
+                    (replicas[i] or {}).get("models_loaded")
+                    if isinstance(replicas, list) and i < len(replicas)
+                    else False
+                ),
+            }
             for i, d in enumerate(devices)
         ]
     elif isinstance(replicas, list):
         rows = [
-            {"index": i, "name": str((r or {}).get("device") or f"cuda:{i}"), "vramTotal": 0}
+            {
+                "index": i,
+                "replica": i,
+                "device": str((r or {}).get("device") or f"cuda:{i}"),
+                "name": str((r or {}).get("device") or f"cuda:{i}"),
+                "vramTotal": 0,
+                "loaded": bool((r or {}).get("models_loaded")),
+            }
             for i, r in enumerate(replicas)
             if isinstance(r, dict)
         ]
+    physical = [
+        {
+            "index": int((row or {}).get("index", i)),
+            "name": str((row or {}).get("name") or f"cuda:{i}"),
+            "vramTotal": int((row or {}).get("vramTotal") or 0),
+            "vramFree": (
+                int((row or {}).get("vramFree"))
+                if isinstance((row or {}).get("vramFree"), (int, float))
+                else None
+            ),
+        }
+        for i, row in enumerate(snapshot.get("cuda_devices") or [])
+        if isinstance(row, dict)
+    ]
     info["online"] = True
     info["devices"] = rows
     info["visible"] = len(rows)
+    info["exposed"] = len(rows)
+    info["physical"] = physical
     return info
 
 
@@ -894,6 +953,10 @@ def _h3_clip_source(item: dict) -> dict[str, Any]:
 
     优先按任务 id（``jobId`` / ``h3JobId``）定位；模板试拍这类只给了
     「base + 段号」的调用，退回到已完成任务里找最近一条含该段的。
+
+    ``origin='export'`` 的条目来自「导出」：h3svc 把导出片写在
+    ``output/<job>/exports/``，只有 ``/exports/{name}`` 取得到；
+    任务自身的段片段/整片仍在 ``/files/{name}``。
     """
     base = h3_base(str(item.get("base") or ""))
     index = int(item.get("index") or 0)
@@ -901,6 +964,7 @@ def _h3_clip_source(item: dict) -> dict[str, Any]:
     rows = watcher.list_jobs() if watcher else []
     job_id = str(item.get("jobId") or "").strip()
     h3id = str(item.get("h3JobId") or "").strip()
+    origin = "export" if str(item.get("origin") or "") == "export" else "output"
 
     job: dict[str, Any] | None = None
     for row in rows:
@@ -931,6 +995,8 @@ def _h3_clip_source(item: dict) -> dict[str, Any]:
     base = h3_base(str(job.get("baseUrl") or "")) or base
     filename = str(item.get("filename") or "").strip()
     if not filename:
+        # 从任务产物反查出来的名字永远在 /files/ 下，不是导出目录
+        origin = "output"
         for entry in job.get("outputs") or []:
             if not isinstance(entry, dict) or str(entry.get("kind") or "") != "video":
                 continue
@@ -940,12 +1006,17 @@ def _h3_clip_source(item: dict) -> dict[str, Any]:
                 break
     if not filename:
         raise ApiError(404, f"这次任务还没有第 {index + 1} 段的片段")
+    path = (h3svc.export_file_path if origin == "export" else h3svc.file_path)
+    source = {"base": base, "job": hid, "filename": filename}
+    if origin == "export":
+        # 只给导出条目加 origin：任务产物沿用旧出处串，已留档的不会因改动重搬一遍
+        source["origin"] = "export"
     return {
         "base": base,
         "h3JobId": hid,
         "filename": filename,
-        "url": base + h3svc.file_path(hid, filename),
-        "source": {"base": base, "job": hid, "filename": filename},
+        "url": base + path(hid, filename),
+        "source": source,
     }
 
 
@@ -1296,6 +1367,15 @@ def route_get(parts: list[str], query: dict) -> tuple[int, Any]:
         payload["h3"] = h3_gpu_view(base)
         payload["base"] = base
         return 200, payload
+
+    if parts == ["run", "models"]:
+        # 模型配置面板的候选：这台 h3svc 自己装的模型 / LoRA / 加速 / 参数枚举。
+        # 多台服务各报各的，前端切服务就换一张候选表。
+        base = h3_base(query.get("base", [""])[0])
+        try:
+            return 200, h3svc.models(comfy_call, base)
+        except h3svc.H3Error as exc:
+            raise ApiError(exc.status, exc.message) from exc
 
     if len(parts) == 5 and parts[:2] == ["run", "jobs"] and parts[3:5] == ["export", "status"]:
         base, remote = _h3_target(unquote(parts[2]), query)

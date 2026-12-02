@@ -18,10 +18,12 @@ import { routeCacheKey, shouldCacheRoute } from '@/composables/keepAliveView'
  */
 const auth = useAuthStore()
 const hub = useHubStore()
+
 watch(
   () => auth.isLoggedIn,
   (yes) => {
-    if (yes) void hub.load()
+    if (!yes) return
+    void hub.load()
   },
   { immediate: true }
 )

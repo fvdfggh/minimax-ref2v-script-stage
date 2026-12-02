@@ -198,7 +198,7 @@ export function composePromptEn(tpl: ShotTemplate, cast: TemplateCastMember[]): 
   if (!named.length) lines.push('No named subject needs to be retained.')
   named.forEach((_seed, index) => {
     lines.push(
-      `<Subject ${index + 1}> (appears in [Shot 1]): identical to subject_definitions; appearance, clothing and voice do not change with the template.`
+      `<Subject ${index + 1}> (appears in [Shot 1]): fully_preserved - appearance, clothing, and voice are retained exactly as defined in subject_definitions and do not change with the template.`
     )
   })
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   SECOND_SEED_FIXED,
+  SECOND_SIGMAS_DEFAULT,
   applySecondSample,
   applySigmasText,
   applyUpscaleToApi,
@@ -202,9 +203,10 @@ describe('applySigmasText', () => {
 })
 
 describe('sigmasStepCount / secondSampleFor', () => {
-  it('步数 = 条数 − 1（节点侧就是这么算的）', () => {
-    expect(sigmasStepCount('0.85, 0.5')).toBe(1)
+  it('步数按引擎口径：末尾不是 0 会先补一个 0，再减 1', () => {
+    expect(sigmasStepCount('0.85, 0.5')).toBe(2)
     expect(sigmasStepCount('0.85, 0.725, 0.4219, 0')).toBe(3)
+    expect(sigmasStepCount(SECOND_SIGMAS_DEFAULT)).toBe(3)
     expect(sigmasStepCount('')).toBe(0)
     expect(sigmasStepCount('0.5')).toBe(0)
   })

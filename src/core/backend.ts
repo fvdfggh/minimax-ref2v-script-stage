@@ -472,6 +472,11 @@ export interface ClipSource {
   jobId?: string
   h3JobId?: string
   filename?: string
+  /**
+   * 取片目录：默认任务产物（`/files/`）；`export` = h3svc 导出片
+   * （`/exports/`，文件名带 uuid，只在导出目录里）。
+   */
+  origin?: 'output' | 'export'
   note?: string
 }
 
@@ -1034,6 +1039,19 @@ export interface H3Replica {
   models_loaded?: boolean
 }
 
+export interface H3Gpu {
+  /** 副本号（= pipeline_cards 里的号） */
+  replica?: number
+  device?: string
+  /** 物理卡号 */
+  index?: number | null
+  name?: string
+  vramTotal?: number
+  /** 此刻空闲显存（字节）；旧服务不报，undefined */
+  vramFree?: number | null
+  loaded?: boolean
+}
+
 export interface H3Health {
   ok: boolean
   service?: string
@@ -1041,6 +1059,8 @@ export interface H3Health {
   uptime_s?: number
   queue?: { waiting?: number; current?: string | null }
   replicas?: H3Replica[]
+  gpus?: H3Gpu[]
+  cuda_devices?: Array<{ index?: number; name?: string; vramTotal?: number; vramFree?: number | null }>
   jobs?: Record<string, number>
   pipelines?: string[]
   paths?: Record<string, string>
@@ -1056,6 +1076,48 @@ export async function runHealth(baseUrl: string): Promise<H3Health> {
   return await api<H3Health>(`run/health${qs}`, undefined, 8000)
 }
 
+/** `/v1/models` 里的一条 LoRA 文件 */
+export interface H3LoraFile {
+  name: string
+  bytes?: number
+}
+
+/**
+ * 一台 h3svc 报告的运行能力：模型配置面板的候选全部来自这里。
+ *
+ * 多台服务各自装的东西不一样 —— 模型 / LoRA / Star7 加速 / 参数枚举都由
+ * **当前这台**回答，前端不再扫本机磁盘、也不再问 ComfyUI。
+ */
+export interface H3Capabilities {
+  /** 这台服务上报的 unet 文件名（模型文件下拉直接用它，不分种类） */
+  model_files?: string[]
+  attention_backends?: string[]
+  vae?: string[]
+  /** 文本编码器后端：native（原生 Qwen3-VL）/ pk（Qwen3.5 donor + Plato's Key） */
+  te_backends?: string[]
+  samplers?: string[]
+  schedulers?: string[]
+  upscale_modes?: string[]
+  defaults?: Record<string, unknown>
+  limits?: Record<string, unknown>
+}
+
+export interface H3Models {
+  ok: boolean
+  models_dir?: string
+  loras?: H3LoraFile[]
+  capabilities?: H3Capabilities
+  checkpoints?: Record<string, unknown>
+  generation_ready?: boolean
+  missing_required?: string[]
+}
+
+/** 读这台 h3svc 的模型 / LoRA / 参数清单 */
+export async function runModels(baseUrl: string): Promise<H3Models> {
+  const qs = baseUrl ? `?base=${encodeURIComponent(baseUrl)}` : ''
+  return await api<H3Models>(`run/models${qs}`, undefined, 30000)
+}
+
 export interface RunGpuInfo {
   index: number
   name: string
@@ -1064,11 +1126,27 @@ export interface RunGpuInfo {
   util: number
 }
 
+export interface RunGpuCard {
+  /** 物理卡号（目标机自己的编号） */
+  index: number
+  /** 副本号：选卡勾选写进 pipeline_cards 的就是它 */
+  replica: number
+  device: string
+  name: string
+  vramTotal: number
+  /** 此刻空闲显存（字节）；目标服务不报时为 null */
+  vramFree?: number | null
+  loaded: boolean
+}
+
 export interface RunGpuView {
   online: boolean
-  /** h3svc 看得见几张卡（= --devices 给的副本数） */
+  /** h3svc 暴露了几个副本（= 可选的卡数） */
   visible: number
-  devices: Array<{ index: number; name: string; vramTotal: number }>
+  devices: RunGpuCard[]
+  /** 目标机全部可见物理卡（比 devices 多 = 有卡没被服务用上） */
+  physical: Array<{ index: number; name: string; vramTotal: number; vramFree?: number | null }>
+  exposed: number
 }
 
 export interface RunGpuSnapshot {

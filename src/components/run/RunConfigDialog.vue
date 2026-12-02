@@ -1,12 +1,13 @@
 <script setup lang="ts">
 /**
- * 运行配置弹窗 —— 和交付页「统一运行参数」同构。
+ * 运行参数弹窗 —— 全局唯一模板的参数面板。
  *
- * 顶部：选一套 / 新建 / 复制 / 删除 + 配置名 / 服务指向 / 地址 / 探活；
+ * 顶部：换模板 / 新建 / 复制 / 删除 / 模板名 / 服务指向 / 地址 / 探活；
  * 主体：`UnifiedRunParams`（① 一采 ② 二采 ③ 选卡 ④ 模型配置 ⑤ 通用节点），
  *       和交付页是同一个组件、同一份数据，弹窗里不另做一套。
  *
- * ★ 数据不复制：改完即时写回 run store；点保存才把这一套设为当前配置。
+ * ★ 单级模型：在某一集里改的参数先落本集草稿，点「保存模板」才写回全局；
+ *   不在集里（模板库语境）改的就是全局模板本身。
  */
 import { computed, ref, watch } from 'vue'
 import { NButton, NInput, NModal, NPopconfirm, NSelect, useMessage } from 'naive-ui'
@@ -15,12 +16,11 @@ import { useWorkflowStore } from '@/stores/workflow'
 import { useProjectStore } from '@/stores/project'
 import UnifiedRunParams from '@/components/run/UnifiedRunParams.vue'
 import { resolveConfigBase } from '@/domain/comfyServer'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
 
 const props = defineProps<{
   show: boolean
-  /** 打开时默认选中哪一套；不给就用当前激活的 */
-  defaultId?: string | null
-  /** ④⑤ 模型配置 / 通用节点写进哪份工作流模板；不给就按这一集绑定的模板 */
+  /** ④⑤ 模型配置 / 通用节点写进哪份工作流模板；不给就用全局 active */
   templateId?: string | null
 }>()
 /**
@@ -31,7 +31,11 @@ const props = defineProps<{
  * 全都传不出去 —— 遮罩留在屏幕上挡住整页，看着就是"卡死了"。
  * `close` 保留给老调用方（脚本台那边的语义是"关掉这一层"）。
  */
-const emit = defineEmits<{ 'update:show': [boolean]; close: [] }>()
+const emit = defineEmits<{
+  'update:show': [boolean]
+  close: []
+  'update:templateId': [string | null]
+}>()
 
 function closeSelf(): void {
   emit('update:show', false)
@@ -58,23 +62,78 @@ const workflow = useWorkflowStore()
 const project = useProjectStore()
 const message = useMessage()
 
-/** 弹窗内选中的那套 —— 本地状态，关掉不写回全局激活 */
-const selId = ref<string | null>(null)
-const cfg = computed(() => run.configs.find((c) => c.id === selId.value) ?? null)
+/** 当前这一集（模板库语境下面板没有集，走模板本身） */
+const episodeId = computed(() => project.currentId ?? null)
 
-/** 4-5 写进哪份工作流模板：显式传入优先，否则这一集绑定的，再否则 active */
-const template = computed(() => {
-  if (props.templateId) {
-    const hit = workflow.templates.find((w) => w.id === props.templateId)
-    if (hit) return hit
-  }
-  const epId = project.currentId
-  if (epId) {
-    const bound = workflow.templateForEpisode(epId)
-    if (bound) return bound
-  }
-  return workflow.active
-})
+/** 弹窗内选中的模板：弹窗内选过的优先，其次显式传入，最后全局 active */
+const selTplId = ref<string | null>(null)
+const activeTplId = computed(
+  () => selTplId.value ?? props.templateId ?? workflow.active?.id ?? null
+)
+
+/**
+ * 这一集实际生效的模板 + 完整运行参数。
+ * 改动按集落草稿：不点「保存模板」不会动全局模板。
+ */
+const eff = useEffectiveRun(() => episodeId.value, () => activeTplId.value)
+const template = eff.template
+const cfg = eff.config
+const isDirty = eff.isDirty
+/** 有集才走草稿；模板库里没有集，改的就是全局模板本身 */
+const hasEpisode = computed(() => !!episodeId.value)
+
+const templateOptions = computed(() =>
+  workflow.templates.map((t) => ({ label: t.name, value: t.id }))
+)
+
+/**
+ * 换模板。
+ *
+ * 交付页语境（没显式传 template-id）：换模板即切换全局 active，并清掉本集草稿，
+ * 让这一集重新按新模板起步。TemplatesView 语境（显式传了 template-id）：只把选择
+ * 抛回给页面（v-model），不擅自改全局 active。
+ */
+function onPickTemplate(id: string | null): void {
+  if (!id) return
+  selTplId.value = id
+  emit('update:templateId', id)
+  if (props.templateId !== undefined) return
+  workflow.select(id)
+  if (episodeId.value) workflow.resetDraft(episodeId.value)
+}
+
+/**
+ * 新建 / 复制 / 删除模板。
+ *
+ * 新建沿用当前这份模板的工作流（api），参数回到该工作流的默认值 —— 没有 api
+ * 的模板只能改二采放大，等于建了个空壳；要从当前参数起步就用「复制」。
+ */
+function createTemplate(): void {
+  const t = workflow.create('未命名模板', template.value?.api ?? null)
+  onPickTemplate(t.id)
+  message.success(`已新建「${t.name}」，改个名字再配参数`)
+}
+
+function copyTemplate(): void {
+  const id = activeTplId.value
+  if (!id) return
+  const t = workflow.duplicate(id)
+  if (!t) return
+  onPickTemplate(t.id)
+  message.success(`已复制为「${t.name}」`)
+}
+
+/** 删除后跟随仓库里剩下的第一份；页面顶部的下拉由 update:templateId 同步 */
+function removeTemplate(): void {
+  const id = activeTplId.value
+  if (!id) return
+  const name = template.value?.name ?? ''
+  workflow.remove(id)
+  const next = workflow.templates[0]?.id ?? null
+  selTplId.value = next
+  emit('update:templateId', next)
+  message.success(`已删除「${name}」`)
+}
 
 /**
  * 主体延后一帧挂载。
@@ -86,13 +145,6 @@ const template = computed(() => {
  */
 const bodyReady = ref(false)
 
-function openWith(id: string | null | undefined): void {
-  selId.value =
-    id && run.configs.some((c) => c.id === id)
-      ? id
-      : (run.active?.id ?? run.configs[0]?.id ?? null)
-}
-
 watch(
   () => props.show,
   (show) => {
@@ -100,7 +152,8 @@ watch(
       bodyReady.value = false
       return
     }
-    openWith(props.defaultId)
+    // 每次打开都按当前上下文重新解析一次，避免停在上次关掉时的那份模板上
+    selTplId.value = props.templateId ?? workflow.active?.id ?? null
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         if (props.show) bodyReady.value = true
@@ -109,47 +162,13 @@ watch(
   }
 )
 
-/* ------------------------------ 配置选择 ------------------------------ */
-
-const configOptions = computed(() => run.configs.map((c) => ({ label: c.name, value: c.id })))
-
-function onPick(id: string | null): void {
-  if (id) selId.value = id
-}
-
-/* ------------------------------ 新建 / 复制 / 删除 ------------------------------ */
-
-const showCreate = ref(false)
-const newName = ref('')
-
-function openCreate(): void {
-  newName.value = ''
-  showCreate.value = true
-}
-
-function commitCreate(): void {
-  const c = run.create(newName.value.trim(), workflow.active?.api ?? null)
-  selId.value = c.id
-  showCreate.value = false
-  message.success(`已新建「${c.name}」`)
-}
-
-function copyCurrent(): void {
-  if (!cfg.value) return
-  const c = run.duplicate(cfg.value.id)
-  if (c) {
-    selId.value = c.id
-    message.success(`已复制为「${c.name}」`)
+// 宿主（TemplatesView 顶部下拉）改模板时跟着走；交付页没传这个 prop，不会触发
+watch(
+  () => props.templateId,
+  (id) => {
+    if (id) selTplId.value = id
   }
-}
-
-function removeCurrent(): void {
-  if (!cfg.value) return
-  const id = cfg.value.id
-  run.remove(id)
-  selId.value = run.active?.id ?? run.configs[0]?.id ?? null
-  message.success('已删除')
-}
+)
 
 /* ------------------------------ 服务指向 ------------------------------ */
 
@@ -180,29 +199,27 @@ async function probeCurrent(): Promise<void> {
   try {
     const snap = await run.probeServer(base)
     // 连不上是"状态"不是"成功"：别用绿条报失败，用户会以为通了
-    if (snap.ok) message.success(`在线 · ${snap.cards ?? 0} 张可见卡`, { duration: 4000 })
-    else message.warning(snap.detail || '连不上这台 ComfyUI', { duration: 8000 })
+    if (snap.ok) {
+      const names = snap.devices.map((d) => `卡${d.index} ${d.name}`).join('、')
+      message.success(`在线 · 暴露 ${snap.devices.length} 张${names ? `：${names}` : ''}`, {
+        duration: 6000
+      })
+    } else {
+      message.warning(snap.detail || '连不上这台 h3svc', { duration: 8000 })
+    }
   } finally {
     serverBusy.value = false
   }
 }
 
 const serverValue = computed<string | null>(() => {
-  const c = cfg.value
-  if (!c) return null
-  if (c.serverId && run.servers.some((s) => s.id === c.serverId)) return c.serverId
-  const hit = run.servers.find((s) => s.baseUrl === effectiveBase.value)
-  return hit?.id ?? null
+  const id = run.targetServerId
+  return id && run.servers.some((s) => s.id === id) ? id : null
 })
 
+/** 「打到哪台」是全局落点（服务清单里选），不随模板复制 */
 function onPickServer(id: string | null): void {
-  if (!cfg.value) return
-  const s = run.servers.find((x) => x.id === id)
-  if (s) {
-    run.patch(cfg.value.id, { serverId: s.id, baseUrl: s.baseUrl })
-  } else {
-    run.patch(cfg.value.id, { serverId: undefined })
-  }
+  run.selectTarget(id)
 }
 
 /*
@@ -216,41 +233,48 @@ const nameDraft = ref('')
 const baseDraft = ref('')
 
 function syncDrafts(): void {
-  nameDraft.value = cfg.value?.name ?? ''
+  nameDraft.value = template.value?.name ?? ''
   baseDraft.value = effectiveBase.value ?? ''
 }
 
-// 换配置、换机器（下拉选了一台）都要把草稿对齐到真实值
-watch(() => `${cfg.value?.id ?? ''}|${effectiveBase.value ?? ''}`, syncDrafts, { immediate: true })
+// 换模板、换机器（下拉选了一台）都要把草稿对齐到真实值
+watch(() => `${template.value?.id ?? ''}|${effectiveBase.value ?? ''}`, syncDrafts, { immediate: true })
 
+/** 模板名是全局元数据，改名直接改模板本身 */
 function commitName(): void {
-  const c = cfg.value
-  if (!c) return
+  const t = template.value
+  if (!t) return
   const next = nameDraft.value.trim()
   if (!next) {
-    nameDraft.value = c.name
+    nameDraft.value = t.name
     return
   }
-  if (next !== c.name) run.rename(c.id, next)
+  if (next !== t.name) workflow.rename(t.id, next)
 }
 
+/** 手填地址 = 脱离清单：清掉落点选择，改用这份地址 */
 function commitBase(): void {
-  const c = cfg.value
-  if (!c) return
   const next = baseDraft.value.trim()
-  if (next === (c.baseUrl ?? '').trim()) return
-  run.patch(c.id, { baseUrl: next, serverId: undefined })
+  if (next === (effectiveBase.value ?? '').trim()) return
+  eff.patchConfig({ baseUrl: next, serverId: undefined })
+  run.selectTarget(null)
 }
 
 /* ------------------------------ 保存 ------------------------------ */
 
+/**
+ * 保存模板：把这一集当前生效的整份参数写回全局模板。
+ * 没点这个之前，本集改动不影响别的集，模板本体也不动。
+ */
 async function save(): Promise<void> {
-  // 草稿当场收尾，否则「敲完地址直接点保存」会存成上一次的值
   commitName()
   commitBase()
-  if (cfg.value) run.select(cfg.value.id)
-  await run.flush()
-  message.success('已保存')
+  if (!eff.saveTemplate()) {
+    message.warning('没有可保存的改动')
+    return
+  }
+  await workflow.flush()
+  message.success(`已写入模板「${template.value?.name ?? ''}」`)
 }
 </script>
 
@@ -258,7 +282,7 @@ async function save(): Promise<void> {
   <n-modal
     v-model:show="showProxy"
     preset="card"
-    title="运行配置"
+    title="模板参数"
     style="width: 1080px; max-width: calc(100vw - 32px)"
     :auto-focus="false"
     mask-closable
@@ -269,40 +293,41 @@ async function save(): Promise<void> {
       <span class="rcd-sub">一采 · 二采 · 选卡 · 模型配置 · 通用节点</span>
     </template>
 
-    <!-- 配置选择：下拉 + 新建 / 复制 / 删除 -->
-    <div class="rcd-bar">
+    <!-- 模板：④ 模型配置 / ⑤ 通用节点与统一运行参数都写进这一份；全局唯一 -->
+    <div class="rcd-tpl">
+      <span class="rcd-label">模板</span>
       <n-select
-        class="rcd-pick"
+        class="rcd-tpl-sel"
         size="small"
-        :value="selId"
-        :options="configOptions"
-        placeholder="选择运行配置"
-        @update:value="onPick"
+        :value="activeTplId"
+        :options="templateOptions"
+        placeholder="选择模板"
+        @update:value="onPickTemplate"
       />
-      <n-button size="small" @click="openCreate">＋ 新建</n-button>
-      <n-button size="small" :disabled="!cfg" @click="copyCurrent">复制一套</n-button>
-      <n-popconfirm
-        v-if="cfg"
-        positive-text="删除"
-        negative-text="取消"
-        :title="`删除「${cfg.name}」？这集如果绑的是它，会回落到第一套。`"
-        @positive="removeCurrent"
-      >
-        <template #trigger>
-          <n-button size="small" type="error" ghost>删除</n-button>
-        </template>
-      </n-popconfirm>
+      <div class="rcd-tpl-btns">
+        <n-button size="tiny" @click="createTemplate">＋ 新建</n-button>
+        <n-button size="tiny" :disabled="!activeTplId" @click="copyTemplate">复制</n-button>
+        <n-popconfirm v-if="activeTplId" @positive-click="removeTemplate">
+          <template #trigger>
+            <n-button size="tiny" type="error" ghost>删除</n-button>
+          </template>
+          删除「{{ template?.name }}」？这份模板的参数会一并删除，已在跑的任务不受影响。
+        </n-popconfirm>
+      </div>
+      <span class="rcd-tpl-hint">
+        {{ hasEpisode ? '改动先留本集，点「保存模板」才写回全局模板' : '当前不在某一集里，改动直接写入全局模板' }}
+      </span>
     </div>
 
     <template v-if="cfg">
       <!-- 身份：名字 + 服务指向 + 地址 -->
       <div class="rcd-identity">
         <label class="rcd-f">
-          <span class="rcd-label">配置名</span>
+          <span class="rcd-label">模板名</span>
           <n-input
             size="small"
             :value="nameDraft"
-            placeholder="给这套配置起个名"
+            placeholder="给这份模板起个名"
             @update:value="(v: string) => (nameDraft = v)"
             @blur="commitName"
             @keyup.enter="commitName"
@@ -349,7 +374,7 @@ async function save(): Promise<void> {
       <div v-if="selLive?.at" class="rcd-server-note" :class="{ bad: !selLive.ok }">
         <span class="rcd-server-dot" :class="selLive.ok ? 'ok' : 'bad'" />
         <template v-if="selLive.ok">
-          在线 · ComfyUI 队列 {{ selLive.queuePending }} 待跑
+          在线 · 队列 {{ selLive.queuePending }} 待跑
           <template v-if="selLive.queueRunning"> · 正在跑 {{ selLive.queueRunning }}</template>
           <template v-if="selLive.cards != null"> · 可见 {{ selLive.cards }} 卡</template>
         </template>
@@ -358,49 +383,44 @@ async function save(): Promise<void> {
 
       <!-- 五段：与交付页「统一运行参数」同一份组件；延后一帧挂，打开不卡 -->
       <div class="rcd-body">
-        <UnifiedRunParams v-if="bodyReady" :config="cfg" :template="template" />
+        <UnifiedRunParams
+          v-if="bodyReady"
+          :config="cfg"
+          :template="template"
+          :episode-id="episodeId"
+          :template-id="activeTplId"
+        />
         <div v-else class="rcd-wait">
           <span class="rcd-wait-line" v-for="i in 4" :key="i" />
         </div>
       </div>
     </template>
-    <p v-else class="rcd-empty">还没有运行配置 —— 点上面「＋ 新建」建一套。</p>
+    <p v-else class="rcd-empty">还没有模板 —— 先在模板库导入或新建一份。</p>
 
     <template #footer>
       <div class="rcd-foot">
-        <span class="rcd-save-state" :class="{ busy: run.saving }">
-          {{ run.saving ? '正在写盘…' : '改动已实时写回，点保存收尾并设为当前配置' }}
+        <span class="rcd-save-state" :class="{ busy: workflow.saving }">
+          {{
+            workflow.saving
+              ? '正在写盘…'
+              : hasEpisode
+                ? '改动已实时保留在本集，点「保存模板」才写回全局模板'
+                : '改动直接写入全局模板'
+          }}
         </span>
         <n-button size="small" @click="closeSelf">关闭</n-button>
-        <n-button size="small" type="primary" :disabled="!cfg" :loading="run.saving" @click="save">
-          保存
+        <n-button
+          v-if="hasEpisode"
+          size="small"
+          type="primary"
+          :disabled="!cfg || !isDirty"
+          :loading="workflow.saving"
+          @click="save"
+        >
+          保存模板
         </n-button>
       </div>
     </template>
-
-    <!-- 新建弹窗 -->
-    <n-modal
-      v-model:show="showCreate"
-      preset="card"
-      title="新建运行配置"
-      style="width: 380px"
-      :auto-focus="false"
-      mask-closable
-      close-on-esc
-    >
-      <n-input
-        v-model:value="newName"
-        size="small"
-        placeholder="名字，例如：12步 · 双卡"
-        @keyup.enter="commitCreate"
-      />
-      <template #footer>
-        <div class="rcd-foot">
-          <n-button size="small" @click="showCreate = false">取消</n-button>
-          <n-button size="small" type="primary" @click="commitCreate">创建</n-button>
-        </div>
-      </template>
-    </n-modal>
   </n-modal>
 </template>
 
@@ -419,6 +439,31 @@ async function save(): Promise<void> {
 .rcd-pick {
   flex: 1;
   min-width: 0;
+}
+.rcd-tpl {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.rcd-tpl-sel {
+  width: 280px;
+  flex: 0 0 auto;
+}
+.rcd-tpl-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.rcd-tpl-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  color: var(--muted);
 }
 .rcd-identity {
   display: grid;

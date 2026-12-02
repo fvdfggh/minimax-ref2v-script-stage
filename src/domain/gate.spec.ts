@@ -148,6 +148,20 @@ describe('阶段门禁', () => {
     expect(generationBlockers('video', healthy())).toEqual([])
   })
 
+  it('全片场景总述有中文没英文：本地化门禁把它算成第 5 类待翻', () => {
+    const input = healthy({
+      settings: { ...DEFAULT_SETTINGS, scenePerf: '全片阴雨，青石板反光。' }
+    })
+    const gates = evaluateGates(input)
+    expect(gates.localize.passed).toBe(false)
+    expect(gates.localize.errors.join(' / ')).toContain('场景 1 条')
+  })
+
+  it('场景总述写 NA 时不算待翻', () => {
+    const input = healthy({ settings: { ...DEFAULT_SETTINGS, scenePerf: 'NA' } })
+    expect(evaluateGates(input).localize.passed).toBe(true)
+  })
+
   it('没有片段：拆解不通过，后面全被拦', () => {
     const input = healthy({ beats: [], segments: [], assembly: null })
     const gates = evaluateGates(input)

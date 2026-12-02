@@ -6,7 +6,11 @@ import {
   estimateUpscaleSize,
   groupNodesByBranch,
   modelBranchesOf,
+  modelExtrasOf,
+  modelKnobsOf,
+  modelPortOfChoice,
   nodeKeysById,
+  passModelKnobsOf,
   parseApiWorkflow,
   upgradeUint8CreateVideo,
   upscaleValuesFromApi,
@@ -427,6 +431,114 @@ describe('modelBranchesOf', () => {
     const parsed = parseApiWorkflow(branches).map((n) => n.key)
     expect(parsed).toContain('MiniMaxH3FP16LoaderStar7#2')
     expect(parsed).toContain('LoraLoaderModelOnly#1')
+  })
+})
+
+describe('modelPortOfChoice', () => {
+  it('认括号里的那截口名，认不出来就当主模型', () => {
+    expect(modelPortOfChoice('主模型 (model)')).toBe('model')
+    expect(modelPortOfChoice('备用模型 1 (model_b)')).toBe('model_b')
+    expect(modelPortOfChoice('备用模型 2 (model_c)')).toBe('model_c')
+    expect(modelPortOfChoice('')).toBe('model')
+  })
+})
+
+describe('modelKnobsOf', () => {
+  it('模板覆盖优先：LoRA 名/强度与 Star7 加速都按 values 走', () => {
+    const knobs = modelKnobsOf(
+      branches,
+      {
+        'LoraLoaderModelOnly#0.lora_name': 'pika_h3_flex_turbo_4step_ref2va.safetensors',
+        'LoraLoaderModelOnly#0.strength_model': 0.6,
+        'MiniMaxH3ActivationChunkStar7#0.attention_backend': 'sol_sm75_all_int8'
+      },
+      '主模型 (model)'
+    )
+    expect(knobs).toEqual({
+      model: 'main.safetensors',
+      loras: [{ name: 'pika_h3_flex_turbo_4step_ref2va.safetensors', strength: 0.6 }],
+      attention_backend: 'sol_sm75_all_int8'
+    })
+  })
+
+  it('没覆盖过就回落到 API 图上的 widget —— 并且跟着模型口换支路', () => {
+    expect(modelKnobsOf(branches, {}, '主模型 (model)')).toEqual({
+      model: 'main.safetensors',
+      loras: [{ name: 'main_lora.safetensors', strength: 0.75 }],
+      attention_backend: 'sol_sm75_all_int8'
+    })
+    expect(modelKnobsOf(branches, {}, '备用模型 1 (model_b)')).toEqual({
+      model: 'b.safetensors',
+      loras: [{ name: 'b_lora.safetensors', strength: 1 }],
+      attention_backend: 'sol_sm75_all_int8_local'
+    })
+  })
+
+  it('模型值就是文件本身，不做种类折算', () => {
+    const knobs = modelKnobsOf(
+      branches,
+      { 'MiniMaxH3FP16LoaderStar7#2.unet_name': 'MiniMax_H3_FL2VA_pruned_int8_convrot.safetensors' },
+      '备用模型 1 (model_b)'
+    )
+    expect(knobs.model).toBe('MiniMax_H3_FL2VA_pruned_int8_convrot.safetensors')
+  })
+
+  it('没有 API 图 / 该口没接线时给空对象，不抛', () => {
+    expect(modelKnobsOf(null, { 'x.y': 1 }, '主模型 (model)')).toEqual({})
+    const noB = JSON.parse(JSON.stringify(branches)) as ApiWorkflow
+    delete noB['39'].inputs!.model_b
+    expect(modelKnobsOf(noB, {}, '备用模型 1 (model_b)')).toEqual({})
+  })
+
+  it('LoRA 节点在但没选文件名 → 发空列表（显式不加）', () => {
+    const knobs = modelKnobsOf(branches, { 'LoraLoaderModelOnly#0.lora_name': '' }, '主模型 (model)')
+    expect(knobs.loras).toEqual([])
+  })
+})
+
+describe('passModelKnobsOf / modelExtrasOf', () => {
+  it('一采读 model 口、二采读 model_b 口，两套配置各自独立', () => {
+    const both = passModelKnobsOf(branches, {
+      'MiniMaxH3FP16LoaderStar7#2.unet_name': 'minimax_h3_fl2va_int8.safetensors'
+    })
+    expect(both.first.model).toBe('main.safetensors')
+    expect(both.first.loras).toEqual([{ name: 'main_lora.safetensors', strength: 0.75 }])
+    expect(both.second.model).toBe('minimax_h3_fl2va_int8.safetensors')
+    expect(both.second.loras).toEqual([{ name: 'b_lora.safetensors', strength: 1 }])
+    expect(both.second.attention_backend).toBe('sol_sm75_all_int8_local')
+  })
+
+  it('model_b 没接线时二采返回空对象 —— 提交时不发 second_*，二采跟随一采', () => {
+    const noB = JSON.parse(JSON.stringify(branches)) as ApiWorkflow
+    delete noB['39'].inputs!.model_b
+    const knobs = passModelKnobsOf(noB, {})
+    expect(knobs.second).toEqual({})
+    const extras = modelExtrasOf(knobs)
+    expect(extras).toEqual({
+      model: 'main.safetensors',
+      loras: [{ name: 'main_lora.safetensors', strength: 0.75 }],
+      attention_backend: 'sol_sm75_all_int8'
+    })
+    expect(Object.keys(extras).some((k) => k.startsWith('second_'))).toBe(false)
+  })
+
+  it('两套都齐全时拆成 first / second 两组 extras 键', () => {
+    const extras = modelExtrasOf(passModelKnobsOf(branches, {}))
+    expect(extras).toEqual({
+      model: 'main.safetensors',
+      loras: [{ name: 'main_lora.safetensors', strength: 0.75 }],
+      attention_backend: 'sol_sm75_all_int8',
+      second_model: 'b.safetensors',
+      second_loras: [{ name: 'b_lora.safetensors', strength: 1 }],
+      second_attention_backend: 'sol_sm75_all_int8_local'
+    })
+  })
+
+  it('模板空 LoRA 落成 extras 里的 []，不是缺字段（缺字段在 h3svc 是套默认生产 LoRA）', () => {
+    const extras = modelExtrasOf(
+      passModelKnobsOf(branches, { 'LoraLoaderModelOnly#0.lora_name': '' })
+    )
+    expect(extras.loras).toEqual([])
   })
 })
 

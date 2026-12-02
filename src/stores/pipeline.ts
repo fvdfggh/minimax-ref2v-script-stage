@@ -109,6 +109,8 @@ export interface SegmentLocalizeTask {
 export interface LocalizeGlossaryResult {
   beats: GlossaryBeatPatch[]
   entities: GlossaryEntityPatch[]
+  /** 全片场景总述的英文（没提供 / NA 时不返回） */
+  scene?: string
 }
 
 export interface Stage1Result {
@@ -931,7 +933,8 @@ export const usePipelineStore = defineStore('pipeline', () => {
   async function runGlossary(
     beats: Beat[],
     entities: Entity[],
-    settings: ProjectSettings
+    settings: ProjectSettings,
+    sceneText?: string
   ): Promise<LocalizeGlossaryResult> {
     const provider = requireProvider()
     running.value = true
@@ -940,7 +943,8 @@ export const usePipelineStore = defineStore('pipeline', () => {
     const size = settings.glossaryBatchSize
     const entBatches = chunkBy(entities, size)
     const beatBatches = chunkBy(beats, size)
-    const total = entBatches.length + beatBatches.length
+    const scene = (sceneText ?? '').trim()
+    const total = entBatches.length + beatBatches.length + (scene ? 1 : 0)
     if (!total) {
       running.value = false
       throw new Error('没有需要翻译的词条')
@@ -971,6 +975,7 @@ export const usePipelineStore = defineStore('pipeline', () => {
         provider.callJson<{
           entities?: GlossaryEntityPatch[]
           beats?: GlossaryBeatPatch[]
+          scene?: string
         }>(buildGlossaryMessages(input), { temperature: 0.2, label: `本地化词条 · ${label}` })
       )
       done++
@@ -1024,8 +1029,19 @@ export const usePipelineStore = defineStore('pipeline', () => {
         }
       }
 
-      if (!outB.length && !outE.length) throw new Error('模型没有返回任何词条')
-      return { beats: outB, entities: outE }
+      // ③ 全片场景总述：只有一条，单独一批；没有就不用占用一次请求
+      let outScene: string | undefined
+      if (scene) {
+        const data = await call(
+          { beats: [], entities: [], fixedNames, scene, scopeLabel: '全片场景总述' },
+          '全片场景总述'
+        )
+        const translated = String(data?.scene ?? '').trim()
+        if (translated) outScene = translated
+      }
+
+      if (!outB.length && !outE.length && !outScene) throw new Error('模型没有返回任何词条')
+      return { beats: outB, entities: outE, scene: outScene }
     } catch (e) {
       error.value = (e as Error).message
       throw e

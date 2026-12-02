@@ -12,6 +12,7 @@ import ParamField from './ParamField.vue'
 import { GROUP_LABELS } from '@/domain/workflow'
 import { useLocalStore } from '@/stores/local'
 import { useSchemaStore } from '@/stores/schema'
+import { useServiceModelsStore } from '@/stores/serviceModels'
 import type { NodeSpec, ParamValue } from '@/domain/workflow'
 import InfoTip from '@/components/common/InfoTip.vue'
 
@@ -19,6 +20,8 @@ const props = defineProps<{
   show: boolean
   node: NodeSpec | null
   values: Record<string, ParamValue>
+  /** 当前所选服务的地址：文件类参数优先从这台服务取候选 */
+  serviceBase?: string
 }>()
 
 const emit = defineEmits<{
@@ -29,6 +32,28 @@ const emit = defineEmits<{
 
 const local = useLocalStore()
 const schema = useSchemaStore()
+const service = useServiceModelsStore()
+
+/**
+ * 候选来源：能对到服务清单的参数（LoRA / 模型 / Star7 加速）走服务，
+ * 其余（CLIP / VAE / 放大等 h3svc 不开放选择的）仍退回本机扫描。
+ */
+function candidatesFor(key: string): string[] {
+  const base = props.serviceBase ?? ''
+  if (base) {
+    if (/lora/i.test(key)) {
+      const list = service.lorasOf(base)
+      if (list.length) return list
+    } else if (/attention_backend/i.test(key)) {
+      const list = service.backendsOf(base)
+      if (list.length) return list
+    } else if (/(unet|model|ckpt|dit|transformer|diffusion)/i.test(key)) {
+      const list = service.modelFilesOf(base)
+      if (list.length) return list
+    }
+  }
+  return local.candidatesFor(key)
+}
 
 /** 有多少项真的给了候选（能选而不是靠手拼） */
 const selectable = computed(
@@ -81,7 +106,7 @@ function onUpdate(param: string, value: ParamValue) {
           :key="spec.key"
           :spec="spec"
           :value="current[spec.key] as ParamValue"
-          :candidates="local.candidatesFor(spec.key)"
+          :candidates="candidatesFor(spec.key)"
           @update:value="(v: ParamValue) => onUpdate(spec.key, v)"
         />
       </div>

@@ -2,9 +2,9 @@
  * 多台 ComfyUI 的回归测试。
  *
  * 这里锁的是「机器」和「参数」分开之后最容易退化的几件事：
- *   · 老工作区升级上来时，服务清单要从运行配置里长出来（否则一台都选不了）；
+ *   · 老工作区升级上来时，服务清单要从旧的运行配置里长出来（否则一台都选不了）；
  *   · 换机器只换地址，不动参数；
- *   · 删一台不能把指向它的配置变成空地址；
+ *   · 删一台后目标回落到剩下的机器；
  *   · 清单要落盘，重开还在。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
@@ -24,7 +24,7 @@ describe('run store：多台 ComfyUI', () => {
     setActivePinia(createPinia())
   })
 
-  it('老工作区：配置里出现过的地址自动成为服务，用配置名命名', async () => {
+  it('老工作区：旧配置里出现过的地址自动成为服务，用配置名命名', async () => {
     await kvSet('runConfigs', [
       { ...defaultRunConfig(), id: 'c1', name: '4090 单卡', baseUrl: A },
       { ...defaultRunConfig(), id: 'c2', name: 'A100 双卡', baseUrl: B }
@@ -40,7 +40,7 @@ describe('run store：多台 ComfyUI', () => {
     expect(saved).toHaveLength(2)
   })
 
-  it('同一台机器上的两套参数只算一台服务', async () => {
+  it('同一台机器上的两条旧配置只算一台服务', async () => {
     await kvSet('runConfigs', [
       { ...defaultRunConfig(), id: 'c1', name: '一采', baseUrl: A },
       { ...defaultRunConfig(), id: 'c2', name: '二采', baseUrl: `${A}/` }
@@ -51,13 +51,10 @@ describe('run store：多台 ComfyUI', () => {
   })
 
   it('换机器只换地址，参数一个字不动', async () => {
-    await kvSet('runConfigs', [
-      { ...defaultRunConfig(), id: 'c1', name: '一套参数', baseUrl: A, steps: 33, cards: '0,1' }
-    ])
     const run = useRunStore()
     await run.load()
     const b = run.addServer(B, { name: 'B 机' })
-    const cfg = run.configs[0]
+    const cfg = { ...defaultRunConfig(), baseUrl: A, steps: 33, cards: '0,1' }
 
     const onB = run.configOnServer(cfg, b.id)
     expect(onB.baseUrl).toBe(B)
@@ -65,22 +62,18 @@ describe('run store：多台 ComfyUI', () => {
     expect(onB.steps).toBe(33)
     expect(onB.cards).toBe('0,1')
     // 原配置没被改
-    expect(run.configs[0].baseUrl).toBe(A)
+    expect(cfg.baseUrl).toBe(A)
   })
 
-  it('删一台：指向它的配置回落到自己的地址，并报出还在跑的任务数', async () => {
-    await kvSet('runConfigs', [
-      { ...defaultRunConfig(), id: 'c1', name: '配置', baseUrl: A, serverId: 'srv_x' }
-    ])
+  it('删一台：清单移除，目标回落到剩下那台', async () => {
     const run = useRunStore()
-    await run.load()
-    const s = run.servers[0]
-    run.patch('c1', { serverId: s.id })
+    const a = run.addServer(A, { name: 'A' })
+    const b = run.addServer(B, { name: 'B' })
+    run.selectTarget(b.id)
 
-    expect(run.removeServer(s.id)).toBe(0)
-    expect(run.servers).toHaveLength(0)
-    expect(run.configs[0].serverId).toBeUndefined()
-    expect(run.configs[0].baseUrl).toBe(A)
+    expect(run.removeServer(b.id)).toBe(0)
+    expect(run.servers.map((s) => s.id)).toEqual([a.id])
+    expect(run.targetServerId).toBe(a.id)
   })
 
   it('改地址会作废这一台旧的探活数据', async () => {

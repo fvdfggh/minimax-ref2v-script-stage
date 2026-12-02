@@ -724,6 +724,98 @@ export function modelBranchesOf(api: ApiWorkflow): ModelBranch[] {
   return MODEL_PORTS.map(({ port }) => walkModelPort(api, directorId, port, keys).branch)
 }
 
+/** 导演台的模型口选择（`主模型 (model)` / `备用模型 1 (model_b)` …）→ 支路 */
+export function modelPortOfChoice(choice: string): ModelPort {
+  if (choice.includes('(model_b)')) return 'model_b'
+  if (choice.includes('(model_c)')) return 'model_c'
+  return 'model'
+}
+
+/** 请求体里的模型旋钮（h3svc 的 `model` / `loras` / `attention_backend`） */
+export interface ModelKnobs {
+  /** 服务上的 unet 文件名；h3svc 按文件名自己找 checkpoint */
+  model?: string
+  loras?: Array<{ name: string; strength: number }>
+  attention_backend?: string
+}
+
+/**
+ * 模型口那条支路上、界面上真正显示的模型旋钮。
+ *
+ * 交付页 / 控制台改的是模板里的 LoRA 与 Star7 节点，h3svc 的请求体只认
+ * `loras` / `attention_backend` 两个字段 —— 不翻这一次，面板上写着 pika 4 步、
+ * sol 全 int8，跑的还是服务默认的权重。值优先取模板覆盖（`values`），
+ * 没覆盖过才回落到 API 图里的原始 widget。
+ */
+export function modelKnobsOf(
+  api: ApiWorkflow | null | undefined,
+  values: Record<string, ParamValue>,
+  choice: string
+): ModelKnobs {
+  if (!api) return {}
+  const port = modelPortOfChoice(choice)
+  const branch = modelBranchesOf(api).find((b) => b.port === port)
+  if (!branch) return {}
+  // branch 里存的是节点键（`LoraLoaderModelOnly#0`），取原始 widget 得换回节点 id
+  const idByKey = new Map<string, string>()
+  for (const [id, key] of nodeKeysById(api)) idByKey.set(key, id)
+  const read = (key: string | null, param: string): ParamValue | undefined => {
+    if (!key) return undefined
+    const overridden = values[`${key}.${param}`]
+    if (overridden !== undefined) return overridden
+    const raw = api[idByKey.get(key) ?? '']?.inputs?.[param]
+    return typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean'
+      ? raw
+      : undefined
+  }
+  const out: ModelKnobs = {}
+  const unet = String(read(branch.loaderKey, 'unet_name') ?? '').trim()
+  if (unet) out.model = unet
+  if (branch.loraKey) {
+    const lora = String(read(branch.loraKey, 'lora_name') ?? '').trim()
+    // 有 LoRA 节点但没选文件名 = 这一路显式不带（ComfyUI 空名就是不合并），
+    // 发 `[]`；省略字段在 h3svc 里是另一回事：按模型种类套默认生产 LoRA。
+    if (lora) {
+      const strength = Number(read(branch.loraKey, 'strength_model'))
+      out.loras = [{ name: lora, strength: strength > 0 ? strength : 1 }]
+    } else {
+      out.loras = []
+    }
+  }
+  const accel = String(read(branch.chunkKey, 'attention_backend') ?? '').trim()
+  if (accel) out.attention_backend = accel
+  return out
+}
+
+/**
+ * 一采 / 二采两套模型配置。
+ *
+ * 导演节点的模型支路（model / model_b）以前是「主模型 / 备用模型」，h3svc 没有
+ * 备用权重，现在借用成**两个模型配置**：一采用 `model` 这条，二采用 `model_b`
+ * 这条；`model_b` 没接线时二采就跟随一采（返回空对象）。
+ */
+export function passModelKnobsOf(
+  api: ApiWorkflow | null | undefined,
+  values: Record<string, ParamValue>
+): { first: ModelKnobs; second: ModelKnobs } {
+  return {
+    first: modelKnobsOf(api, values, '主模型 (model)'),
+    second: modelKnobsOf(api, values, '备用模型 1 (model_b)')
+  }
+}
+
+/** 两套模型配置 → 运行配置的 extras（提交时翻译成请求体字段）。 */
+export function modelExtrasOf(knobs: { first: ModelKnobs; second: ModelKnobs }): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (knobs.first.model) out.model = knobs.first.model
+  if (knobs.first.loras) out.loras = knobs.first.loras
+  if (knobs.first.attention_backend) out.attention_backend = knobs.first.attention_backend
+  if (knobs.second.model) out.second_model = knobs.second.model
+  if (knobs.second.loras) out.second_loras = knobs.second.loras
+  if (knobs.second.attention_backend) out.second_attention_backend = knobs.second.attention_backend
+  return out
+}
+
 export interface BranchNodeSection {
   port: ModelPort
   label: string
@@ -791,34 +883,23 @@ export function groupNodesByBranch(
 }
 
 /**
- * Star7 分块节点的 `attention_backend` 候选。
+ * h3svc 真正实现的 `attention_backend`。
  *
- * 抄自节点源码 `minimax-h3-chunk-star7/nodes.py:_attention_backend_choices()`
- * （顺序也一致）。这只是兜底：ComfyUI 活着时由 schema store 的 object_info
- * 覆盖 —— 节点升级后新增的模式不会漏。
+ * 原来的这份列表抄的是 ComfyUI 节点源码的全部候选（20 个），但剧本台只连
+ * h3svc，其余模式发过去一律 400。这里只留服务端 `ATTENTION_BACKENDS` 认识的
+ * 四个，schema 里若是从旧模板带进了别的值，也要按这份交集滤掉。
  */
 export const STAR7_ATTENTION_BACKENDS = [
   'existing',
   'comfy_kitchen_int8',
-  'sla_sm75_qk_int8_pv_fp16',
-  'sla_sm75_all_int8',
-  'sol_sm75_all_int8',
-  'sol_sm75_all_int8_local',
-  'vsa_sm75',
-  'hybrid_sm75_ck_sla_all_int8',
-  'hybrid_sm75_ck_sol_all_int8',
-  'hybrid_sm75_ck_vsa',
-  'sla_sm80+_qk_int8_pv_bf16',
-  'sla_sm80+_all_int8',
-  'sol_sm80+_bf16_official',
-  'sol_sm80+_all_int8',
-  'vsa_sm80+',
-  'hybrid_sm80+_ck_sla_all_int8',
-  'hybrid_sm80+_ck_sol_all_int8',
-  'hybrid_sm80+_ck_sla_qk_int8_pv_bf16',
-  'hybrid_sm80+_ck_sol_bf16_official',
-  'hybrid_sm80+_ck_vsa'
+  'sol',
+  'sol_sm75_all_int8'
 ]
+
+/** 把候选表（可能来自旧模板的 object_info）收窄到 h3svc 支持的那几个。 */
+export function supportedAttentionBackends(list: string[]): string[] {
+  return list.filter((v) => STAR7_ATTENTION_BACKENDS.includes(v))
+}
 
 /**
  * 把模板值写回 API 工作流（深拷贝，不改原对象）。

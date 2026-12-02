@@ -37,20 +37,6 @@ const seriesId = useViewRouteId()
 const view = ref<SeriesPane>(seriesPaneOf(seriesId.value))
 watch(view, (v) => rememberSeriesPane(seriesId.value, v))
 
-/**
- * 集级模板选择。
- * 空值 = 跟随控制台当前模板（多数情况下就是这个）；选具体模板 = 把这集钉在
- * 某套参数上，之后在控制台改别的模板不会影响它。
- */
-const templateOptions = computed(() => [
-  { label: '默认（跟随控制台）', value: '' },
-  ...workflow.templates.map((t) => ({ label: t.name, value: t.id }))
-])
-
-function onPickTemplate(episodeId: ID, value: string | number | null) {
-  void series.setEpisodeTemplate(episodeId, String(value ?? '') as ID | '')
-}
-
 async function boot() {
   await storage.init()
   backendReady.value = storage.ready
@@ -238,13 +224,6 @@ const typeCounts = computed(() =>
                     size="small"
                     :value="ep.name"
                     @update:value="(v: string) => series.renameEpisode(ep.id, v)"
-                  />
-                  <n-select
-                    size="small"
-                    title="这一集使用哪套工作流模板"
-                    :value="ep.workflowTemplateId ?? ''"
-                    :options="templateOptions"
-                    @update:value="(v: string | number | null) => onPickTemplate(ep.id, v)"
                   />
                   <n-button size="small" type="primary" ghost @click="openEpisode(ep.id)">打开</n-button>
                   <div class="ep-ops">

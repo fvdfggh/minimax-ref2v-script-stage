@@ -127,6 +127,18 @@ class ClipsIdempotenceTest(unittest.TestCase):
             {"base": BASE, "job": "h3-1", "filename": "seg_0001.mp4"},
         )
 
+    def test_export_origin_downloads_from_exports_dir(self) -> None:
+        # 导出片写在 output/<job>/exports/ 下，文件名带 uuid，/files/ 根本取不到
+        res = self._archive([{
+            "key": "seg01", "label": "seg01", "kind": "segment",
+            "jobId": "job-1", "h3JobId": "h3-1", "base": BASE,
+            "filename": "segment_export_seg_01_ab12cd.mp4", "origin": "export",
+        }])
+        self.assertEqual(len(res["saved"]), 1)
+        self.assertTrue(self.download_calls[0].endswith(
+            "/v1/generations/h3-1/exports/segment_export_seg_01_ab12cd.mp4"))
+        self.assertEqual(res["items"][0]["source"]["origin"], "export")
+
     def test_same_source_again_is_a_no_op(self) -> None:
         first = self._archive([_source()])
         at = first["saved"][0]["at"]

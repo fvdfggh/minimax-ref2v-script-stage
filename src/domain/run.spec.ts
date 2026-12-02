@@ -7,6 +7,8 @@ import {
   directorNodeId,
   DIRECTOR_PROGRESS_EVENT,
   formatCardList,
+  migrateLegacyComfyBase,
+  normalizeRefImageSize,
   parseCardList,
   mergeProgress,
   parseDirectorProgress,
@@ -37,7 +39,7 @@ function baseApi(): ApiWorkflow {
         frame_rate: 24,
         width: 864,
         height: 480,
-        ref_max_size: 1024,
+        ref_image_size: 'match',
         total_frames: 124,
         timeline_data: '',
         run_model: '主模型 (model)',
@@ -138,6 +140,18 @@ describe('runConfigFromApi', () => {
     delete api['39']
     expect(runConfigFromApi(api).steps).toBe(defaultRunConfig().steps)
   })
+
+  it('图里的备用模型与手填切分带不进来：折回主模型 + auto', () => {
+    const api = baseApi()
+    const inputs = api['39'].inputs as Record<string, unknown>
+    inputs.run_model = '备用模型 1 (model_b)'
+    inputs.second_run_model = '备用模型 2 (model_c)'
+    inputs.pipeline_split = '24,26'
+    const cfg = runConfigFromApi(api)
+    expect(cfg.runModel).toBe('主模型 (model)')
+    expect(cfg.secondRunModel).toBe('主模型 (model)')
+    expect(cfg.split).toBe('auto')
+  })
 })
 
 describe('applyRunConfigToApi', () => {
@@ -153,6 +167,18 @@ describe('applyRunConfigToApi', () => {
     expect(inputs.pipeline_cards).toBe('0,1')
     expect(res.applied).toBeGreaterThan(10)
     expect(res.skipped).toEqual([])
+  })
+
+  it('配置里存着备用模型 / 手填切分，写进图时也只发主模型 + auto', () => {
+    const cfg = defaultRunConfig()
+    cfg.runModel = '备用模型 1 (model_b)'
+    cfg.secondRunModel = '备用模型 2 (model_c)'
+    cfg.split = '24,26'
+    const res = applyRunConfigToApi(baseApi(), cfg, { episodeName: 'x1' })
+    const inputs = res.api['39'].inputs as Record<string, unknown>
+    expect(inputs.run_model).toBe('主模型 (model)')
+    expect(inputs.second_run_model).toBe('主模型 (model)')
+    expect(inputs.pipeline_split).toBe('auto')
   })
 
   it('二采采样器：默认写「跟随一采」，选了具体名字就写名字（节点新增的 widget）', () => {
@@ -319,16 +345,27 @@ describe('validateRunConfig', () => {
     expect(out.join()).not.toContain('放大节点')
   })
 
-  it('切分覆盖写错格式', () => {
+  it('切分覆盖只能是 auto（服务端不认手填块数）', () => {
     const cfg = defaultRunConfig()
     cfg.cards = '0,1'
-    cfg.split = 'abc'
+    cfg.split = '24,26'
     const out = validateRunConfig(cfg, {
       hasApi: true,
       hasDirector: true,
       hasUpscaleNode: true
     })
-    expect(out.join()).toContain('切分覆盖')
+    expect(out.join()).toContain('切分覆盖只支持 auto')
+  })
+
+  it('备用模型口发过去会被服务端拒绝，提交前就拦下', () => {
+    const cfg = defaultRunConfig()
+    cfg.runModel = '备用模型 1 (model_b)'
+    const out = validateRunConfig(cfg, {
+      hasApi: true,
+      hasDirector: true,
+      hasUpscaleNode: true
+    })
+    expect(out.join()).toContain('备用模型 1 (model_b)')
   })
 
   it('一切都对就不报错', () => {
@@ -338,6 +375,28 @@ describe('validateRunConfig', () => {
       hasUpscaleNode: true
     })
     expect(out).toEqual([])
+  })
+
+  it('一采二采换权重不再拦提交：服务内按段并行（两套权重各留一份）', () => {
+    const native = { hasApi: true, hasDirector: true, hasUpscaleNode: true, native: true }
+    const cfg = defaultRunConfig()
+    cfg.secondStage = 'pair'
+    cfg.extras = {
+      model: 'ref2va',
+      loras: [{ name: 'a.safetensors', strength: 0.6 }],
+      second_model: 'fl2va',
+      second_loras: [{ name: 'b.safetensors', strength: 1 }]
+    }
+    // 单卡与多卡都放行：每段在自己卡上一采→放大→二采，卡数只是并发度
+    for (const cards of ['关闭', '0,1']) {
+      cfg.cards = cards
+      expect(validateRunConfig(cfg, native)).toEqual([])
+    }
+
+    // 仅二采：只加载二采那一套，同样不拦
+    cfg.secondStage = 'direct'
+    cfg.extras = { model: 'ref2va', second_model: 'fl2va' }
+    expect(validateRunConfig(cfg, native)).toEqual([])
   })
 })
 
@@ -589,5 +648,28 @@ describe('resolveWorkflowNameWithBound', () => {
   it('没有绑定也没有钉死 → 回到常规规则', () => {
     const cfg = defaultRunConfig()
     expect(resolveWorkflowNameWithBound(cfg, '第 03 集 · 雨', '   ')).toBe('ep3')
+  })
+})
+
+describe('迁移老 ComfyUI 地址', () => {
+  it('本机 8188 换成 h3svc 默认口', () => {
+    expect(migrateLegacyComfyBase('http://127.0.0.1:8188')).toBe('http://127.0.0.1:8190')
+    expect(migrateLegacyComfyBase('http://localhost:8188/')).toBe('http://127.0.0.1:8190')
+    expect(migrateLegacyComfyBase('  HTTP://LocalHost:8188// ')).toBe('http://127.0.0.1:8190')
+  })
+
+  it('别的机器、别的端口一个字都不动', () => {
+    expect(migrateLegacyComfyBase('http://10.0.0.3:8188')).toBe('http://10.0.0.3:8188')
+    expect(migrateLegacyComfyBase('http://127.0.0.1:8190')).toBe('http://127.0.0.1:8190')
+    expect(migrateLegacyComfyBase('')).toBe('')
+  })
+})
+
+describe('normalizeRefImageSize', () => {
+  it('只留导演台的两档：数字最长边（含老的 1024）一律折回 match', () => {
+    expect(normalizeRefImageSize('max')).toBe('max')
+    expect(normalizeRefImageSize(' MAX ')).toBe('max')
+    expect(normalizeRefImageSize(1024)).toBe('match')
+    expect(normalizeRefImageSize(undefined)).toBe('match')
   })
 })

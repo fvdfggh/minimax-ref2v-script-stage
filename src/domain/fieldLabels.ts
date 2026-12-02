@@ -35,12 +35,12 @@ export const FIELD_META: Record<string, FieldMeta> = {
     hint: '这段讲什么，需以 [reference generation] 开头'
   },
   retention_analysis: {
-    name: '留人分析',
-    hint: '观众为什么要继续看下去'
+    name: '留存分析',
+    hint: '官方必填段：每个主体与参考图的保留关系（fully_preserved 等标记 + 具体保留的特征）'
   },
   detailed_description: {
     name: '详细画面描述',
-    hint: '逐拍的镜头、动作、光线与质感'
+    hint: '逐拍的构图、主体位置、动作、光线与运镜（官方 §5 必填；写空了模型会照抄参考图）'
   },
   overall_soundscape: {
     name: '整体声景',

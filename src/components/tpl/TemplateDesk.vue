@@ -60,6 +60,7 @@ import { useTemplateCastStore } from '@/stores/templateCast'
 import { useImageStore } from '@/stores/images'
 import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
 import { useProviderStore } from '@/stores/provider'
 import { useTemplatePromptEn } from '@/composables/useTemplatePromptEn'
 import {
@@ -84,7 +85,6 @@ const props = defineProps<{
   template: ShotTemplate
   /** 「谁来跑」由页面顶部运行栏统一提供；这里只读，不再各自挂下拉 */
   wfId?: string | null
-  cfgId?: string | null
 }>()
 const emit = defineEmits<{
   /** 复制出新版本后，父组件把试拍台切到那一条 */
@@ -814,17 +814,17 @@ async function generateFrame(): Promise<void> {
 /* ── ③ 视频 ───────────────────────────────────────────────────────── */
 
 /*
- * 「谁来跑」：工作流 + 运行配置都由页面顶部运行栏统一提供。
+ * 「谁来跑」：工作流 + 运行参数都由页面顶部运行栏统一提供。
  * 试拍台只读这两个值 —— 之前这里各挂一套下拉，和批次看板、交付页各存一份，
  * 现在收敛到一条顶部运行栏，三处看的是同一套。
  */
 const wf = computed(() => workflow.templates.find((w) => w.id === props.wfId) ?? null)
-const cfg = computed(() => run.configs.find((c) => c.id === props.cfgId) ?? null)
+/** 模板自带统一运行参数：模板就是唯一那一份配置 */
+const cfg = useEffectiveRun(() => null, () => props.wfId).config
 
 const videoBlockers = computed(() => {
   const out: string[] = []
   if (!wf.value) out.push('没有选工作流：运行台顶部先选一份（只用来给这一跑起名）')
-  if (!cfg.value) out.push('没有运行配置：运行台 → 配置里新建一套（地址 + 显卡）')
   /*
    * 交的是英文终稿。没译过就得现译，而现译要模型供应商 —— 缺它的时候
    * 按钮应该直接说清楚原因，而不是点下去再报「未配置模型供应商」。
@@ -1459,7 +1459,7 @@ async function judgeTrial(trial: TemplateTrial): Promise<void> {
             <n-button
               size="tiny"
               type="primary"
-              :title="cfg ? `提交到 ${cfg.baseUrl}` : '还没选运行配置'"
+              :title="`提交到 ${cfg.baseUrl}`"
               :disabled="videoBlockers.length > 0 || busy !== ''"
               :loading="busy === 'video'"
               @click="submitVideo"

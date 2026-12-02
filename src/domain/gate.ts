@@ -33,6 +33,7 @@
 import { beatIssueLabel } from './beats'
 import { fieldName } from './fieldLabels'
 import { materialsCoverage } from './materials'
+import { isScenePerfNA } from './perf'
 import { refProblemOf } from './refSheet'
 import { auditSubjectRefs, subjectGapMessage } from './subjectRefs'
 import type { RuleIssue } from './rules'
@@ -404,11 +405,14 @@ function localizeGate(input: GateInput): { errors: string[]; warns: string[] } {
 
   const pendingB = input.beats.filter(beatNeedsEn).length
   const pendingE = input.entities.filter(entityNeedsEn).length
-  if (pendingB + pendingE) {
+  const sceneZh = (input.settings?.scenePerf ?? '').trim()
+  const pendingS = sceneZh && !isScenePerfNA(sceneZh) && !(input.settings?.scenePerfEn ?? '').trim() ? 1 : 0
+  if (pendingB + pendingE + pendingS) {
     const parts: string[] = []
     if (pendingB) parts.push(`片段 ${pendingB} 条`)
     if (pendingE) parts.push(`主体 ${pendingE} 条`)
-    errors.push(`${pendingB + pendingE} 条词条还没有英文（${parts.join('、')}）`)
+    if (pendingS) parts.push('场景 1 条')
+    errors.push(`${pendingB + pendingE + pendingS} 条词条还没有英文（${parts.join('、')}）`)
   }
 
   return { errors, warns }

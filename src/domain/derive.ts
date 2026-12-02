@@ -3,7 +3,8 @@ import { paddedBeatFrames } from './frames'
 import { beatShotLine } from './seam'
 import { collectEntities, resolveSubjectId } from './beats'
 import { buildSubjectDefinitions, hasPicture, subjectTag, sxTag } from './registry'
-import { DEFAULT_LANG, entityName, langOf, retentionNote } from './lang'
+import { DEFAULT_LANG, entityCostumeDesc, entityName, entityTextDesc, isZh, langOf, retentionNote } from './lang'
+import { scenePerfText } from './perf'
 import type {
   Beat,
   Entity,
@@ -81,7 +82,12 @@ export function deriveSubjectDefinitions(beats: Beat[], ctx: DeriveContext): str
     if (b.kind !== 'dialogue') continue
     if (b.speakerId) speakers.add(b.speakerId)
   }
-  return buildSubjectDefinitions(entities, langOf(ctx.settings), speakers)
+  /*
+   * 全片场景总述：挂在场景主体的那一行上（没有场景出场就没有可挂的）。
+   * NA / 空 = 全片环境没有变化，不拼。
+   */
+  const lang = langOf(ctx.settings)
+  return buildSubjectDefinitions(entities, lang, speakers, scenePerfText(ctx.settings, lang))
 }
 
 /* ---------------------- retention_analysis ---------------------- */
@@ -89,6 +95,7 @@ export function deriveSubjectDefinitions(beats: Beat[], ctx: DeriveContext): str
 export function deriveRetentionAnalysis(beats: Beat[], ctx: DeriveContext): string {
   // 兜底 seeder 也要跟随工作语言，别用 DEFAULT_LANG 悄悄定住
   const seeder = ctx.seeder ?? makeSeeders(ctx.entityById, langOf(ctx.settings))
+  const lang = langOf(ctx.settings)
   const shotsOf = new Map<ID, number[]>()
 
   let shotNo = 0
@@ -113,13 +120,20 @@ export function deriveRetentionAnalysis(beats: Beat[], ctx: DeriveContext): stri
     }
   }
 
-  const lang = langOf(ctx.settings)
   const lines: string[] = []
   for (const [id, shots] of shotsOf) {
     const e = ctx.entityById.get(id)
     if (!e) continue
     const shotList = shots.map((n) => `[Shot ${n}]`).join(', ')
-    const note = retentionNote(lang, seeder.nameOf(id), hasPicture(e) ? e.pictureN : null)
+    const note = retentionNote(
+      lang,
+      seeder.nameOf(id),
+      // 官方要求标记后写具体特征 —— 直接取主体词条里的长相与穿着
+      [entityTextDesc(e, lang).trim().replace(/[.。]+$/, ''), entityCostumeDesc(e, lang).trim().replace(/[.。]+$/, '')]
+        .filter(Boolean)
+        .join(isZh(lang) ? '，' : ', '),
+      hasPicture(e) ? e.pictureN : null
+    )
     lines.push(`${subjectTag(e)} (appears in ${shotList}): ${note}`)
   }
   return lines.join('\n')
@@ -157,6 +171,8 @@ export const DERIVERS: Record<string, (beats: Beat[], ctx: DeriveContext) => str
  * ④ 本地化因此不需要、也不应该再逐段翻它（见 deriveFields 的 force 选项）。
  */
 export const SUBJECT_DEFINITIONS_KEY = 'subject_definitions'
+/** 与 subject_definitions 同性质：整段由主体词条 + 出场镜头算出，不归段落所有 */
+export const RETENTION_ANALYSIS_KEY = 'retention_analysis'
 
 export interface DeriveOptions {
   /**

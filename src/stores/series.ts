@@ -164,21 +164,6 @@ export const useSeriesStore = defineStore('series', () => {
     if (inEpisodes) Object.assign(inEpisodes, next)
   }
 
-  /**
-   * 给某一集绑定工作流模板（空 = 用控制台里的当前模板）。
-   *
-   * 存 id 而不是快照：模板改了参数，绑定的集跟着变；要冻结某一集的参数，
-   * 用户应该在控制台「复制」一份模板再绑定 —— 这样"改了谁"永远看得见。
-   */
-  async function setEpisodeTemplate(id: ID, templateId: ID | '') {
-    const e = episodes.value.find((x) => x.id === id)
-    if (!e) return
-    if (templateId) e.workflowTemplateId = templateId
-    else delete e.workflowTemplateId
-    e.updatedAt = now()
-    await saveOne(db.projects, { ...e })
-  }
-
   async function removeEpisode(id: ID) {
     const e = episodes.value.find((x) => x.id === id)
     const seriesId = e?.seriesId ?? currentId.value
@@ -731,7 +716,6 @@ export const useSeriesStore = defineStore('series', () => {
     createEpisode,
     renameSeries,
     renameEpisode,
-    setEpisodeTemplate,
     removeEpisode,
     removeSeries,
     moveEpisode,

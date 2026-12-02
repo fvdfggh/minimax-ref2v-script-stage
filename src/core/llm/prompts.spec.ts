@@ -284,13 +284,58 @@ describe('阶段一：拆细 + 台词拍不带动作', () => {
 })
 
 describe('阶段二：分批填充', () => {
-  it('★ 台词拍的 visualDesc 不许写动作（否则就成了"一边动一边说"）', () => {
+  it('★ 台词拍的四块按说话这一瞬间写，不许写动作（否则就成了"一边动一边说"）', () => {
     const [system] = buildStage2Messages(BEATS, ENTITIES)
-    expect(system.content).toContain('visualDesc 只写**说话这一瞬间**')
+    expect(system.content).toContain('dialogue 类型的 Beat，四块按**说话这一瞬间**写')
+    expect(system.content).toContain('说话人：action 只写手停在哪、此刻保持的姿态')
     expect(system.content).toContain('那些动作在这一拍之前的镜头里已经做完了')
-    expect(system.content).toContain('也不要把听者的反应写进台词拍')
+    expect(system.content).toContain('听者的动作属于它自己的 reaction Beat')
     // 非台词拍照常写动作，别一刀切
     expect(system.content).toContain('非台词 Beat 不受此限')
+  })
+
+  it('★ visualDesc 不复述主体的长相与服装（主体定义里已经写过）', () => {
+    const [system] = buildStage2Messages(BEATS, ENTITIES)
+    expect(system.content).toContain('不要复述主体的外貌、体型、服装')
+    expect(system.content).toContain('同一张脸反复描述')
+    // 旧的"描述保留参考图中的哪些特征"正是在让模型复写外观
+    expect(system.content).not.toContain('描述保留参考图中的哪些特征')
+  })
+
+  it('★ 画面描述按角色拆成 动作 / 表情 / 视线 / 位移 四块：位移写位置，动作写动作', () => {
+    const [system] = buildStage2Messages(BEATS, ENTITIES)
+    expect(system.content).toContain('每个角色四块：action（动作）/ expression（表情）/ gaze（视线）/ displacement（位移）')
+    expect(system.content).toContain('key 是这一拍画面里的角色名')
+    expect(system.content).toContain('沿用上一拍结束时的位置')
+    expect(system.content).toContain('不要用「站着」「坐着」这类泛词兜底')
+    expect(system.content).toContain('整句都归 displacement')
+    expect(system.content).toContain('「推门进来」就是 displacement')
+    // 四块只写角色本人；环境（雨 / 地面 / 背景）归场景总述
+    expect(system.content).toContain('四块只写**这个角色本人')
+    expect(system.content).toContain('一律属于场景总述')
+    // 角色状态在主体定义里已经写好，这里根本不写
+    expect(system.content).toContain('在主体定义里已经写好，这里**根本不写**')
+    expect(system.content).toContain('任何角色的 displacement 都不许留空')
+    expect(system.content).not.toContain('与场景 / 道具的关系')
+  })
+
+  it('★ 输出的 JSON 里按角色带 perf 四块，纯场景镜另带 visualDesc，不再有整拍 visualXxx', () => {
+    const [system] = buildStage2Messages(BEATS, ENTITIES)
+    expect(system.content).toContain('"perf"')
+    expect(system.content).toContain('"action"')
+    expect(system.content).toContain('"expression"')
+    expect(system.content).toContain('"gaze"')
+    expect(system.content).toContain('"displacement"')
+    expect(system.content).not.toContain('"visualAction"')
+    // visualDesc 只留给纯场景镜；有角色的片段不许输出
+    expect(system.content).toContain('"visualDesc"')
+    expect(system.content).toContain('纯场景镜专用')
+  })
+
+  it('纯场景镜给空 perf 对象，画面写进 visualDesc', () => {
+    const [system] = buildStage2Messages(BEATS, ENTITIES)
+    expect(system.content).toContain('perf 给空对象 {}')
+    expect(system.content).toContain('改用 visualDesc 写**这一拍画面本身**')
   })
 
   it('★ direction 默认固定机位的切镜，只有剧情需要才写运镜', () => {
@@ -307,13 +352,20 @@ describe('阶段二：分批填充', () => {
     const [system, user] = buildStage2Messages(BEATS, ENTITIES, {
       batch: { index: 2, total: 5 },
       contextDetails: [
-        { id: 'x', entities: ['e1'], focus: 'e1', direction: '中景，缓慢推近', visualDesc: '火光在脸上跳动' }
+        {
+          id: 'x',
+          entities: ['e1'],
+          focus: '楚辞',
+          direction: '中景，缓慢推近',
+          perf: { 楚辞: { action: '抬眼', gaze: '看向洞口', displacement: '站着' } }
+        }
       ]
     })
     expect(system.content).toContain('第 2 / 5 批')
     expect(system.content).toContain('本批只输出下面列出的 Beat id')
     expect(user.content).toContain('上一批已填好的细节')
     expect(user.content).toContain('中景，缓慢推近')
+    expect(user.content).toContain('楚辞站着，抬眼，看向洞口')
     expect(user.content).toContain('第 2 / 5 批，共 3 个')
   });
 

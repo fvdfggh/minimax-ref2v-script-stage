@@ -163,6 +163,24 @@ def _str(data: dict[str, Any], key: str, default: str = "") -> str:
     return v if isinstance(v, str) and v else default
 
 
+def _int_list(data: dict[str, Any], *keys: str) -> list[int] | None:
+    """取一组段号；键在但为空也算「报了」（空集 = 眼下没有段在采样）。"""
+    for key in keys:
+        if key not in data:
+            continue
+        raw = data.get(key)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        out: list[int] = []
+        for item in raw:
+            try:
+                out.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        return sorted(set(out))
+    return None
+
+
 def _iso_ms(value: Any) -> int:
     """h3svc 的 ISO-8601 时间 → 毫秒；解析不了返回 0。"""
     if not isinstance(value, str) or not value.strip():
@@ -193,6 +211,9 @@ def empty_progress() -> dict[str, Any]:
         "segmentTotal": 0,
         "segmentsDone": 0,
         "remainingSegments": 0,
+        # 眼下真正占着卡在采样的段号。多卡波前时是三个段同时在跑，
+        # 「第几段」这个单值说不清，界面要按这个集合显示并行。
+        "activeSegments": [],
         "step": 0,
         "stepTotal": 0,
         "timelineSegment": "",
@@ -694,10 +715,19 @@ class RunWatcher:
             p["phaseLabel"] = PHASE_LABELS.get(phase, PHASE_LABELS.get(raw_stage, phase))
 
         p["stagePercent"] = _first_num(snap, ("stage_percent", "stagePercent"), p["stagePercent"])
-        p["segment"] = max(
-            float(p.get("segment") or 0),
-            _first_num(snap, ("segment",), 0),
-        )
+        # 「第几段」是**这条上报**说的段，不是「现在是第几段」。多卡波前时三段
+        # 同时采样，六条上报各带自己的段号；以前取 max 想让数字只前进，结果
+        # 采样前的编码阶段第 6 段先报了一次，就把它钉死在 6/6 上再也回不来。
+        # 现在照抄当前上报，并行宽度交给 activeSegments 表达。
+        active = _int_list(snap, "active_segments", "activeSegments")
+        seg = _first_num(snap, ("segment",), 0)
+        if active is not None:
+            p["activeSegments"] = active
+            # 只有一段在跑时它就是「第几段」；几段并行或没有段在跑时留空，
+            # 免得随手挑一个段号去冒充「当前段」
+            p["segment"] = float(active[0]) if len(active) == 1 else 0
+        elif seg:
+            p["segment"] = seg
         p["segmentTotal"] = _first_num(
             snap, ("segment_total", "segmentTotal"), float(p.get("segmentTotal") or 0))
         p["segmentsDone"] = max(
@@ -733,7 +763,11 @@ class RunWatcher:
         parts: list[str] = []
         seg = int(float(p.get("segment") or 0))
         total = int(float(p.get("segmentTotal") or 0))
-        if seg:
+        active = [int(v) for v in (p.get("activeSegments") or []) if int(v) > 0]
+        if len(active) > 1:
+            # 多卡波前：三段同时在采样，报一个「第几段」是假话
+            parts.append(f"{len(active)} 段并行（第 {'/'.join(str(v) for v in active)} 段）")
+        elif seg:
             parts.append(f"第 {seg}/{total or '?'} 段")
         step = int(float(p.get("step") or 0))
         step_total = int(float(p.get("stepTotal") or 0))
@@ -784,6 +818,9 @@ class RunWatcher:
             prog["stagePercent"] = 100
             prog["segmentsDone"] = prog.get("segmentTotal") or prog.get("segmentsDone") or 0
             prog["remainingSegments"] = 0
+            # 跑完了就没有「眼下在采样的段」，留着会显示成还在一段上
+            prog["activeSegments"] = []
+            prog["segment"] = 0
             prog["updatedAt"] = now_ms()
         started = job.get("startedAt")
         if started and int(job["endedAt"]) > int(started):

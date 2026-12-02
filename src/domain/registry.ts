@@ -178,18 +178,23 @@ export function hasPicture(entity: Entity): boolean {
  * 哪怕这段一句台词都没有（284 段镜头模板踩过：每段 2 处 speaking with、
  * 0 句 says，生成出来全员说话）。所以音色只在真有台词时才挂上去；
  * 不传 `speaks` 时退回按 kind 判断（历史行为，给不关心段落的调用方）。
+ *
+ * `extra` 是额外拼进这一行的一段话：全片场景总述只在场景实体的那一行出现。
+ * 一律并进同一条定义行 —— 六段式提示词里没有"场景总述"这一节，也不该多出来。
  */
 export function buildSubjectDefinition(
   entity: Entity,
   lang: Lang = DEFAULT_LANG,
-  speaks?: boolean
+  speaks?: boolean,
+  extra?: string
 ): string {
   // 中文描述可能以。结尾，一并去掉，避免出现 "。" 后再接锚点
   const look = entityTextDesc(entity, lang).trim().replace(/[.。]?$/, '')
   const wear = entityCostumeDesc(entity, lang).trim().replace(/[.。]?$/, '')
   // 有参考图：穿着已经在图里（拼接图左边认脸、右边定衣服），文字只补长相，
   // 再说一遍衣服会和图里的实际穿着抢权重。无图：文字是唯一依据，两段都要带上。
-  const visual = hasPicture(entity) || !wear ? look : [look, wear].filter(Boolean).join(', ')
+  const base = hasPicture(entity) || !wear ? look : [look, wear].filter(Boolean).join(', ')
+  const visual = [base, (extra ?? '').trim()].filter(Boolean).join(', ')
   const name = entityName(entity, lang)
   const subj = `<Subject ${entity.subjectN ?? '?'}>`
   const speaking = speaks ?? entity.kind === 'speaking'
@@ -215,17 +220,30 @@ export function buildSubjectDefinition(
  *
  * `speakerIds` 是本段真正有台词的人：只有他们写 speaking with / (Sx)。
  * 不传就是"每个人都按自己的 kind 算"（历史行为）。
+ *
+ * `sceneNote` 是全片场景总述：只挂在场景主体那一行上，不额外开一行 ——
+ * 提示词 checklist 要求 subject_definitions 一行一个 <Subject N>，
+ * 多出一行不是主体的内容会破坏这条结构。
  */
 export function buildSubjectDefinitions(
   entitiesInSegment: Entity[],
   lang: Lang = DEFAULT_LANG,
-  speakerIds?: Iterable<ID> | null
+  speakerIds?: Iterable<ID> | null,
+  sceneNote?: string | null
 ): string {
   const speakers = speakerIds ? new Set(speakerIds) : null
+  const note = (sceneNote ?? '').trim()
   return [...entitiesInSegment]
     .filter((e) => !isVoiceOnly(e))
     .sort((a, b) => (a.subjectN ?? 999) - (b.subjectN ?? 999))
-    .map((e) => buildSubjectDefinition(e, lang, speakers ? speakers.has(e.id) : undefined))
+    .map((e) =>
+      buildSubjectDefinition(
+        e,
+        lang,
+        speakers ? speakers.has(e.id) : undefined,
+        note && isSceneEntity(e) ? note : undefined
+      )
+    )
     .join('\n')
 }
 

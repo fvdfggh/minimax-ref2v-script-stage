@@ -122,17 +122,32 @@ export function blackText(lang: Lang): string {
   return isZh(lang) ? '最后一帧为黑屏。' : 'The final frame is black.'
 }
 
-/** retention_analysis 的说明尾句 */
-export function retentionNote(lang: Lang, name: string, pictureN: number | null): string {
-  if (pictureN != null) {
-    return isZh(lang)
-      ? `fully_preserved - ${name} 的特征取自 <Picture ${pictureN}>.`
-      : `fully_preserved - ${name} features are retained from <Picture ${pictureN}>.`
+/**
+ * retention_analysis 的说明部分。
+ *
+ * 官方语法（ref-en §4）要求标记后写**被保留的具体特征**：
+ *   `<Subject 1> (appears in [Shot 1]): fully_preserved - the blonde woman's
+ *   identity, long hair, and light-pink shirt are retained.`
+ * 以前这里只写「特征取自 <Picture N>」—— 只交代了来源、没交代保留了什么，
+ * 模型拿不到可执行的外观描述。`attrs` 是主体词条里现成的那串长相与穿着。
+ */
+export function retentionNote(
+  lang: Lang,
+  name: string,
+  attrs: string,
+  pictureN: number | null
+): string {
+  const a = attrs.trim()
+  if (isZh(lang)) {
+    if (a) return `fully_preserved - ${name} 的外观与服装完整保留：${a}。`
+    if (pictureN != null) return `fully_preserved - ${name} 的身份与外观以 <Picture ${pictureN}> 为准。`
+    return `fully_preserved - ${name} 与上方定义一致。`
   }
-  return isZh(lang)
-    ? 'retained as described in subject_definitions.（按文本描述保留）'
-    : 'retained as described in subject_definitions.'
+  if (a) return `fully_preserved - ${name}'s appearance and outfit are retained: ${a}.`
+  if (pictureN != null) return `fully_preserved - ${name}'s identity and appearance follow <Picture ${pictureN}>.`
+  return `fully_preserved - ${name} matches the definition above.`
 }
+
 
 /* ------------------------------------------------------------------ *
  * 语言体检：本地化进度与交付门禁共用

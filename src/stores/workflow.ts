@@ -29,7 +29,19 @@ import type { ApiWorkflow, NodeSpec, ParamValue, TemplateConfig, WorkflowTemplat
 
 const KV_TEMPLATES = 'workflowTemplates'
 const KV_ACTIVE = 'workflowTemplateActive'
-const KV_EPISODE_BIND = 'workflowTemplateByEpisode'
+/** 每集基于全局模板的本地改动（不点保存就只留在这里，模板本体不动） */
+const KV_DRAFTS = 'workflowTemplateDrafts'
+
+/**
+ * 某一集相对全局模板的本地改动。
+ *
+ * 只存被改过的键，读取时叠在全局模板上；保存模板时再整份写回。
+ * 一份草稿 = 一个集的"各集各的"。
+ */
+interface EpisodeDraft {
+  values?: Record<string, ParamValue>
+  config?: TemplateConfig
+}
 
 function defaultUpscaleValues(): Record<string, ParamValue> {
   const out: Record<string, ParamValue> = {}
@@ -54,7 +66,8 @@ function flattenUpscale(
 export const useWorkflowStore = defineStore('workflow', () => {
   const templates = ref<WorkflowTemplate[]>([])
   const activeId = ref<string | null>(null)
-  const episodeBind = ref<Record<string, string>>({})
+  /** 每集草稿：key 是集 id */
+  const drafts = ref<Record<string, EpisodeDraft>>({})
   const loaded = ref(false)
   const saving = ref(false)
 
@@ -140,11 +153,11 @@ export const useWorkflowStore = defineStore('workflow', () => {
   async function load() {
     if (loaded.value) return
     templates.value = await kvGet<WorkflowTemplate[]>(KV_TEMPLATES, [])
+    drafts.value = await kvGet<Record<string, EpisodeDraft>>(KV_DRAFTS, {})
     const act = await kvGet<string | null>(KV_ACTIVE, null)
     activeId.value = act && templates.value.some((t) => t.id === act)
       ? act
       : (templates.value[0]?.id ?? null)
-    episodeBind.value = await kvGet<Record<string, string>>(KV_EPISODE_BIND, {})
 
     if (!templates.value.length) {
       const t = makeTemplate('默认模板')
@@ -182,7 +195,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
     try {
       await kvSet(KV_TEMPLATES, templates.value)
       await kvSet(KV_ACTIVE, activeId.value)
-      await kvSet(KV_EPISODE_BIND, episodeBind.value)
+      await kvSet(KV_DRAFTS, drafts.value)
     } finally {
       saving.value = false
     }
@@ -205,10 +218,19 @@ export const useWorkflowStore = defineStore('workflow', () => {
     void flush()
   }
 
-  function create(name: string): WorkflowTemplate {
+  /**
+   * 新建一份模板。
+   *
+   * `api` 给了就沿用这份工作流、参数回到该工作流的默认值；不给就是空白模板
+   * （只能编辑二采放大参数）。复制一份完整的另走 `duplicate`。
+   */
+  function create(name: string, api: ApiWorkflow | null = null): WorkflowTemplate {
     // 同名模板在左栏里完全无法区分（曾经一口气堆过 6 个「H3 一采（自动导入）」），
     // 所以新建/复制一律先过一遍去重，用户想改再自己改名。
-    const t = makeTemplate(uniqueName(name || '未命名模板', templates.value.map((x) => x.name)))
+    const t = makeTemplate(
+      uniqueName(name || '未命名模板', templates.value.map((x) => x.name)),
+      api ? deepClone(api) : null
+    )
     templates.value = [...templates.value, t]
     activeId.value = t.id
     void flush()
@@ -261,9 +283,6 @@ export const useWorkflowStore = defineStore('workflow', () => {
 
   function remove(id: string) {
     templates.value = templates.value.filter((t) => t.id !== id)
-    for (const [ep, tid] of Object.entries(episodeBind.value)) {
-      if (tid === id) delete episodeBind.value[ep]
-    }
     if (activeId.value === id) activeId.value = templates.value[0]?.id ?? null
     void flush()
   }
@@ -296,6 +315,142 @@ export const useWorkflowStore = defineStore('workflow', () => {
     return plan.size
   }
 
+  /* ---------------------------- 每集草稿 ---------------------------- */
+
+  /**
+   * 单级模型的核心：全局模板是唯一真相，每集在它上面改。
+   *
+   * 改动先进这一集的草稿（values / config），**不点保存模板就一直只在本集**；
+   * 保存模板才把整份写回全局模板。这样既有"一个全局模板"，又满足"各集用各集的"。
+   */
+
+  /** 主模板：显式 id 优先，否则当前激活的那一份 */
+  function masterOf(templateId?: string | null): WorkflowTemplate | null {
+    if (templateId) return templates.value.find((t) => t.id === templateId) ?? null
+    return active.value
+  }
+
+  /**
+   * 这一集实际生效的模板：全局模板 + 本地草稿叠加。
+   * 没有草稿时直接返回全局模板（只读；写入一律走 setValue / patchConfig）。
+   */
+  function effectiveFor(
+    episodeId?: string | null,
+    templateId?: string | null
+  ): WorkflowTemplate | null {
+    const master = masterOf(templateId)
+    if (!master) return null
+    const d = episodeId ? drafts.value[episodeId] : null
+    if (!d) return master
+    return {
+      ...master,
+      values: d.values ? { ...master.values, ...d.values } : master.values,
+      config: d.config ? { ...(master.config ?? {}), ...d.config } : master.config
+    }
+  }
+
+  function ensureDraft(episodeId: string): EpisodeDraft {
+    let d = drafts.value[episodeId]
+    if (!d) {
+      d = {}
+      drafts.value = { ...drafts.value, [episodeId]: d }
+    }
+    return d
+  }
+
+  /** 写一个节点参数：有集进草稿，没集直接写全局模板 */
+  function setValue(
+    episodeId: string | null | undefined,
+    nodeKey: string,
+    param: string,
+    value: ParamValue
+  ) {
+    if (!episodeId) {
+      if (activeId.value) setParamOn(activeId.value, nodeKey, param, value)
+      return
+    }
+    const d = ensureDraft(episodeId)
+    d.values = { ...(d.values ?? {}), [`${nodeKey}.${param}`]: value }
+    scheduleSave()
+  }
+
+  /** 改统一运行参数：有集进草稿，没集写全局模板 */
+  function patchConfig(
+    episodeId: string | null | undefined,
+    changes: TemplateConfig,
+    templateId?: string | null
+  ) {
+    if (!Object.keys(changes).length) return
+    if (!episodeId) {
+      const t = masterOf(templateId)
+      if (!t) return
+      t.config = { ...(t.config ?? {}), ...changes }
+      t.updatedAt = now()
+      scheduleSave()
+      return
+    }
+    const d = ensureDraft(episodeId)
+    d.config = { ...(d.config ?? {}), ...changes }
+    scheduleSave()
+  }
+
+  /** 恢复某节点到默认值：同样按集落到草稿 */
+  function resetNodeOn(episodeId: string | null | undefined, nodeKey: string) {
+    const node = nodes.value.find((n) => n.key === nodeKey)
+    if (!node) return
+    const values: Record<string, ParamValue> = {}
+    for (const spec of node.params) values[spec.key] = spec.default
+    if (!episodeId) {
+      const t = active.value
+      if (!t) return
+      for (const [k, v] of Object.entries(values)) t.values[`${nodeKey}.${k}`] = v
+      t.updatedAt = now()
+      void flush()
+      return
+    }
+    const d = ensureDraft(episodeId)
+    const next = { ...(d.values ?? {}) }
+    for (const [k, v] of Object.entries(values)) next[`${nodeKey}.${k}`] = v
+    d.values = next
+    scheduleSave()
+  }
+
+  function hasDraft(episodeId: string): boolean {
+    const d = drafts.value[episodeId]
+    if (!d) return false
+    return !!(
+      (d.values && Object.keys(d.values).length) ||
+      (d.config && Object.keys(d.config).length)
+    )
+  }
+
+  /** 丢弃某集的本地改动，重新跟随全局模板 */
+  function resetDraft(episodeId: string) {
+    if (!drafts.value[episodeId]) return
+    const next = { ...drafts.value }
+    delete next[episodeId]
+    drafts.value = next
+    void flush()
+  }
+
+  /**
+   * 保存模板：把这一集当前生效的整份参数写回全局模板，然后清掉本地草稿。
+   * 没点这个之前，全局模板和别的集都不动。
+   */
+  function saveDraftToTemplate(episodeId: string, templateId?: string | null): boolean {
+    const t = masterOf(templateId)
+    const eff = effectiveFor(episodeId, templateId)
+    if (!t || !eff) return false
+    t.values = { ...eff.values }
+    t.config = { ...(eff.config ?? {}) }
+    t.updatedAt = now()
+    const next = { ...drafts.value }
+    delete next[episodeId]
+    drafts.value = next
+    void flush()
+    return true
+  }
+
   /* ------------------------------ 参数编辑 ------------------------------ */
 
   function setParam(nodeKey: string, param: string, value: ParamValue) {
@@ -306,9 +461,8 @@ export const useWorkflowStore = defineStore('workflow', () => {
   /**
    * 往**指定模板**写参数。
    *
-   * 交付页改模型 / LoRA / 加速时必须用这个：那一页认的是「这一集绑定的模板」，
-   * 不一定是当前选中的 active（`setParam` 会写到 active 上，改了另一个模板还
-   * 看不出来 —— 提交时却用的是绑定模板，等于白改）。
+   * 页面允许在弹窗里切换模板时用这个：目标模板不一定是当前 active
+   * （`setParam` 只会写到 active 上，选中的另一份模板会改了看不出来）。
    */
   function setParamOn(
     templateId: string,
@@ -400,20 +554,6 @@ export const useWorkflowStore = defineStore('workflow', () => {
     return applyTemplateToApi(api, t.values)
   }
 
-  /* ------------------------------ 集级绑定 ------------------------------ */
-
-  function bindEpisode(episodeId: string, templateId: string | null) {
-    if (!templateId) delete episodeBind.value[episodeId]
-    else episodeBind.value[episodeId] = templateId
-    void flush()
-  }
-
-  function templateForEpisode(episodeId: string): WorkflowTemplate | null {
-    const tid = episodeBind.value[episodeId]
-    if (!tid) return null
-    return templates.value.find((t) => t.id === tid) ?? null
-  }
-
   return {
     templates,
     activeId,
@@ -421,7 +561,6 @@ export const useWorkflowStore = defineStore('workflow', () => {
     nodes,
     upscaleValues,
     baseCanvas,
-    episodeBind,
     loaded,
     saving,
     load,
@@ -441,8 +580,15 @@ export const useWorkflowStore = defineStore('workflow', () => {
     importApi,
     exportTemplate,
     materialize,
-    bindEpisode,
-    templateForEpisode
+    // 每集草稿
+    masterOf,
+    effectiveFor,
+    hasDraft,
+    resetDraft,
+    saveDraftToTemplate,
+    setValue,
+    patchConfig,
+    resetNodeOn
   }
 })
 

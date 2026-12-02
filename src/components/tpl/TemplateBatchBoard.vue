@@ -31,12 +31,12 @@ import { useRunStore } from '@/stores/run'
 import { useWorkflowStore } from '@/stores/workflow'
 import { useTemplateBatch, type BatchStatus } from '@/composables/useTemplateBatch'
 import { useTemplatePromptEn } from '@/composables/useTemplatePromptEn'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
 
 const props = defineProps<{
   ids: string[]
   /** 「谁来跑」由页面顶部运行栏统一提供；这里只读 */
   wfId?: string | null
-  cfgId?: string | null
 }>()
 const emit = defineEmits<{
   /** 回库再加几条 */
@@ -136,9 +136,9 @@ const BATCH_LABEL: Record<BatchStatus, string> = {
 
 /* ── 提交通道 ─────────────────────────────────────────────────────── */
 
-/* 工作流 + 运行配置由页面顶部运行栏统一提供（这里只读，不再各挂一套） */
+/* 工作流 + 运行参数由页面顶部运行栏统一提供（这里只读，不再各挂一套） */
 const wf = computed(() => workflow.templates.find((w) => w.id === props.wfId) ?? null)
-const cfg = computed(() => run.configs.find((c) => c.id === props.cfgId) ?? null)
+const cfg = useEffectiveRun(() => null, () => props.wfId).config
 
 /* 直链打开这一屏（?r=）时，浮窗可能还没醒：自己读一次，不能让下拉空着等 */
 onMounted(() => {
@@ -149,7 +149,6 @@ onMounted(() => {
 const blockers = computed(() => {
   const out: string[] = []
   if (!wf.value?.api) out.push('没有可用的工作流')
-  if (!cfg.value) out.push('没有运行配置')
   if (!list.value.length) out.push('这一批是空的')
   return out
 })

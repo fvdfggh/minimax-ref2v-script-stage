@@ -49,7 +49,7 @@ describe('单点助手：一拍的镜头 / 画面', () => {
         beat: { ...beatInput.beat, kind: 'dialogue', dialogue: '你每次都这么说' }
       })
     )
-    expect(t).toContain('说话这一瞬间')
+    expect(t).toContain('台词拍例外')
     expect(t).toContain('不许写说话前的动作')
     expect(t).toContain('一拍只写一个动作')
   })
@@ -77,6 +77,44 @@ describe('单点助手：一拍的镜头 / 画面', () => {
     expect(t).toContain('林晚（<Picture 2>）')
     expect(t).toContain('长相：短发，眼下有一颗痣')
     expect(t).toContain('服装：藏青针织衫')
+  })
+
+  it('★ 长相与服装只用来认人，画面四块里不许复述', () => {
+    const t = text(buildBeatWriteMessages(beatInput))
+    expect(t).toContain('不要把长相、体型、服装写进四块')
+    expect(t).toContain('外观在主体定义里已经写过一遍')
+    expect(t).toContain('长相 / 服装只用来认人')
+  })
+
+  it('★ 画面描述拆成动作 / 表情 / 视线 / 位移四块：位移写位置，动作写动作', () => {
+    const t = text(buildBeatWriteMessages(beatInput))
+    expect(t).toContain('动作：不改变位置的身体或手上动作')
+    expect(t).toContain('表情：脸上的表情')
+    expect(t).toContain('视线：看向哪里')
+    expect(t).toContain('位移：人物与空间的关系')
+    // 位移没有变化时承接上一拍的位置，不许用泛词固定
+    expect(t).toContain('照写上一拍结束时的位置')
+    expect(t).toContain('不要用「站着」「坐着」这类泛词兜底')
+    expect(t).toContain('位移这一行永远不许留空')
+    // 进出 / 走动整句归位移，不许拆成动作 + 位移各写一半
+    expect(t).toContain('整句都归「位移」')
+    expect(t).toContain('「推门进来」就是位移')
+    // 四块只写角色本人，雨 / 地面 / 背景属于场景总述
+    expect(t).toContain('四块只写**这个角色本人')
+    expect(t).toContain('那些属于场景总述')
+    expect(t).toContain('雨水顺着帽檐往下滴，脚边积成一小片')
+    // 角色状态在主体定义里已经写好，四块里不定义
+    expect(t).toContain('在主体定义里已经写好')
+    expect(t).toContain('别再定义一遍')
+    // 第④样已经换成「位移」，旧的「与场景的关系」不许再回来
+    expect(t).not.toContain('与场景 / 道具的关系')
+  })
+
+  it('★ 输出格式是四行固定标签，不是一段话', () => {
+    const t = text(buildBeatWriteMessages(beatInput))
+    expect(t).toContain('四行')
+    expect(t).toContain('「动作：」「表情：」「视线：」「位移：」')
+    expect(t).toContain('请直接输出这四行')
   })
 })
 

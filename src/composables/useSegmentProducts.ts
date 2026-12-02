@@ -31,6 +31,14 @@ import { useBusyStore } from '@/stores/busy'
 import { FULL_CLIP_KEY, clipKeyOf, useClipsStore } from '@/stores/clips'
 import { useLocalStore } from '@/stores/local'
 import { useSchemaStore } from '@/stores/schema'
+import { useServiceModelsStore } from '@/stores/serviceModels'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
+import {
+  NO_LORA_VALUE,
+  nativeModelRows,
+  patchNativeModelKnob,
+  type ModelConfigRow
+} from '@/domain/modelConfig'
 import { packSegmentOf } from '@/domain/packInput'
 import {
   buildDirectorPack,
@@ -40,10 +48,10 @@ import {
 } from '@/domain/pack'
 import {
   CARD_OFF,
-  RUN_MODEL_CHOICES,
   SAMPLERS,
   SCHEDULERS,
   directorNodeId,
+  formatCardList,
   parseCardList,
   resolveWorkflowName,
   secondStageOf,
@@ -53,8 +61,7 @@ import {
 import {
   SECOND_SAMPLER_FOLLOW,
   SECOND_STAGE_OPTIONS,
-  secondTargetSize,
-  wiredSigmasText
+  secondTargetSize
 } from '@/domain/secondPass'
 import { kvGet, kvSet } from '@/db'
 import { deepClone } from '@/core/plain'
@@ -62,7 +69,10 @@ import {
   STAR7_ATTENTION_BACKENDS,
   groupNodesByBranch,
   modelBranchesOf,
+  modelExtrasOf,
+  passModelKnobsOf,
   parseApiWorkflow,
+  supportedAttentionBackends,
   type ModelBranch,
   type NodeSpec,
   type ParamValue,
@@ -188,6 +198,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
   const cacheBind = useCacheBindStore()
   const local = useLocalStore()
   const schema = useSchemaStore()
+  const service = useServiceModelsStore()
   const busy = useBusyStore()
   const message = useMessage()
 
@@ -224,10 +235,10 @@ export function useSegmentProducts(active: Ref<boolean>) {
 
   const episodeId = computed(() => project.current?.id ?? '')
 
-  /** 该集绑定的运行配置（没绑就走当前选中的） */
-  const cfg = computed(
-    () => (episodeId.value ? run.configForEpisode(episodeId.value) : null) ?? run.active
-  )
+  /** 这一集的有效模板 + 完整运行参数（模板全局唯一，本集改动走草稿） */
+  const eff = useEffectiveRun(() => episodeId.value)
+  const template = eff.template
+  const cfg = eff.config
 
   /**
    * 该集绑定到的**远程缓存**。
@@ -262,12 +273,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
     const first = normalizeBaseUrl(baseUrl.value)
     const seen = new Set<string>()
     const out: string[] = []
-    // 服务清单 + 运行配置里的地址一起去重：清单是权威，配置里可能还有
-    // 没挂到清单上的老地址（用户手填过）
-    const candidates = [
-      ...run.servers.map((s) => s.baseUrl),
-      ...run.configs.map((c) => resolveConfigBase(c, run.servers))
-    ]
+    // 服务清单里的地址去重：清单是权威，换台机器也能从别的输出目录读回产物
+    const candidates = run.servers.map((s) => s.baseUrl)
     for (const raw of candidates) {
       const u = normalizeBaseUrl(raw || '')
       if (!u || u === first || seen.has(u)) continue
@@ -288,13 +295,6 @@ export function useSegmentProducts(active: Ref<boolean>) {
     return cfg.value ? resolveWorkflowName(cfg.value, project.current?.name ?? '') : ''
   })
 
-  const template = computed(
-    () =>
-      workflow.templateForEpisode(episodeId.value) ??
-      workflow.templates.find((t) => t.id === workflow.activeId) ??
-      null
-  )
-
   /* ------------------------------ 全局模板 ------------------------------ */
 
   /** 模板全局一份，跨集复用；下拉里列的就是这一份 */
@@ -304,23 +304,27 @@ export function useSegmentProducts(active: Ref<boolean>) {
   const boundTemplateId = computed(() => template.value?.id ?? null)
 
   /**
-   * 选模板：节点参数与统一运行参数一起生效，只绑定当前集。
-   * 早期模板没有 config 字段时只切节点参数，不去动这一集的运行参数。
+   * 选模板：切全局 active，并让当前集重新按新模板起步（清掉本集草稿）。
+   * 节点参数与统一运行参数一起生效。
    */
   function selectTemplate(id: string) {
     const t = workflow.templates.find((x) => x.id === id)
     if (!t) return
     workflow.select(id)
-    workflow.bindEpisode(episodeId.value, id)
-    run.applyTemplateConfig(episodeId.value, t.id, t.name, t.config)
+    if (episodeId.value) workflow.resetDraft(episodeId.value)
+  }
+
+  /** 把这一集当前的改动写回全局模板（保存模板） */
+  function saveCurrentTemplate(): boolean {
+    return eff.saveTemplate()
   }
 
   /**
-   * 另存为一份新模板：当前集的节点参数 + 统一运行参数一起打包。
+   * 另存为一份新模板：这一集当前生效的节点参数 + 统一运行参数一起打包。
    * 身份字段（id / name / 时间戳）不进模板 —— 模板自己就是身份。
    */
   function saveAsTemplate(name: string): string | null {
-    if (!episodeId.value || !cfg.value) return null
+    if (!cfg.value) return null
     const {
       id: _id,
       name: _name,
@@ -335,8 +339,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
       values: template.value?.values ?? {},
       config: rest as TemplateConfig
     })
-    workflow.bindEpisode(episodeId.value, t.id)
-    run.applyTemplateConfig(episodeId.value, t.id, t.name, t.config)
+    // 新模板就是这一集当前的样子：清掉草稿，别在本集上再叠一层旧覆盖
+    if (episodeId.value) workflow.resetDraft(episodeId.value)
     return t.id
   }
 
@@ -973,11 +977,11 @@ export function useSegmentProducts(active: Ref<boolean>) {
   const submitting = ref(false)
 
   /**
-   * 统一运行参数 = 运行配置里那一套。
+   * 统一运行参数 = 全局模板 + 这一集草稿叠加后的那一套。
    *
-   * 不设草稿、不搞"仅本次"：参数是这一集的属性，改了立刻写回运行配置。
-   * 于是"重跑这一段"、"批量跑 4 段"、"整片重出"用的必然是同一套数值 ——
-   * 否则同一集里各段参数飘来飘去，拼成整片时根本对不上。
+   * 改了就落在这一集的草稿里，点「保存模板」才写回全局；于是"重跑这一段"、
+   * "批量跑 4 段"、"整片重出"用的必然是同一套数值 —— 否则同一集里各段参数
+   * 飘来飘去，拼成整片时根本对不上。
    */
   const pipe = computed<PipelineParams>(() => pipelineParamsFromConfig(cfg.value))
   const pipeSummary = computed(() => pipelineSummary(pipe.value))
@@ -1034,16 +1038,15 @@ export function useSegmentProducts(active: Ref<boolean>) {
     selectionSummary(Math.max(outputs.rows.length, views.value.length), submitPicks.value)
   )
 
-  /** 面板上任何一处改动都落到运行配置（run.patch 内部会防抖持久化） */
+  /** 面板上任何一处改动都落到这一集的有效运行参数 */
   function setPipe(patch: Partial<PipelineParams>) {
-    const c = cfg.value
-    if (!c) {
-      message.warning('这一集还没绑定运行配置：先去「运行」建一个')
+    if (!cfg.value) {
+      message.warning('还没有模板：先在模板库导入或新建一份')
       return
     }
     const mapped = pipelineParamsPatch(patch)
     if (!Object.keys(mapped).length) return
-    run.patch(c.id, mapped)
+    eff.patchConfig(mapped)
   }
 
   /**
@@ -1056,27 +1059,37 @@ export function useSegmentProducts(active: Ref<boolean>) {
    * 可见数拿不到（ComfyUI 没连上 / 还没探）时，按当前已选的最高位兜底，至少
    * 让用户能看见自己选了什么，不至于一组空复选框。
    */
-  const cardList = computed(() => {
-    const visible = run.visibleCards ?? 0
-    const picked = parseCardList(pipe.value.cards)
-    const top = Math.max(visible, picked.length ? Math.max(...picked) + 1 : 0)
-    return Array.from({ length: top }, (_, i) => i)
-  })
+  /** 选卡的卡数只认这一集真正要提交的那台 h3svc（见 baseUrl 的优先级） */
+  const cardLive = computed(() => run.liveOf(baseUrl.value))
+  const cardCards = computed(() => cardLive.value.devices)
+  const cardCount = computed(() => cardCards.value.length)
   const cardPicked = computed(() => parseCardList(pipe.value.cards))
-  const cardsUnknown = computed(() => (run.visibleCards ?? 0) <= 0)
-  /**
-   * ComfyUI 此刻能看见几张卡（0 = 没读到）。
-   *
-   * 勾选框的候选比它多是有意的：配置里存的卡号不该因为 ComfyUI 少开几张就消失
-   * （那样用户看不见自己在用什么、也不知道该改哪里）。但**多出来的那些节点会直接
-   * 报错**，所以页面上要标出来，而不是让人提交时才被拦。
-   */
-  const visibleCardCount = computed(() => run.visibleCards ?? 0)
+  const cardsUnknown = computed(() => cardCount.value <= 0)
+  /** 历史勾选里超出现有副本范围的号：单独列出，不混进勾选框 */
+  const staleCards = computed(() =>
+    cardCount.value > 0 ? cardPicked.value.filter((c) => c >= cardCount.value) : []
+  )
+  const unexposedCards = computed(() => {
+    const exposed = new Set(cardCards.value.map((c) => c.index))
+    return cardLive.value.physical.filter((p) => !exposed.has(p.index))
+  })
+  /** 重启参数给**全部物理卡** —— 只列没被用上的那几张会把手上的卡也弄丢 */
+  const restartDevicesHint = computed(() => {
+    if (!unexposedCards.value.length) return ''
+    const all = cardLive.value.physical.length
+      ? cardLive.value.physical.map((p) => p.index)
+      : [...new Set(cardCards.value.map((c) => c.index))]
+    all.sort((a, b) => a - b)
+    return `--devices ${all.map((i) => `cuda:${i}`).join(',')}`
+  })
   function toggleCardPipe(card: number) {
     setPipe({ cards: toggleCard(pipe.value.cards, card) })
   }
   function clearCards() {
     setPipe({ cards: CARD_OFF })
+  }
+  function clearStaleCards() {
+    setPipe({ cards: formatCardList(cardPicked.value.filter((c) => c < cardCount.value)) })
   }
 
   /* -------------------- 画布：像素密度 ↔ 宽高 -------------------- */
@@ -1123,16 +1136,6 @@ export function useSegmentProducts(active: Ref<boolean>) {
   )
 
   /**
-   * 图上 `second_sigmas` 口实际接到的 sigmas 文本（只读）。
-   *
-   * 面板「sigmas 留空 = 用图上现有接线」时，步数只能从这条线上算 ——
-   * 写死 3 步会和图上接的 `ManualSigmas`（常常只有 2 条 = 1 步）对不上。
-   */
-  const secondSigmasWired = computed(() =>
-    wiredSigmasText(template.value?.api, nodeId.value, 'second_sigmas')
-  )
-
-  /**
    * 三个运行按钮：先把"跑哪一档"写进配置，再打开确认框。
    *
    * 为什么要分三个而不是一个开关：这三档在节点上是**三条不同的路径**
@@ -1145,7 +1148,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
   function runStage(stage: SecondStage) {
     const c = cfg.value
     if (!c) {
-      message.warning('这一集还没绑定运行配置：先去「运行」建一个')
+      message.warning('这一集还没有可用的运行参数：先在「运行」里配好模板参数')
       return
     }
     setPipe({ secondStage: stage })
@@ -1153,28 +1156,15 @@ export function useSegmentProducts(active: Ref<boolean>) {
   }
 
   /**
-   * 任务类型的候选：优先读绑定模板里导演节点上的真实枚举。
-   *
-   * 拿不到枚举时退化成"只有当前值"的一项 —— 绝不能让下拉变成空的，否则
-   * 用户点开发现没得选，还以为这一项坏了。
-   */
-  const taskTypeOptions = computed(() => {
-    const api = template.value?.api
-    const id = directorNodeId(api)
-    const raw = id ? api?.[id]?.inputs?.task_type : undefined
-    if (Array.isArray(raw) && raw.length) {
-      return raw.map((v) => ({ label: String(v), value: String(v) }))
-    }
-    const cur = pipe.value.taskType
-    return cur ? [{ label: cur, value: cur }] : []
-  })
-
-  /**
    * 枚举类旋钮的候选：模板上装了什么就是什么，**不再去问 ComfyUI 的
    * object_info**。常量表只是"模板里没写枚举"时的兜底。
    */
-  function comboOptions(fallback: readonly string[]): string[] {
-    return [...fallback]
+  /**
+   * 枚举类旋钮的候选：优先用**这一集那台 h3svc 报的集合**，服务没到货才用
+   * 本地常量兜底 —— 不同服务版本支持的采样器 / 调度器可能不一样。
+   */
+  function serviceOrLocal(fallback: readonly string[], fromService: string[]): string[] {
+    return fromService.length ? fromService : [...fallback]
   }
 
   /**
@@ -1183,22 +1173,23 @@ export function useSegmentProducts(active: Ref<boolean>) {
    * 节点侧是新加的 `second_sampler` widget：未接 `second_sigmas` 时"跟随一采"
    * 实际跟的是海螺二采默认的 euler，接了就是与一采同一个。
    */
+  const samplerOptions = computed(() =>
+    serviceOrLocal(SAMPLERS, service.samplersOf(baseUrl.value))
+  )
+  const schedulerOptions = computed(() =>
+    serviceOrLocal(SCHEDULERS, service.schedulersOf(baseUrl.value))
+  )
   const secondSamplerOptions = computed(() => [
     { label: SECOND_SAMPLER_FOLLOW, value: '' },
-    ...comboOptions(SAMPLERS)
+    ...samplerOptions.value
       .filter((v) => v && v !== SECOND_SAMPLER_FOLLOW)
       .map((v) => ({ label: v, value: v }))
   ])
 
-  const samplerOptions = computed(() => comboOptions(SAMPLERS))
-  const schedulerOptions = computed(() => comboOptions(SCHEDULERS))
-  const runModelOptions = computed(() => comboOptions(RUN_MODEL_CHOICES))
-  const secondRunModelOptions = computed(() => comboOptions(RUN_MODEL_CHOICES))
-
-  /* -------------------- 模型配置：主模型 / 模型 B / 模型 C -------------------- */
+  /* -------------------- 模型配置：一采 / 二采两个配置 -------------------- */
 
   /**
-   * 三条支路的参数键由导演节点的连线反查（见 `modelBranchesOf`）。
+   * 两条支路的参数键由导演节点的连线反查（见 `modelBranchesOf`）。
    *
    * 为什么不按 `MiniMaxH3FP16LoaderStar7#0/1/2` 写死：导出图里节点顺序和
    * 主/B/C 对不上（实测主=1、C=18、B=22），硬编码会把"模型 B"改到模型 C 上。
@@ -1214,54 +1205,116 @@ export function useSegmentProducts(active: Ref<boolean>) {
     return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
   }
 
+  /** 两个模型配置挂在导演节点的这两条模型口上：model = 一采，model_b = 二采 */
+  const PASS_MODEL_PORTS = ['model', 'model_b'] as const
+  const PASS_MODEL_LABELS: Record<string, string> = {
+    model: '一采模型配置',
+    model_b: '二采模型配置'
+  }
+
   /**
    * 面板的三行：模型文件 / LoRA / Star7 加速。
    *
-   * 改的是**这一集绑定的模板**的值（`submit` 用的就是它的 `values`），所以改完
-   * 立即生效，不需要再去工作流控制台。`present` 为假说明这一路图上没接，
-   * 控件直接禁用 —— 否则会被 `applyTemplateToApi` 记成 skipped，看着改了实际没跑。
+   * 模板接了模型口时（`present` 真）改的是**全局当前模板**的值，`submit`
+   * 用的就是它的 `values`，改完立即生效。`present` 为假说明这一路图上没接，
+   * 控件禁用 —— 否则会被 `applyTemplateToApi` 记成 skipped，看着改了实际没跑。
+   * 二采那一路没接线时，提交会用一采的配置（跟随）。
+   *
+   * 模板**没有**模型口（还没导入 API 基线）时退回 `nativeModelRows`：两行都
+   * 直接读写运行配置的 `extras`（model / second_model 等），候选仍来自服务，
+   * 不再依赖 ComfyUI 工作流。
    */
-  const modelRows = computed(() =>
-    modelBranches.value.map((b) => ({
-      ...b,
-      unet: templateValue(b.loaderKey, 'unet_name'),
-      lora: templateValue(b.loraKey, 'lora_name'),
-      accel: templateValue(b.chunkKey, 'attention_backend'),
-      present: !!b.loaderKey
-    }))
+  const modelRows = computed<ModelConfigRow[]>(() => {
+    const rows = modelBranches.value
+      .filter((b) => (PASS_MODEL_PORTS as readonly string[]).includes(b.port))
+      .map<ModelConfigRow>((b) => {
+        const lora = templateValue(b.loraKey, 'lora_name')
+        return {
+          ...b,
+          label: PASS_MODEL_LABELS[b.port] ?? b.label,
+          // 模型文件下拉直接列服务上的 unet 文件名；服务按文件名自己找 checkpoint，不分种类
+          unet: templateValue(b.loaderKey, 'unet_name'),
+          lora,
+          // 接了 LoRA 节点却没选文件名 = 不加 LoRA（ComfyUI 空名就是不合并）
+          loraExplicitEmpty: !!b.loraKey && !lora,
+          accel: templateValue(b.chunkKey, 'attention_backend'),
+          present: !!b.loaderKey,
+          canUnet: !!b.loaderKey,
+          canLora: !!b.loraKey,
+          canAccel: !!b.chunkKey,
+          native: false
+        }
+      })
+    if (rows.length) return rows
+    // 没有 ComfyUI 的模型口：直接在运行配置的 extras 上配，候选来自服务
+    return nativeModelRows(cfg.value?.extras)
+  })
+
+  /** 二采那一路有没有接线；没接线 = 二采跟随一采 */
+  const secondModelWired = computed(
+    () => modelRows.value.find((r) => r.port === 'model_b')?.present === true
   )
 
-  /** 当前「模型口」选的是哪条支路 —— 在表头上标出来，一眼知道这次跑谁 */
-  function modelPortOf(choice: string): string {
-    if (choice.includes('(model_b)')) return 'model_b'
-    if (choice.includes('(model_c)')) return 'model_c'
-    return 'model'
-  }
-  const activeModelPort = computed(() => modelPortOf(pipe.value.runModel))
-
   /**
-   * 模型文件的候选：不再扫 ComfyUI 的模型目录（剧本台不接 ComfyUI）。
-   * 空列表不影响使用 —— 下拉仍带着模板里的当前值，也可以手输。
+   * 模型候选来自**这一集真正要提交的那台 h3svc**（`baseUrl`）：它装了哪些
+   * checkpoint / LoRA、支持哪几种 Star7 加速由服务自报。服务没到货时退回本机扫描。
    */
-  const unetCandidates = computed(() => local.candidatesFor('unet_name'))
-  const loraCandidates = computed(() => local.candidatesFor('lora_name'))
+  const unetCandidates = computed(() => {
+    // 模型文件下拉 = **这台服务**上的 unet 文件名（每台装的可能不同，换服务就换表）。
+    // 服务没连上才退回本机扫描（同样是文件名）。
+    const fromService = service.modelFilesOf(baseUrl.value)
+    return fromService.length ? fromService : local.candidatesFor('unet_name')
+  })
+  const loraCandidates = computed(() => {
+    const fromService = service.lorasOf(baseUrl.value)
+    return fromService.length ? fromService : local.candidatesFor('lora_name')
+  })
 
-  /** Star7 加速类型：节点源码里的常量直接当候选 */
+  /** Star7 加速类型：只留 h3svc 支持的几个（旧模板 schema 里可能更宽） */
   const accelCandidates = computed(() => {
+    const fromService = service.backendsOf(baseUrl.value)
+    if (fromService.length) return fromService
     const fromSchema = schema
       .nodeOf('MiniMaxH3ActivationChunkStar7')
       ?.params.find((p) => p.key === 'attention_backend')?.options
-    return fromSchema?.length ? fromSchema : STAR7_ATTENTION_BACKENDS
+    const trimmed = supportedAttentionBackends(fromSchema ?? [])
+    return trimmed.length ? trimmed : STAR7_ATTENTION_BACKENDS
   })
 
   function setModelKnob(port: string, field: 'unet' | 'lora' | 'accel', value: string) {
-    const tpl = template.value
     const row = modelRows.value.find((r) => r.port === port)
+    // 合成行（无模板模型口）：直接写运行参数的 extras
+    if (row?.native) {
+      if (!cfg.value) return
+      eff.patchConfig({ extras: patchNativeModelKnob(cfg.value.extras, port, field, value) })
+      return
+    }
+    const tpl = template.value
     const key = field === 'unet' ? row?.loaderKey : field === 'lora' ? row?.loraKey : row?.chunkKey
     const param =
       field === 'unet' ? 'unet_name' : field === 'lora' ? 'lora_name' : 'attention_backend'
     if (!tpl || !key) return
-    workflow.setParamOn(tpl.id, key, param, value)
+    eff.setValue(key, param, value)
+  }
+
+  /** LoRA 下拉：永远带一项「不加 LoRA」，显式空靠哨兵值表达 */
+  const NO_LORA_OPTION = { label: '不加 LoRA（显式空）', value: NO_LORA_VALUE }
+  /** 候选上限（模型目录几千个文件时，下拉别一次重建整张表） */
+  const CANDIDATE_LIMIT = 300
+
+  function loraOptions(row: ModelConfigRow): { label: string; value: string }[] {
+    const opts: { label: string; value: string }[] = [NO_LORA_OPTION]
+    if (row.lora) opts.push({ label: row.lora, value: row.lora })
+    for (const name of loraCandidates.value) {
+      if (opts.length >= CANDIDATE_LIMIT + 1) break
+      if (!opts.some((o) => o.value === name)) opts.push({ label: name, value: name })
+    }
+    return opts
+  }
+
+  /** 哨兵 → 空串：setModelKnob 的空值会落成 `loras: []` */
+  function setLoraKnob(port: string, value: string) {
+    setModelKnob(port, 'lora', value === NO_LORA_VALUE ? '' : value)
   }
 
   /* -------------------- 通用节点：不接在三条模型支路上的节点 -------------------- */
@@ -1271,8 +1324,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
    *
    * 和工作流控制台的「通用」组同源：按导演节点 model / model_b / model_c 的连线
    * 把三条支路摘出去，剩下的（CLIP / VAE、采样、输出、预览…）才是通用节点。
-   * 必须从**这一集绑定的模板**的 api 自己解析，不能用 workflow.nodes —— 那个
-   * computed 跟的是控制台里当前选中的 active 模板，未必是这一集绑定的那份。
+   * 从**全局当前模板**的 api 自己解析，不能用 workflow.nodes —— 那个 computed
+   * 跟的是控制台里当前选中的 active 模板；这里直接取同一份 active，口径一致。
    */
   const sharedNodes = computed<NodeSpec[]>(() => {
     const tpl = template.value
@@ -1285,18 +1338,14 @@ export function useSegmentProducts(active: Ref<boolean>) {
     return layout ? layout.shared : list
   })
 
-  /** 卡片弹窗里改一个参数：写回绑定模板，和三个模型支路走同一条写入路径 */
+  /** 卡片弹窗里改一个参数：写回这一集的有效模板 */
   function setNodeParam(nodeKey: string, param: string, value: ParamValue) {
-    const tpl = template.value
-    if (tpl) workflow.setParamOn(tpl.id, nodeKey, param, value)
+    if (template.value) eff.setValue(nodeKey, param, value)
   }
 
-  /** 恢复默认：把该节点的参数逐个写回 spec 默认值 */
+  /** 恢复默认：整节点回到 spec 默认值 */
   function resetNodeParams(nodeKey: string) {
-    const tpl = template.value
-    const node = sharedNodes.value.find((n) => n.key === nodeKey)
-    if (!tpl || !node) return
-    for (const spec of node.params) workflow.setParamOn(tpl.id, nodeKey, spec.key, spec.default)
+    if (template.value) eff.resetNode(nodeKey)
   }
 
   /**
@@ -1322,9 +1371,20 @@ export function useSegmentProducts(active: Ref<boolean>) {
     cardsReading.value = true
     try {
       const ok = await run.probe(url)
-      if (!ok) message.warning(`没连上 h3svc：${run.onlineDetail || '无响应'}，可以手填卡号`)
-      else if ((run.visibleCards ?? 0) > 0) message.success(`读到 ${run.visibleCards} 张可见卡`)
-      else message.warning('连上了，但 h3svc 没报设备：手填卡号即可')
+      const live = run.liveOf(url)
+      if (!ok) {
+        message.warning(`没连上 h3svc：${run.onlineDetail || '无响应'}，可以手填卡号`)
+      } else if (live.devices.length) {
+        const names = live.devices.map((d) => `卡${d.index} ${d.name}`).join('、')
+        message.success(`h3svc 暴露 ${live.devices.length} 张：${names}`)
+        if (restartDevicesHint.value) {
+          message.warning(
+            `这台机器还有 ${unexposedCards.value.length} 张卡没被服务用上，重启 h3svc 时加 ${restartDevicesHint.value}`
+          )
+        }
+      } else {
+        message.warning('连上了，但 h3svc 没报副本：手填卡号即可')
+      }
       return ok
     } finally {
       cardsReading.value = false
@@ -1345,6 +1405,8 @@ export function useSegmentProducts(active: Ref<boolean>) {
     [baseUrl, () => liveActive.value] as const,
     ([url, on]) => {
       if (!url) return
+      // 模型候选也跟着这台走：换了机器就换一张候选表
+      void service.ensure(url)
       if (on && url !== cardsProbedUrl) {
         cardsProbedUrl = url
         void refreshCards()
@@ -1379,15 +1441,23 @@ export function useSegmentProducts(active: Ref<boolean>) {
   })
 
   /**
-   * 绑定存在时只改地址；**目录名交给 `run.submit` 统一钉死**。
+   * 这一跑真正交给后端的配置：地址按绑定走，模型旋钮按模板走。
    *
+   * 地址：绑定存在时只改地址，**目录名交给 `run.submit` 统一钉死** ——
    * 两边各算一遍迟早会算出两个名字（一个 slug 过、一个没 slug），
    * 那就成了"绑的是 A 目录、写进了 B"。
+   *
+   * 旋钮：模板上的模型配置折成两套（一采 / 二采），分别落到请求体的
+   * `model|loras|attention_backend` 与 `second.model|second.loras|second.attention_backend`。
+   * 交付页改的是模板上的节点值，不在这儿翻一次，界面显示的和实际跑的就不是同一套权重。
    */
   function configForSubmit(rc: RunConfig): RunConfig {
     const b = binding.value
-    if (!b?.baseUrl) return rc
-    return { ...rc, baseUrl: b.baseUrl }
+    const tpl = template.value
+    const knobs = modelExtrasOf(passModelKnobsOf(tpl?.api, tpl?.values ?? {}))
+    const extras = { ...(rc.extras ?? {}), ...knobs }
+    const merged = Object.keys(extras).length ? { ...rc, extras } : rc
+    return b?.baseUrl ? { ...merged, baseUrl: b.baseUrl } : merged
   }
 
   /**
@@ -1447,7 +1517,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
     if (!episodeId.value) return
     const rc = cfg.value
     if (!rc) {
-      message.warning('这一集还没绑定运行配置：先去「运行」建一个')
+      message.warning('还没有模板：先在模板库导入或新建一份')
       return
     }
     submitting.value = true
@@ -1706,7 +1776,9 @@ export function useSegmentProducts(active: Ref<boolean>) {
       base: f.base || baseUrl.value,
       jobId: f.jobId,
       h3JobId: f.h3JobId,
-      filename: f.filename
+      filename: f.filename,
+      // 导出片在 h3svc 的 exports/ 下，和任务自身的段片段不是同一个目录
+      origin: 'export' as const
     }))
     // 整片：最近一次**整集**运行合成的那份（h3svc 的整片没有 segments）。
     // 选择运行的合并片只含被勾中的第一段连续区间，当整片收会把真整片顶掉。
@@ -1957,13 +2029,13 @@ export function useSegmentProducts(active: Ref<boolean>) {
    *
    * 为什么需要它：老版本提交时把 `CreateVideo` 留成了原生节点，导演节点的
    * uint8 帧被 `(frame * 255)` 整数回绕 ⇒ 整片是**负片**（段片段正常）。
-   * 那段采样已经全在缓存里，重跑会逐段命中，只重做解码/合成，不用重新采样。
+   * 提交即整段重新采样：交付页要的是一份新片子，不看缓存里有没有。
    */
   const redoing = ref(false)
 
   // 下单这一步只在交付页本地有标记；报进全局，用户才不能在等 ComfyUI 接单时再点一次
   watch([submitting, redoing], ([sub, redo]) => {
-    if (sub) busy.begin('deliver-submit', '正在向 ComfyUI 下单…')
+    if (sub) busy.begin('deliver-submit', '正在向服务下单…')
     else busy.end('deliver-submit')
     if (redo) busy.begin('deliver-redo', '正在整片重出下单…')
     else busy.end('deliver-redo')
@@ -1984,7 +2056,7 @@ export function useSegmentProducts(active: Ref<boolean>) {
     try {
       // 不传 onlySegments ⇒ 时间线里没有 runSelection ⇒ 全段重出
       const job = await run.resubmit(src, {})
-      message.success(`已提交整片重出：${job.promptId.slice(0, 8)}…（段缓存命中，不重新采样）`, {
+      message.success(`已提交整片重出：${job.promptId.slice(0, 8)}…（全段重新采样，跑完约需一次完整渲染的时间）`, {
         duration: 6000
       })
     } catch (err) {
@@ -2101,14 +2173,18 @@ export function useSegmentProducts(active: Ref<boolean>) {
     pipeSummary,
     pipeReady,
     setPipe,
-    cardList,
+    cardCards,
+    cardCount,
     cardPicked,
     cardsUnknown,
-    visibleCardCount,
+    staleCards,
+    unexposedCards,
+    restartDevicesHint,
     cardsReading,
     refreshCards,
     toggleCardPipe,
     clearCards,
+    clearStaleCards,
     pipeMegapixels,
     pipeRatio,
     setPipeMegapixels,
@@ -2117,23 +2193,22 @@ export function useSegmentProducts(active: Ref<boolean>) {
     secondStageOptions,
   secondSamplerOptions,
     secondSize,
-    secondSigmasWired,
     runStage,
-    taskTypeOptions,
     samplerOptions,
     schedulerOptions,
-    runModelOptions,
-    secondRunModelOptions,
     modelRows,
-    activeModelPort,
+    secondModelWired,
     unetCandidates,
     loraCandidates,
+    loraOptions,
     accelCandidates,
     setModelKnob,
+    setLoraKnob,
     boundTemplate: template,
     templateOptions,
     boundTemplateId,
     selectTemplate,
+    saveCurrentTemplate,
     saveAsTemplate,
     sharedNodes,
     setNodeParam,

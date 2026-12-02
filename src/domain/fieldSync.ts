@@ -196,7 +196,7 @@ function make(seg: SyncSegmentInput, f: SyncFieldMeta, state: FieldSync): SyncIt
 /**
  * 收集所有待同步项。
  *
- * 只收模型字段：派生字段（主体定义 / 留人分析 / 详细描述）由引擎按当段素材
+ * 只收模型字段：派生字段（主体定义 / 留存分析 / 详细描述）由引擎按当段素材
  * 现算，中英各渲染一遍，不存在"一份落后于另一份"。
  */
 export function collectSyncItems(

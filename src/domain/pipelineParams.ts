@@ -19,8 +19,11 @@ import {
   CARD_OFF,
   RUN_MODEL_CHOICES,
   formatCardList,
+  normalizeRefImageSize,
+  normalizeRunModel,
   parseCardList,
   secondStageOf,
+  type RefImageSize,
   type RunConfig,
   type SecondStage
 } from './run'
@@ -46,22 +49,22 @@ export interface PipelineParams {
   shiftAudio: number
   useSigmas: boolean
   /**
-   * 一采自定义 sigmas 文本（"0.85, 0.5"）。
-   * 空 = 图上现有接线/节点默认调度都不动 —— 不是"清空 sigmas"。
+   * 一采自定义 sigmas 文本（"0.85, 0.5"，末尾不是 0 会自动补一个 0）。
+   * 空 = 按上面的步数 + 调度器生成 —— 不是"清空 sigmas"。
    */
   sigmas: string
-  /** 一采模型口：主模型 / 备用模型 1 / 备用模型 2 */
+  /** 一采模型口：只有主模型（h3svc 不支持备用模型） */
   runModel: string
   taskType: string
   width: number
   height: number
   frameRate: number
-  refMaxSize: number
+  refImageSize: RefImageSize
   /** 0 = 跟随时间线实际总帧数 */
   totalFrames: number
   /** pipeline_cards：'关闭' 或 '0,1' 这种组合（多选打勾拼出来） */
   cards: string
-  /** pipeline_split：'auto' 或 '24,26' 这种块数覆盖 */
+  /** pipeline_split：只支持 'auto'（服务端按字节均衡切分） */
   split: string
 
   /* ---- 二采：跟一采一样是一整套，只是能调的旋钮由节点决定 ---- */
@@ -106,7 +109,7 @@ export const DEFAULT_PIPELINE_PARAMS: PipelineParams = {
   width: 864,
   height: 480,
   frameRate: 24,
-  refMaxSize: 1024,
+  refImageSize: 'match',
   totalFrames: 0,
   cards: CARD_OFF,
   split: 'auto',
@@ -163,17 +166,17 @@ export function pipelineParamsFromConfig(cfg: RunConfig | null | undefined): Pip
     shiftAudio: num(cfg.shiftAudio, d.shiftAudio),
     useSigmas: !!cfg.useSigmas,
     sigmas: text(cfg.sigmas),
-    runModel: str(cfg.runModel, d.runModel),
+    runModel: normalizeRunModel(cfg.runModel),
     taskType: str(cfg.taskType, d.taskType),
     width: num(cfg.width, d.width),
     height: num(cfg.height, d.height),
     frameRate: num(cfg.frameRate, d.frameRate),
-    refMaxSize: num(cfg.refMaxSize, d.refMaxSize),
+    refImageSize: normalizeRefImageSize(cfg.refImageSize ?? d.refImageSize),
     totalFrames: num(cfg.totalFrames, d.totalFrames),
     cards: str(cfg.cards, CARD_OFF),
-    split: typeof cfg.split === 'string' ? cfg.split : d.split,
+    split: 'auto',
     secondStage: secondStageOf(cfg),
-    secondRunModel: str(cfg.secondRunModel, d.secondRunModel),
+    secondRunModel: normalizeRunModel(cfg.secondRunModel),
     secondSeed: secondSeedOf(cfg),
     secondSampler: secondSamplerOf(cfg.secondSampler),
     secondSigmas: text(cfg.secondSigmas),
@@ -189,7 +192,7 @@ export function pipelineParamsFromConfig(cfg: RunConfig | null | undefined): Pip
 }
 
 /**
- * 统一参数 → `run.patch()` 的补丁。
+ * 统一参数 → `patchConfig()` 的补丁。
  *
  * 键名与 `RunConfig` 同名，所以是**逐个显式列出**而不是展开对象：
  * 交付页的输入框偶尔会传出 `undefined`（清空输入），展开对象会把它写进配置，
@@ -210,20 +213,20 @@ export function pipelineParamsPatch(p: Partial<PipelineParams>): Partial<RunConf
   if (p.shiftAudio !== undefined) out.shiftAudio = p.shiftAudio
   if (p.useSigmas !== undefined) out.useSigmas = p.useSigmas
   if (p.sigmas !== undefined) out.sigmas = p.sigmas
-  if (p.runModel !== undefined) out.runModel = p.runModel
+  if (p.runModel !== undefined) out.runModel = normalizeRunModel(p.runModel)
   if (p.taskType !== undefined) out.taskType = p.taskType
   if (p.width !== undefined) out.width = p.width
   if (p.height !== undefined) out.height = p.height
   if (p.frameRate !== undefined) out.frameRate = p.frameRate
-  if (p.refMaxSize !== undefined) out.refMaxSize = p.refMaxSize
+  if (p.refImageSize !== undefined) out.refImageSize = normalizeRefImageSize(p.refImageSize)
   if (p.totalFrames !== undefined) out.totalFrames = p.totalFrames
   if (p.cards !== undefined) out.cards = p.cards
-  if (p.split !== undefined) out.split = p.split
+  if (p.split !== undefined) out.split = 'auto'
   if (p.secondStage !== undefined) {
     out.secondStage = p.secondStage
     Object.assign(out, stageFlags(p.secondStage))
   }
-  if (p.secondRunModel !== undefined) out.secondRunModel = p.secondRunModel
+  if (p.secondRunModel !== undefined) out.secondRunModel = normalizeRunModel(p.secondRunModel)
   if (p.secondSeed !== undefined) out.secondSeed = p.secondSeed
   if (p.secondSampler !== undefined) out.secondSampler = p.secondSampler
   if (p.secondSigmas !== undefined) out.secondSigmas = p.secondSigmas
@@ -265,14 +268,14 @@ export function pipelinePromptInputs(p: PipelineParams): Record<string, unknown>
     shift_video: p.shiftVideo,
     shift_audio: p.shiftAudio,
     use_sigmas: p.useSigmas,
-    run_model: p.runModel,
+    run_model: normalizeRunModel(p.runModel),
     width: p.width,
     height: p.height,
     frame_rate: p.frameRate,
-    ref_max_size: p.refMaxSize,
+    ref_image_size: p.refImageSize,
     pipeline_cards: p.cards,
-    pipeline_split: p.split,
-    second_run_model: p.secondRunModel,
+    pipeline_split: 'auto',
+    second_run_model: normalizeRunModel(p.secondRunModel),
     second_seed: p.secondSeed,
     second_only: p.secondStage === 'pair'
   }

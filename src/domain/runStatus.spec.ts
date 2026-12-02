@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  activeSegmentsOf,
   aggregate,
   countsText,
   detailText,
@@ -25,6 +26,7 @@ function job(over: Partial<RunJobLike> = {}): RunJobLike {
       phaseLabel: '',
       framesLabel: '',
       remainingSegments: 0,
+      activeSegments: [],
       updatedAt: 0
     },
     submittedAt: 0,
@@ -99,6 +101,41 @@ describe('runStatus', () => {
     })
     expect(countsText(j)).toBe('第 2/4 段 · 已完成 1 段 · 采样 12/30 步 · 还剩 2 段')
     expect(countsText(job())).toBe('')
+  })
+
+  it('并行段集合去重、排序、丢掉非正数', () => {
+    expect(activeSegmentsOf({ activeSegments: [5, 1, 3, 3, 0, -2, NaN] })).toEqual([1, 3, 5])
+    expect(activeSegmentsOf({})).toEqual([])
+    expect(activeSegmentsOf({ activeSegments: [] })).toEqual([])
+  })
+
+  it('多段并行时不说「第几段」，说几段并行 + 是哪几段', () => {
+    const j = job({
+      progress: {
+        segment: 0,
+        segmentTotal: 6,
+        segmentsDone: 1,
+        step: 4,
+        stepTotal: 30,
+        remainingSegments: 3,
+        activeSegments: [1, 3, 5]
+      } as never
+    })
+    expect(phaseText(j)).toBe('3 段并行')
+    expect(countsText(j)).toBe('3 段并行（第 1/3/5 段） · 已完成 1 段 · 采样 4/30 步 · 还剩 3 段')
+  })
+
+  it('只有一段占卡时还是「第 N/M 段」', () => {
+    const j = job({ progress: { segment: 4, segmentTotal: 6, activeSegments: [4] } as never })
+    expect(phaseText(j)).toBe('第 4/6 段')
+    expect(countsText(j)).toBe('第 4/6 段')
+  })
+
+  it('空集合 = 没有段占卡，退回原来的段号口径而不是报「0 段并行」', () => {
+    const j = job({ progress: { segment: 2, segmentTotal: 6, activeSegments: [] } as never })
+    expect(phaseText(j)).toBe('第 2/6 段')
+    expect(countsText(j)).toBe('第 2/6 段')
+    expect(countsText(job({ progress: { segmentTotal: 6, activeSegments: [] } as never }))).toBe('')
   })
 
   it('有阶段时详情 = 阶段 + 个数 + 帧数，不重复段号', () => {

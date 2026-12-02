@@ -12,6 +12,7 @@ import { useHubStore } from '@/stores/hub'
 import SectionNav, { type SectionNavItem } from '@/components/SectionNav.vue'
 import StageAdvice from '@/components/StageAdvice.vue'
 import { hasCjkOutsideD } from '@/domain/lang'
+import { isScenePerfNA } from '@/domain/perf'
 import { fieldLabel } from '@/domain/fieldLabels'
 import { localizeNeed, needLabel, type LocalizeNeed } from '@/domain/localizeFields'
 import type { Beat, Entity, FieldSchema, ID } from '@/domain/types'
@@ -311,6 +312,17 @@ function entityNeeds(e: Entity): boolean {
   return false
 }
 
+/*
+ * 全片场景总述：写的是中文、英文还空着（或英文里还残留中文）才算缺。
+ * NA 不译 —— 它本身就是「没有变化」的标记。
+ */
+const sceneNeeds = computed(() => {
+  const zh = (settings.value.scenePerf ?? '').trim()
+  if (isScenePerfNA(zh)) return false
+  const en = (settings.value.scenePerfEn ?? '').trim()
+  return !en || hasCjkOutsideD(en)
+})
+
 const pendingBeats = computed(() => beats.ordered.filter(beatNeeds))
 const pendingEntities = computed(() => registry.entities.filter(entityNeeds))
 
@@ -330,11 +342,15 @@ function jumpToEntities(): void {
 
 const GLOSSARY_BATCH_OPTIONS = [15, 20, 30, 50, 80].map((n) => ({ label: `${n} 条`, value: n }))
 
-/** 词条表会被切成几批（实体批 + 片段批） */
+/** 词条表会被切成几批（实体批 + 片段批 + 场景总述单独一批） */
 const glossaryBatches = computed(() => {
   const size = Math.max(1, settings.value.glossaryBatchSize)
-  const total = pendingBeats.value.length + pendingEntities.value.length
-  return total ? Math.ceil(pendingEntities.value.length / size) + Math.ceil(pendingBeats.value.length / size) : 0
+  const total = pendingBeats.value.length + pendingEntities.value.length + (sceneNeeds.value ? 1 : 0)
+  return total
+    ? Math.ceil(pendingEntities.value.length / size) +
+        Math.ceil(pendingBeats.value.length / size) +
+        (sceneNeeds.value ? 1 : 0)
+    : 0
 })
 
 async function setGlossaryBatch(v: number) {
@@ -342,8 +358,10 @@ async function setGlossaryBatch(v: number) {
 }
 
 const glossaryStats = computed(() => {
-  const total = beats.ordered.length + registry.entities.length
-  const todo = pendingBeats.value.length + pendingEntities.value.length
+  // 场景总述也占一格：否则「全部翻完」时进度条停在 99%，人以为还漏了一条
+  const hasScene = !isScenePerfNA(settings.value.scenePerf)
+  const total = beats.ordered.length + registry.entities.length + (hasScene ? 1 : 0)
+  const todo = pendingBeats.value.length + pendingEntities.value.length + (sceneNeeds.value ? 1 : 0)
   return { total, todo, done: total - todo }
 })
 
@@ -421,7 +439,12 @@ function clearPicks() {
 /** 把模型返回的词条落库：整表翻译、单条翻译共用同一条写入路径 */
 async function translate(bs: Beat[], es: Entity[]) {
   await flushAllDrafts()
-  const res = await pipeline.runGlossary(bs, es, settings.value)
+  const res = await pipeline.runGlossary(
+    bs,
+    es,
+    settings.value,
+    sceneNeeds.value ? (settings.value.scenePerf ?? '') : undefined
+  )
   if (res.beats.length) {
     await beats.patchBeats(
       res.beats.map((b) => ({
@@ -443,7 +466,9 @@ async function translate(bs: Beat[], es: Entity[]) {
       }))
     )
   }
-  return { beats: res.beats.length, entities: res.entities.length }
+  const sceneDone = res.scene !== undefined
+  if (sceneDone) await project.updateSettings({ scenePerfEn: res.scene })
+  return { beats: res.beats.length, entities: res.entities.length, scene: sceneDone }
 }
 
 async function localizeGlossary() {
@@ -451,14 +476,16 @@ async function localizeGlossary() {
     message.warning('请先在模型设置里配置好供应商')
     return
   }
-  if (!pendingBeats.value.length && !pendingEntities.value.length) {
+  if (!pendingBeats.value.length && !pendingEntities.value.length && !sceneNeeds.value) {
     message.info('所有词条都已翻译')
     return
   }
   busy.value = true
   try {
     const n = await translate(pendingBeats.value, pendingEntities.value)
-    message.success(`词条已翻译：实体 ${n.entities} 条、片段 ${n.beats} 条`)
+    message.success(
+      `词条已翻译：实体 ${n.entities} 条、片段 ${n.beats} 条${n.scene ? '、场景总述 1 条' : ''}`
+    )
   } catch (e) {
     message.error((e as Error).message)
   } finally {
@@ -474,14 +501,16 @@ async function translateSelected() {
   }
   const bs = beats.ordered.filter((b) => pickedBeats.value.has(b.id))
   const es = registry.sortedEntities.filter((e) => pickedEntities.value.has(e.id))
-  if (!bs.length && !es.length) {
+  if (!bs.length && !es.length && !sceneNeeds.value) {
     message.info('先勾选要翻译的词条')
     return
   }
   busy.value = true
   try {
     const n = await translate(bs, es)
-    message.success(`已翻译：实体 ${n.entities} 条、片段 ${n.beats} 条`)
+    message.success(
+      `已翻译：实体 ${n.entities} 条、片段 ${n.beats} 条${n.scene ? '、场景总述 1 条' : ''}`
+    )
     clearPicks()
   } catch (e) {
     message.error((e as Error).message)
@@ -503,15 +532,17 @@ async function runAll() {
   }
   busy.value = true
   try {
-    let words = { beats: 0, entities: 0 }
+    let words = { beats: 0, entities: 0, scene: false }
     if (glossaryStats.value.todo) {
       words = await translate(pendingBeats.value, pendingEntities.value)
     }
     const segRes = await runSegTasks(segTodo.value)
 
     const bits: string[] = []
-    if (words.beats || words.entities) {
-      bits.push(`词条 ${words.entities} 条主体 / ${words.beats} 条片段`)
+    if (words.beats || words.entities || words.scene) {
+      bits.push(
+        `词条 ${words.entities} 条主体 / ${words.beats} 条片段${words.scene ? ' / 场景总述' : ''}`
+      )
     }
     if (segRes.ok) bits.push(`段字段 ${segRes.ok} 段 / ${segRes.written} 项`)
 
@@ -584,6 +615,9 @@ async function flushAllDrafts(): Promise<void> {
       await registry.updateEntity(id, { [field]: value.trim() || null } as Partial<Entity>)
     } else if (scope === 'beat') {
       await beats.updateBeat(id, { [field]: value.trim() || undefined } as Partial<Beat>)
+    } else if (scope === 'scene') {
+      // 场景总述存在设置里（全片一条），不在实体表上
+      await project.updateSettings({ scenePerfEn: value.trim() || null })
     }
   }
 }
@@ -608,6 +642,16 @@ function editEntityCostume(e: Entity, value: string) {
 async function commitEntity(e: Entity, field: EntityEnField): Promise<void> {
   await flushEnDraft('entity', e.id, field, async (value) => {
     await registry.updateEntity(e.id, { [field]: value.trim() || null } as Partial<Entity>)
+  })
+}
+
+/* 场景总述与实体同一个草稿机制：输入只改草稿，失焦才写设置 */
+function editScene(value: string) {
+  setEnDraft('scene', 'scene', 'scenePerfEn', value)
+}
+async function commitScene(): Promise<void> {
+  await flushEnDraft('scene', 'scene', 'scenePerfEn', async (value) => {
+    await project.updateSettings({ scenePerfEn: value.trim() || null })
   })
 }
 
@@ -754,6 +798,22 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
                 text="主体自己的英文只在这里定一次：名字 / 音色 / 长相 / 服装。&#10;各段的 subject_definitions 直接由它拼装 —— 改完即全片生效，不用回段里逐段重译。&#10;音色描述必须跨段逐字一致。"
               />
             </div>
+
+            <!-- 全片场景总述：不是逐条词条，只有一条；写 NA 表示环境没有变化 -->
+            <div v-if="!isScenePerfNA(settings.scenePerf)" class="lo-scene">
+              <span class="lo-k">场景总述</span>
+              <span class="lo-zh">{{ settings.scenePerf }}</span>
+              <span class="lo-ar">→</span>
+              <n-input
+                size="small"
+                :value="enValue('scene', 'scene', 'scenePerfEn', settings.scenePerfEn ?? '')"
+                placeholder="all scenes share one environment: overcast, drizzle, wet stone ground"
+                :status="enFieldIssue(enValue('scene', 'scene', 'scenePerfEn', settings.scenePerfEn ?? '')) ? 'error' : undefined"
+                @update:value="editScene"
+                @blur="commitScene"
+              />
+            </div>
+
             <div class="lo-rows">
               <div
                 v-for="e in registry.sortedEntities"
@@ -1241,6 +1301,19 @@ async function commitBeat(kind: BeatEnField, b: Beat): Promise<void> {
 }
 .lo-row-beat {
   grid-template-columns: 22px 90px minmax(0, 1fr) 12px minmax(0, 1fr);
+}
+
+/* 全片场景总述：全片只有一条，不参与勾选，单独一小块 */
+.lo-scene {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 12px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px dashed var(--line);
 }
 
 /* 段字段：字段名比词条长（详细画面描述），给它一列固定宽；多行时顶对齐 */

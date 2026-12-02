@@ -100,9 +100,10 @@ class HelperTest(unittest.TestCase):
         p = runwatch.empty_progress()
         for key in ("value", "max", "stage", "stagePercent", "phaseLabel",
                     "segment", "segmentTotal", "segmentsDone", "remainingSegments",
-                    "step", "stepTotal"):
+                    "activeSegments", "step", "stepTotal"):
             self.assertIn(key, p)
         self.assertEqual(p["value"], 0)
+        self.assertEqual(p["activeSegments"], [])
 
 
 class SubmitTest(unittest.TestCase):
@@ -221,6 +222,72 @@ class ProgressTest(unittest.TestCase):
         self.assertIn("已完成 1 段", line)
         self.assertIn("剩余 2 段", line)
         self.assertIn("本阶段 12.5%", line)
+
+    def test_pre_sampling_report_does_not_latch_the_segment(self) -> None:
+        """编码阶段六段各报一次自己的段号；不能把它钉在最后报的那一段上。"""
+        self.h3.remote = {
+            "id": "h3-1", "status": "running",
+            "progress": {"percent": 20, "phase": "encode_text", "segment": 6,
+                         "segment_total": 6, "segments_done": 0,
+                         "remaining_segments": 6},
+        }
+        self.assertEqual(self.w.refresh(self.job["id"])["progress"]["segment"], 6)
+        self.h3.remote = {
+            "id": "h3-1", "status": "running",
+            "progress": {"percent": 40, "phase": "sample", "segment": 2,
+                         "segment_total": 6, "segments_done": 1,
+                         "remaining_segments": 4},
+        }
+        p = self.w.refresh(self.job["id"])["progress"]
+        self.assertEqual(p["segment"], 2)
+        self.assertEqual(p["segmentsDone"], 1)
+
+    def test_parallel_segments_are_a_set_not_one_number(self) -> None:
+        self.h3.remote = {
+            "id": "h3-1", "status": "running",
+            "progress": {"percent": 50, "phase": "sample", "segment": 6,
+                         "segment_total": 6, "segments_done": 1,
+                         "remaining_segments": 3, "step": 4, "step_total": 30,
+                         "active_segments": [1, 3, 5]},
+        }
+        p = self.w.refresh(self.job["id"])["progress"]
+        self.assertEqual(p["activeSegments"], [1, 3, 5])
+        # 三段并行时「第几段」是假话，不能挑其中一个冒充
+        self.assertEqual(p["segment"], 0)
+        line = runwatch.RunWatcher._progress_line(p)
+        self.assertIn("3 段并行（第 1/3/5 段）", line)
+        self.assertNotIn("第 6/6 段", line)
+        self.assertIn("采样 4/30 步", line)
+
+    def test_one_active_segment_is_the_current_segment(self) -> None:
+        self.h3.remote = {
+            "id": "h3-1", "status": "running",
+            "progress": {"percent": 60, "phase": "sample", "segment": 2,
+                         "segment_total": 6, "active_segments": [4]},
+        }
+        p = self.w.refresh(self.job["id"])["progress"]
+        self.assertEqual(p["activeSegments"], [4])
+        self.assertEqual(p["segment"], 4)
+        self.assertIn("第 4/6 段", runwatch.RunWatcher._progress_line(p))
+
+    def test_empty_active_segments_clears_the_segment(self) -> None:
+        """编码 / 收尾阶段没有段占卡，空集要真的把「当前段」清掉。"""
+        self.h3.remote = {
+            "id": "h3-1", "status": "running",
+            "progress": {"percent": 60, "phase": "sample", "segment": 4,
+                         "segment_total": 6, "active_segments": [4]},
+        }
+        self.assertEqual(self.w.refresh(self.job["id"])["progress"]["segment"], 4)
+        self.h3.remote = {
+            "id": "h3-1", "status": "running",
+            "progress": {"percent": 91, "phase": "encode", "segment": 4,
+                         "segment_total": 6, "segments_done": 6,
+                         "remaining_segments": 0, "active_segments": []},
+        }
+        p = self.w.refresh(self.job["id"])["progress"]
+        self.assertEqual(p["activeSegments"], [])
+        self.assertEqual(p["segment"], 0)
+        self.assertNotIn("第 4/6 段", runwatch.RunWatcher._progress_line(p))
 
 
 class FinishTest(unittest.TestCase):

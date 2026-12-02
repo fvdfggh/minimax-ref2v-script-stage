@@ -174,6 +174,34 @@ describe('按 H3 语法生成台词行', () => {
     )
   })
 
+  it('有画面描述的对白行按官方 §5 写清画面，不再只写 Only X is in frame', () => {
+    const b = beat({
+      title: 'd',
+      kind: 'dialogue',
+      speakerId: 'e_chuci',
+      dialogue: '我不信这世上没有解药。',
+      entities: ['e_chuci', 'e_lin'],
+      focusEntityId: 'e_chuci',
+      visualDesc: '楚辞站在窗边，林晚站在柜台后。',
+      direction: '近景，平视'
+    })
+    const line = lineOf(b)
+    expect(line).toContain('楚辞站在窗边，林晚站在柜台后。 近景，平视.')
+    expect(line).not.toContain('Only')
+    expect(line).toContain('<Subject 1> (S1) says: <d>[Chinese] 我不信这世上没有解药。</d>')
+  })
+
+  it('没有画面描述时保持 Only X is in frame', () => {
+    const b = beat({
+      title: 'd',
+      kind: 'dialogue',
+      speakerId: 'e_chuci',
+      dialogue: '我不信。',
+      entities: ['e_chuci']
+    })
+    expect(lineOf(b)).toContain('Only 楚辞 is in frame.')
+  })
+
   it('旁白（只有声音的主体）不走画外语式，也不写 says', () => {
     const b = beat({
       title: 'd',

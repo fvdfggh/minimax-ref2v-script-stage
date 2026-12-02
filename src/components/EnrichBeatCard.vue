@@ -35,7 +35,7 @@
  * 键盘：镜头描述里 Enter、画面描述里 Ctrl/Cmd+Enter，跳到**下一段的同一个字段**，
  * 这样一列填下来不用碰鼠标（Tab 仍是段内跳转）。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { NPopover, NSelect, NTag, NButton, NInput, useMessage } from 'naive-ui'
 import { BEAT_KIND_COLOR, BEAT_KIND_LABEL, beatIssueLabel, resolveSubjectId } from '@/domain/beats'
 import { beatFrames, secondsFromFrames } from '@/domain/timing'
@@ -80,6 +80,17 @@ import {
   isOffScreenVoice,
   voiceModeOf
 } from '@/domain/voiceMode'
+import {
+  VISUAL_BEAT_KEY,
+  VISUAL_PARTS,
+  composePerfText,
+  hasVisualParts,
+  parseVisualParts,
+  visualPartsOf,
+  type VisualPart,
+  type VisualParts
+} from '@/domain/visual'
+import { isScenePerfNA } from '@/domain/perf'
 import AiWrite from '@/components/common/AiWrite.vue'
 import { usePipelineStore } from '@/stores/pipeline'
 import { useProviderStore } from '@/stores/provider'
@@ -141,6 +152,8 @@ const props = defineProps<{
   /** 前后各一拍的标题：只喂给单点 AI 判断这一拍的来去，不显示 */
   prevTitle?: string
   nextTitle?: string
+  /** 上一拍：位移没写时先承接它的状态，不要凭空补一个姿势 */
+  prevBeat?: Beat | null
 }>()
 
 const emit = defineEmits<{
@@ -1330,21 +1343,270 @@ async function onEntityPicture(ev: Event) {
 /* --------------------------- 文本草稿与提交 --------------------------- */
 
 /**
- * 镜头描述 / 画面描述走本地草稿：直接绑 store 的话，每敲一个字符都会
+ * 镜头描述 / 角色表演四块走本地草稿：直接绑 store 的话，每敲一个字符都会
  * 走一次全表 bulkPut（后端是 HTTP），几十段一起编会明显发涩。
+ *
+ * 画面只有**一套**四块（动作 / 表情 / 视线 / 位移），挂在角色小 tab 上；
+ * 整拍四块只剩老数据的兜底 —— 库里没按角色存过时，先把它摆给唯一那个
+ * 角色看，**只是显示**，用户不动手就不写库。
  */
 const dDirection = ref(b.value.direction ?? '')
-const dVisual = ref(b.value.visualDesc ?? '')
 let dirty = false
 let timer: ReturnType<typeof setTimeout> | null = null
 
-function sync() {
-  dDirection.value = b.value.direction ?? ''
-  dVisual.value = b.value.visualDesc ?? ''
-  dirty = false
+/** 四个输入框的顺序与文案：顺序固定，跟提示词里的①②③④一致 */
+const VISUAL_FIELDS: ReadonlyArray<{
+  part: VisualPart
+  label: string
+  ph: string
+  tip: string
+}> = [
+  { part: 'action', label: '动作', ph: '擦着收银台', tip: '动作：不改变位置的身体或手上动作；进出 / 走动整句写进位移' },
+  { part: 'expression', label: '表情', ph: '眉头皱起', tip: '表情：脸上的表情' },
+  { part: 'gaze', label: '视线', ph: '抬眼看门口', tip: '视线：看向哪里' },
+  {
+    part: 'displacement',
+    label: '位移',
+    ph: '推门进来 / 站在柜台后',
+    tip: '位移：位置变化（推门进来 / 走到柜台）；没有变化就照写上一刻的位置（上一拍站在哪、坐在哪）'
+  }
+]
+
+/** 位移的常用写法：没有变化就用「上一刻」的两个样子，有变化才用走进 / 走近这些 */
+const DISPLACEMENT_PRESETS = [
+  '站在原地',
+  '坐在原地',
+  '推门进来',
+  '走进店里',
+  '走到柜台',
+  '走近半步',
+  '退后半步',
+  '转身',
+  '坐下',
+  '起身',
+  '靠在门边',
+  '停在门口'
+] as const
+
+const moreDisplacementOpen = ref(false)
+
+function pickDisplacement(word: string) {
+  setPerfStill(word)
+  moreDisplacementOpen.value = false
 }
 
-watch(() => b.value.id, sync)
+/* --------------- 角色表演四块（每张卡片独立一份）+ 场景总述 --------------- */
+
+/**
+ * 这一拍涉及的角色：按 beat.entities 的顺序，只要上场的人物。
+ * 旁白 / 纯声音不进画面，不给表演底稿。
+ */
+const perfChars = computed(() =>
+  b.value.entities
+    .map((id) => props.entityById.get(id))
+    .filter((e): e is Entity => !!e && e.type === 'character' && !isVoiceOnly(e))
+)
+
+/** 当前停在哪个小 tab：角色 id，或 'scene'。默认停在第一个角色上 */
+const activePerf = ref<ID | 'scene'>(perfChars.value[0]?.id ?? 'scene')
+
+const dPerf = reactive<Record<string, VisualParts>>({})
+
+function emptyPerf(): VisualParts {
+  return { action: '', expression: '', gaze: '', displacement: '' }
+}
+
+function perfOf(id: ID): VisualParts {
+  if (!dPerf[id]) dPerf[id] = emptyPerf()
+  return dPerf[id]
+}
+
+/** 已填的块数（只用于 tab 上的小标记） */
+function perfFilled(id: ID): number {
+  const p = dPerf[id]
+  return p ? VISUAL_PARTS.filter((k) => !!p[k].trim()).length : 0
+}
+
+/**
+ * 老数据兜底：这一段还没按角色存过表演时，把原来的整拍四块（或整段画面描述）
+ * 摆给**唯一那个角色**看。多个角色时不猜归属，留空让用户自己分。
+ * 只在显示层用，用户不动手就不写库。
+ */
+function legacyPerf(): VisualParts | null {
+  if (hasVisualParts(b.value)) return { ...emptyPerf(), ...visualPartsOf(b.value) }
+  const desc = (b.value.visualDesc ?? '').trim()
+  if (!desc) return null
+  const parsed = parseVisualParts(desc)
+  const got = VISUAL_PARTS.filter((k) => !!parsed[k]).length
+  return { ...emptyPerf(), ...(got ? parsed : { action: desc }) }
+}
+
+/**
+ * 位移没写时承接上一拍：同一场景里，这个角色上一拍停在哪就照抄哪里。
+ * 没有「固定词」—— 跨场或上拍没写过才留空，让用户 / AI 自己补。
+ */
+function carryDisplacement(eid: ID): string {
+  const prev = props.prevBeat
+  if (!prev) return ''
+  if (prev.sceneId && b.value.sceneId && prev.sceneId !== b.value.sceneId) return ''
+  return (prev.perf?.[eid]?.displacement ?? '').trim()
+}
+
+/**
+ * store → 草稿：按角色照抄；位移没写就承接上一拍的位置。
+ */
+function fillPerfFromBeat() {
+  const ids = new Set(perfChars.value.map((e) => e.id))
+  for (const k of Object.keys(dPerf)) if (!ids.has(k)) delete dPerf[k]
+  const hasPerf = !!b.value.perf && Object.keys(b.value.perf).length > 0
+  const legacy = !hasPerf && perfChars.value.length === 1 ? legacyPerf() : null
+  for (const e of perfChars.value) {
+    const src = b.value.perf?.[e.id] ?? legacy ?? {}
+    const next = {
+      action: (src.action ?? '').trim(),
+      expression: (src.expression ?? '').trim(),
+      gaze: (src.gaze ?? '').trim(),
+      displacement: (src.displacement ?? '').trim()
+    }
+    if (!next.displacement) next.displacement = carryDisplacement(e.id)
+    dPerf[e.id] = next
+  }
+  if (activePerf.value !== 'scene' && !ids.has(activePerf.value)) {
+    activePerf.value = perfChars.value[0]?.id ?? 'scene'
+  }
+}
+
+let perfDirty = false
+function touchPerf() {
+  perfDirty = true
+  touch()
+}
+
+function setPerfPart(part: VisualPart, value: string) {
+  if (activePerf.value === 'scene') return
+  perfOf(activePerf.value)[part] = value
+  touchPerf()
+}
+function setPerfStill(word: string) {
+  setPerfPart('displacement', word)
+}
+
+/** 当前 tab 的角色（场景 tab / 这一拍没有角色时为 null） */
+const activePerfChar = computed(() =>
+  activePerf.value === 'scene' ? null : props.entityById.get(activePerf.value) ?? null
+)
+
+/**
+ * 一段视觉文本落进**当前角色**的四块：认得出标签行就按行落；一句都没认出来
+ * 就把整段当动作（整段话主要写的就是动作）。位移没着落时承接上一拍的位置。
+ * 停在场景 tab 上没处可落，返回 false 让调用方提示。
+ */
+function applyVisualText(text: string): boolean {
+  const who = activePerfChar.value
+  if (!who) return false
+  const parts = parseVisualParts(text)
+  const got = VISUAL_PARTS.filter((p) => !!parts[p]).length
+  const target = perfOf(who.id)
+  Object.assign(target, emptyPerf(), got ? parts : { action: text.trim() })
+  if (!target.displacement) target.displacement = carryDisplacement(who.id)
+  touchPerf()
+  return true
+}
+
+function nameOf(id: ID): string {
+  return props.entityById.get(id)?.name ?? ''
+}
+
+/** 草稿里已经填了的角色四块（去掉全空的行、逐块 trim） */
+function draftPerf(): Record<string, VisualParts> {
+  const perf: Record<string, VisualParts> = {}
+  for (const e of perfChars.value) {
+    const p = dPerf[e.id]
+    if (!p) continue
+    const parts: VisualParts = {
+      action: p.action.trim(),
+      expression: p.expression.trim(),
+      gaze: p.gaze.trim(),
+      displacement: p.displacement.trim()
+    }
+    if (VISUAL_PARTS.some((k) => !!parts[k])) perf[e.id] = parts
+  }
+  return perf
+}
+
+/** 草稿 → 库里的 perf + 合成文本（带角色名）；全空就存空对象 */
+function perfPatch(): { perf: Record<string, VisualParts>; perfText: string | undefined } {
+  const perf = draftPerf()
+  return { perf, perfText: composePerfText(perf, nameOf) || undefined }
+}
+
+/**
+ * 卡片最下面那行「合成」：所有角色四块按「；」拼成的整段，
+ * 就是写进这一拍画面描述字段、下游提示词里用的原文。
+ * 纯场景镜没有角色行，直接显示这一拍自己的画面描述。
+ */
+const composedText = computed(() => {
+  const text = composePerfText(draftPerf(), nameOf)
+  if (text) return text
+  return perfChars.value.length ? '' : String(b.value.visualDesc ?? '').trim()
+})
+
+const composedHint = computed(() =>
+  perfChars.value.length
+    ? '填了角色的四块，这里就是下游会用的整段画面描述'
+    : '这一拍没有角色：显示的就是这一拍的环境画面描述'
+)
+
+/* ------------------------- 场景总述（全片一条） ------------------------- */
+
+const sceneDraft = ref<string | null>(null)
+const sceneValue = computed(() => sceneDraft.value ?? props.settings.scenePerf ?? '')
+/** 切到 NA 前的那句话：取消 NA 时还原，点错一下不至于丢掉写好的总述 */
+let sceneBeforeNA = ''
+let sceneTimer: ReturnType<typeof setTimeout> | null = null
+
+async function commitScene() {
+  if (sceneTimer) {
+    clearTimeout(sceneTimer)
+    sceneTimer = null
+  }
+  const draft = sceneDraft.value
+  if (draft === null) return
+  sceneDraft.value = null
+  const v = draft.trim()
+  const prev = (props.settings.scenePerf ?? '').trim()
+  if (v === prev) return
+  // 中文一改，之前译好的英文就过期了：与主体词条同一口径，就地清掉
+  await project.updateSettings({ scenePerf: v || null, scenePerfEn: null })
+}
+function setScene(v: string) {
+  sceneDraft.value = v
+  if (sceneTimer) clearTimeout(sceneTimer)
+  sceneTimer = setTimeout(() => void commitScene(), 700)
+}
+function toggleSceneNA() {
+  if (isScenePerfNA(sceneValue.value)) {
+    setScene(sceneBeforeNA)
+  } else {
+    sceneBeforeNA = sceneValue.value.trim()
+    setScene('NA')
+  }
+  void commitScene()
+}
+
+onBeforeUnmount(() => {
+  flush()
+  void commitScene()
+})
+
+function sync() {
+  dDirection.value = b.value.direction ?? ''
+  fillPerfFromBeat()
+  dirty = false
+  perfDirty = false
+}
+
+watch(() => b.value.id, sync, { immediate: true })
 
 // 外部改动（AI 重填 / 别的面板改了）时同步过来；自己提交的回声因为值相同，不会打架
 watch(
@@ -1353,11 +1615,28 @@ watch(
     if (!dirty) dDirection.value = v ?? ''
   }
 )
+// 角色表演四块：外部改过（AI 重填 / 别处清空 / 整段画面被重写）就照抄回来
 watch(
-  () => b.value.visualDesc,
-  (v) => {
-    if (!dirty) dVisual.value = v ?? ''
+  () => [
+    b.value.perf,
+    b.value.perfText,
+    b.value.visualDesc,
+    b.value.visualAction,
+    b.value.visualExpression,
+    b.value.visualGaze,
+    b.value.visualDisplacement
+  ],
+  () => {
+    if (!perfDirty) fillPerfFromBeat()
   }
+)
+// 这一段加了 / 删了角色：小 tab 跟着变，删掉的角色不再留着草稿
+watch(
+  () => b.value.entities,
+  () => {
+    if (!perfDirty) fillPerfFromBeat()
+  },
+  { deep: true }
 )
 
 function flush() {
@@ -1369,7 +1648,14 @@ function flush() {
   dirty = false
   const patch: Partial<Beat> = {}
   if (dDirection.value !== (b.value.direction ?? '')) patch.direction = dDirection.value
-  if (dVisual.value !== (b.value.visualDesc ?? '')) patch.visualDesc = dVisual.value
+  if (perfDirty) {
+    const pp = perfPatch()
+    patch.perf = pp.perf
+    patch.perfText = pp.perfText
+    // 画面只留一套口径：按角色一落库，旧的整拍四块就清掉，免得两套同时被下游读到
+    for (const p of VISUAL_PARTS) patch[VISUAL_BEAT_KEY[p]] = undefined
+    perfDirty = false
+  }
   if (Object.keys(patch).length) emit('patch', b.value.id, patch)
 }
 
@@ -1459,24 +1745,36 @@ async function onPickTemplate(t: ShotTemplate, mode: ApplyMode) {
       const subjects = beatSubjectsForTemplate(b.value, props.entityById, langOf(props.settings))
       const { stage, camera } = whiteTextForBeat(t, subjects)
       // 画面描述在前、镜头描述在后：打包时 detailed_description 就是按这个顺序拼的
-      dVisual.value = stage
+      if (stage && !applyVisualText(stage)) {
+        message.warning('先在卡片上选一个角色 tab，站位要写进那个角色的四块')
+        return
+      }
       dDirection.value = camera
       touch()
       markTemplateUsed(t, mode)
       message.success(
         subjects.length
-          ? `已把「${t.name}」的站位写进画面描述、机位写进镜头描述（主体：${subjects.join('、')}），可继续编辑`
+          ? `已把「${t.name}」的站位写进${activePerfChar.value?.name ?? '当前角色'}的画面四块、机位写进镜头描述（主体：${subjects.join('、')}），可继续编辑`
           : `本拍还没绑定主体：只写进了「${t.name}」的机位；站位要先绑定主体再来`,
         { duration: 4200 }
       )
       return
     }
     const lane = laneOf(t)
-    if (LANE_FIELD[lane] === 'visualDesc') dVisual.value = t.line
-    else dDirection.value = t.line
+    if (LANE_FIELD[lane] === 'visualDesc') {
+      if (!applyVisualText(t.line)) {
+        message.warning('先在卡片上选一个角色 tab —— 画面四块是按角色写的')
+        return
+      }
+    } else {
+      dDirection.value = t.line
+    }
     touch()
     markTemplateUsed(t, mode)
-    const where = LANE_FIELD[lane] === 'visualDesc' ? '画面描述' : '镜头描述'
+    const where =
+      LANE_FIELD[lane] === 'visualDesc'
+        ? `画面四块（${activePerfChar.value?.name ?? '当前角色'}）`
+        : '镜头描述'
     message.success(`已把「${t.name}」填进${where} · ${LANE_LABEL[lane]}指令，可继续编辑`, {
       duration: 2600
     })
@@ -1528,11 +1826,27 @@ async function onPickTemplate(t: ShotTemplate, mode: ApplyMode) {
         })
         pics.push({ pictureN: asset.pictureN, frame: i })
       }
+      /*
+       * 参考图说明必须留在**打包文本**里：它点名了 <Picture N>，
+       * 段落的参考图槽位就是靠这段正文里的编号认出来的。
+       * 四块拆开之后没有「整段」可写，就落到动作块末尾 —— 它是这一拍
+       * 正文的一部分，合成回 visualDesc 时照旧进 detailed_description。
+       * 重取先剥旧说明，否则编号换了一轮，正文里留着两组对不上的。
+       */
       const caption = whiteRefCaption(t, pics, langOf(props.settings))
       if (caption) {
-        const kept = stripWhiteCaption(dVisual.value)
-        dVisual.value = [kept, caption].filter(Boolean).join('\n')
-        touch()
+        // 参考图说明必须留在打包正文里（它点名了 <Picture N>）。画面只有按角色
+        // 的那一套了，就落到当前角色的动作块末尾 —— 合成回 visualDesc 照样进
+        // detailed_description。重取先剥旧说明，免得编号换了一轮还留着旧的。
+        const who = activePerfChar.value
+        if (!who) {
+          message.warning('先在卡片上选一个角色 tab —— 参考图说明要写进那一拍的画面')
+        } else {
+          const target = perfOf(who.id)
+          const kept = stripWhiteCaption(target.action)
+          target.action = [kept, caption].filter(Boolean).join('\n')
+          touchPerf()
+        }
       }
       message.success(
         `已放进 ${pics.length} 张白模参考图（${pics.map((p) => `<Picture ${p.pictureN}>`).join(' ')}），正文已点名`,
@@ -1650,7 +1964,7 @@ const aiCast = computed(() => {
 
 const AI_PRESETS: Record<BeatWriteField, string[]> = {
   direction: ['固定机位，不要运动', '换个更近的景别', '手持跟拍，带一点晃'],
-  visualDesc: ['别写动作，只写表情和视线', '补上环境里的具体物件', '台词拍：只写说话那一瞬间']
+  visualDesc: ['没有位置变化就照写上一拍的位置', '补上环境里的具体物件', '台词拍：只写说话那一瞬间']
 }
 
 async function aiWrite(field: BeatWriteField, brief: string) {
@@ -1658,8 +1972,17 @@ async function aiWrite(field: BeatWriteField, brief: string) {
     message.warning('请先在「模型设置」里配置文本模型')
     return
   }
+  const who = activePerfChar.value
+  if (field === 'visualDesc' && !who) {
+    message.warning('先在卡片上选一个角色 tab —— 画面四块是按角色写的')
+    return
+  }
   aiBusy.value = field
   try {
+    // 按角色的四块：把当前这个角色的表演当上下文，写回来也只落他这一格
+    const currentVisual = who
+      ? composePerfText({ [who.id]: perfOf(who.id) }, nameOf)
+      : ''
     const text = await pipeline.writeBeatField({
       field,
       beat: {
@@ -1669,22 +1992,29 @@ async function aiWrite(field: BeatWriteField, brief: string) {
         voiceMode: b.value.voiceMode,
         frames: frames.value,
         fps: props.settings.fps,
-        current: field === 'direction' ? dDirection.value : dVisual.value
+        current: field === 'direction' ? dDirection.value : currentVisual
       },
       scene: sceneName.value ?? undefined,
       cast: aiCast.value,
       prevTitle: props.prevTitle,
       nextTitle: props.nextTitle,
-      requirement: brief || undefined,
+      requirement:
+        [brief, who ? `只写「${who.name}」这一个角色在这个镜头里的四块` : '']
+          .filter(Boolean)
+          .join('；') || undefined,
       // 细节填充固定产中文底稿，不跟随 workLanguage（英文由④本地化产生）
       language: 'zh'
     })
     // 写本地草稿再 flush：store 那一路有防抖，直接 emit 会被下一拍的回声盖掉
-    if (field === 'direction') dDirection.value = text
-    else dVisual.value = text
+    if (field === 'direction') {
+      dDirection.value = text
+    } else if (!applyVisualText(text)) {
+      message.warning('当前停在「场景」tab，AI 不知道该写给谁')
+      return
+    }
     dirty = true
     flush()
-    message.success(field === 'direction' ? '镜头描述已写入' : '画面描述已写入')
+    message.success(field === 'direction' ? '镜头描述已写入' : '画面四块已写入')
   } catch (e) {
     message.error((e as Error).message || '生成失败', { duration: 8000 })
   } finally {
@@ -1699,7 +2029,7 @@ onBeforeUnmount(() => {
 
 /* ------------------------------ 键盘串联 ------------------------------ */
 
-function jumpToNext(field: 'direction' | 'visualDesc', ev: KeyboardEvent) {
+function jumpToNext(field: 'direction', ev: KeyboardEvent) {
   flush()
   const nodes = Array.from(
     document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
@@ -1720,11 +2050,17 @@ function onDirectionKey(ev: KeyboardEvent) {
   jumpToNext('direction', ev)
 }
 
-function onVisualKey(ev: KeyboardEvent) {
+/** 角色表演四块：回车在**本卡这个角色**的四个框里往下走，不跨卡（别的卡可能停着别的角色） */
+function onPerfKey(ev: KeyboardEvent) {
   if (ev.key !== 'Enter' || ev.isComposing) return
-  if (!(ev.ctrlKey || ev.metaKey)) return
   ev.preventDefault()
-  jumpToNext('visualDesc', ev)
+  flush()
+  const root = (ev.target as HTMLElement | null)?.closest('.ebc-perf')
+  const nodes = Array.from(root?.querySelectorAll<HTMLInputElement>('.ebc-perf-grid input') ?? [])
+  const i = nodes.indexOf(ev.target as HTMLInputElement)
+  if (i < 0 || i >= nodes.length - 1) return
+  nodes[i + 1].focus()
+  nodes[i + 1].select()
 }
 
 /* ------------------------------- 写入 ------------------------------- */
@@ -2092,10 +2428,9 @@ function setEnriched(v: boolean) {
       <div class="ebc-texts">
         <div class="ebc-f" data-ef="direction">
           <!--
-            这两个框没有标签：一个摄像机、一个图片，图标自己就把"写机位还是写画面"
-            说完了，再压一行「镜头描述（英文）」纯属重复 —— 卡片本来就窄，
-            两行标签占掉的高度够多写一行的。英文这件事交给占位文案和 title。
-            两颗图标都是按钮：摄像机开镜头模板库，图片开动作分镜模板库。
+            镜头描述只有一栏：没有标签，一个摄像机图标就把"写机位"说完了，
+            再压一行「镜头描述（英文）」纯属重复 —— 卡片本来就窄。英文这件事
+            交给占位文案和 title。图标是按钮：点它开通用镜头模板库。
           -->
           <n-input
             class="ebc-in"
@@ -2136,48 +2471,139 @@ function setEnriched(v: boolean) {
             </template>
           </n-input>
         </div>
-        <div class="ebc-f" data-ef="visualDesc">
+      </div>
+
+      <!--
+        角色表演四块：每张卡片（一拍）各存一份，按角色分小 tab；
+        始终有最后一个「场景」tab —— 场景是全片共用的，在哪张卡上写都一样。
+        角色四块合成整段（主体、位移、动作、表情、视线）并进 visualDesc（下游只读整段）；
+        场景总述只落在场景实体的 subject_definitions 行上，标 NA 就不写这一行。
+      -->
+      <div class="ebc-f ebc-perf" data-ef="perf">
+        <div class="ebc-perf-bar">
+          <button
+            type="button"
+            class="ebc-in-ico ebc-in-ico-btn"
+            title="打开动作分镜库（招式 / 攻防 / 特效，默认动作线，可模糊搜索）：选中的那一句写进当前角色的四块"
+            aria-label="打开动作分镜库"
+            @click.stop="openTemplates('action')"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+              <circle cx="9" cy="9" r="2" />
+              <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
+            </svg>
+          </button>
+          <div class="ebc-perf-tabs">
+            <button
+              v-for="c in perfChars"
+              :key="c.id"
+              type="button"
+              class="ebc-perf-tab"
+              :class="{ 'is-on': activePerf === c.id }"
+              :aria-pressed="activePerf === c.id"
+              :title="`${c.name} 在这个镜头里怎么演`"
+              @click="activePerf = c.id"
+            >
+              <span class="ebc-perf-name">{{ c.name }}</span>
+              <span class="ebc-perf-cnt" :class="{ 'is-full': perfFilled(c.id) >= 4 }">{{ perfFilled(c.id) }}/4</span>
+            </button>
+            <button
+              type="button"
+              class="ebc-perf-tab is-scene"
+              :class="{ 'is-on': activePerf === 'scene' }"
+              :aria-pressed="activePerf === 'scene'"
+              title="全片场景总述：在哪张卡上写都一样；没有变化就标 NA"
+              @click="activePerf = 'scene'"
+            >
+              <span class="ebc-perf-name">场景</span>
+              <span
+                class="ebc-perf-cnt"
+                :class="{ 'is-na': isScenePerfNA(sceneValue), 'is-full': !isScenePerfNA(sceneValue) && !!sceneValue.trim() }"
+              >{{ isScenePerfNA(sceneValue) ? 'NA' : sceneValue.trim() ? '已写' : '空' }}</span>
+            </button>
+          </div>
+          <AiWrite
+            variant="chip"
+            label="AI 写"
+            title="画面四块"
+            hint="按当前 tab 的角色写四行：动作 / 表情 / 视线 / 位移。位移写位置变化；没有变化就照写上一拍结束时的位置，不要用「站着 / 坐着」兜底。"
+            :presets="AI_PRESETS.visualDesc"
+            :busy="aiBusy === 'visualDesc'"
+            :disabled="!provider.ready || !activePerfChar || (!!aiBusy && aiBusy !== 'visualDesc')"
+            :disabled-reason="
+              !provider.ready ? '还没配置文本模型' : !activePerfChar ? '先选一个角色 tab' : '另一个字段正在生成'
+            "
+            :placement="'bottom-end'"
+            @run="(brief: string) => aiWrite('visualDesc', brief)"
+          />
+        </div>
+
+        <div v-if="activePerf === 'scene'" class="ebc-perf-scene">
           <n-input
-            class="ebc-in is-area"
+            class="ebc-in ebc-perf-area"
             size="small"
             type="textarea"
-            :rows="2"
-            :value="dVisual"
-            title="画面描述（英文）：这一帧里发生什么"
-            placeholder="she leans against the wall, retaining the reference costume details"
-            :input-props="{ onKeydown: onVisualKey }"
-            @update:value="(v: string) => { dVisual = v; touch() }"
+            :autosize="{ minRows: 2, maxRows: 6 }"
+            :value="sceneValue"
+            placeholder="全片的场景与氛围：地点、时间、光线、天气、雨水、地面、背景……没有变化就点 NA"
+            :maxlength="200"
+            @update:value="setScene"
+            @blur="commitScene"
+          />
+          <button
+            type="button"
+            class="ebc-perf-na"
+            :class="{ 'is-on': isScenePerfNA(sceneValue) }"
+            :aria-pressed="isScenePerfNA(sceneValue)"
+            title="全片场景没有变化：不再往提示词里写场景行（再点一下恢复原来的句子）"
+            @click.stop="toggleSceneNA"
+          >NA</button>
+        </div>
+
+        <div v-else class="ebc-perf-grid">
+          <n-input
+            v-for="f in VISUAL_FIELDS"
+            :key="f.part"
+            class="ebc-in"
+            size="small"
+            :value="perfOf(activePerf)[f.part]"
+            :title="f.tip"
+            :placeholder="f.ph"
+            :maxlength="80"
+            :input-props="{ onKeydown: onPerfKey }"
+            @update:value="(v: string) => setPerfPart(f.part, v)"
             @blur="flush"
           >
             <template #prefix>
-              <!-- 这颗图片图标同样不只是装饰：点它开动作分镜库（招式 / 攻防，可模糊搜索） -->
-              <button
-                type="button"
-                class="ebc-in-ico ebc-in-ico-btn"
-                title="打开动作分镜库（招式 / 攻防 / 特效，默认动作线，可模糊搜索）"
-                aria-label="打开动作分镜库"
-                @click.stop="openTemplates('action')"
-              >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
-                  <circle cx="9" cy="9" r="2" />
-                  <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
-                </svg>
-              </button>
+              <span class="ebc-vis-tag">{{ f.label }}</span>
             </template>
-            <template #suffix>
-              <AiWrite
-                title="画面描述"
-                hint="只写画面上看得见的东西：姿态、表情、道具、光线；不写机位与台词。"
-                :presets="AI_PRESETS.visualDesc"
-                :busy="aiBusy === 'visualDesc'"
-                :disabled="!provider.ready || (!!aiBusy && aiBusy !== 'visualDesc')"
-                :disabled-reason="provider.ready ? '另一个字段正在生成' : '还没配置文本模型'"
-                :placement="'bottom-end'"
-                @run="(brief: string) => aiWrite('visualDesc', brief)"
-              />
+            <template v-if="f.part === 'displacement'" #suffix>
+              <span class="ebc-vis-still">
+                <n-popover v-model:show="moreDisplacementOpen" trigger="click" placement="bottom-end">
+                  <template #trigger>
+                    <button type="button" class="ebc-vis-still-btn" @click.stop>常用…</button>
+                  </template>
+                  <div class="ebc-vis-more">
+                    <button
+                      v-for="w in DISPLACEMENT_PRESETS"
+                      :key="w"
+                      type="button"
+                      class="ebc-vis-more-btn"
+                      :class="{ 'is-on': perfOf(activePerf).displacement === w }"
+                      @click.stop="pickDisplacement(w)"
+                    >{{ w }}</button>
+                  </div>
+                </n-popover>
+              </span>
             </template>
           </n-input>
+        </div>
+
+        <!-- 合成结果：所有角色的四块拼成的整段，就是这一拍照写进库里的画面描述 -->
+        <div class="ebc-perf-out" :title="`下游画面描述 = ${composedText || composedHint}`">
+          <span class="ebc-perf-out-lb">合成</span>
+          <span class="ebc-perf-out-txt" :class="{ 'is-empty': !composedText }">{{ composedText || composedHint }}</span>
         </div>
       </div>
     </div>
@@ -3163,11 +3589,206 @@ function setEnriched(v: boolean) {
 
 .ebc-texts {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
-  /* 标签去掉之后，两个框之间就只剩这点间隙了：跟下面「素材」块的 9px 对齐，
-     整张卡从上到下一个节奏，不会有一处突然贴住。 */
+  grid-template-columns: minmax(0, 1fr);
+  /* 镜头描述独占一行：画面四块已经并进下面按角色的小 tab 里，不再分左右两栏 */
   gap: 9px 10px;
   margin-top: 9px;
+}
+
+/* ---------------- 画面四块（动作 / 表情 / 视线 / 位移，按角色） ---------------- */
+.ebc-vis-tag {
+  font-size: var(--fs-sm);
+  color: var(--muted-2);
+  line-height: 1;
+  white-space: nowrap;
+  padding-right: 3px;
+}
+.ebc-vis-still {
+  display: flex;
+  gap: 1px;
+}
+.ebc-vis-still-btn {
+  border: 0;
+  background: none;
+  padding: 0 3px;
+  border-radius: 3px;
+  color: var(--muted-3);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ebc-vis-still-btn:hover {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.ebc-vis-still-btn.is-on {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.ebc-vis-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 220px;
+}
+.ebc-vis-more-btn {
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  padding: 1px 7px;
+  border-radius: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ebc-vis-more-btn:hover {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.ebc-vis-more-btn.is-on {
+  color: var(--accent-ink);
+  border-color: var(--accent-ink);
+  font-weight: 600;
+}
+
+/* ------------ 角色表演四块（卡片内小 tab：每个角色一个 + 场景） ------------ */
+.ebc-perf {
+  margin-top: 9px;
+  min-width: 0;
+}
+.ebc-perf-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-bottom: 5px;
+}
+.ebc-perf-bar .ebc-in-ico {
+  margin-right: 1px;
+}
+/* 角色多的时候 tab 自己横向滚，不把右边的 AI 写挤走、也不换行 */
+.ebc-perf-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ebc-perf-tabs::-webkit-scrollbar {
+  display: none;
+}
+/* 小 tab 走胶囊：比阶段 tab 小一号，不抢「画面四块」那一行的视线 */
+.ebc-perf-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  max-width: 140px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted-2);
+  font-size: var(--fs-sm);
+  line-height: 18px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.ebc-perf-tab:hover {
+  color: var(--accent-ink);
+  border-color: var(--line-strong);
+}
+.ebc-perf-tab.is-on {
+  color: var(--accent-ink);
+  font-weight: 600;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.ebc-perf-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ebc-perf-cnt {
+  font-size: 10px;
+  color: var(--muted-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ebc-perf-cnt.is-full {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.ebc-perf-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px 8px;
+}
+.ebc-perf-grid :deep(.n-input__prefix) {
+  margin-right: 1px;
+}
+.ebc-perf-scene {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.ebc-perf-area {
+  flex: 1;
+  min-width: 0;
+}
+.ebc-perf-na {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.ebc-perf-na:hover {
+  color: var(--accent-ink);
+  border-color: var(--line-strong);
+}
+.ebc-perf-na.is-on {
+  color: var(--accent-ink);
+  font-weight: 600;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+/* 合成行：所有角色四块拼成的整段，就是下游会用的画面描述原文 */
+.ebc-perf-out {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  min-width: 0;
+}
+.ebc-perf-out-lb {
+  flex: 0 0 auto;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--muted-3);
+}
+.ebc-perf-out-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.ebc-perf-out-txt.is-empty {
+  color: var(--muted-3);
 }
 
 /*
@@ -3234,14 +3855,6 @@ function setEnriched(v: boolean) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 3px;
-}
-/* 多行框：图标对齐第一行，跟着框高居中会飘到两行正中间，像另一个控件。
-   7px = 框内上内边距 + 半行高，减图标半高（实测对齐第一行文字中线）。 */
-.ebc-in.is-area :deep(.n-input__prefix) {
-  align-self: flex-start;
-}
-.ebc-in.is-area .ebc-in-ico {
-  margin-top: 7px;
 }
 .ebc-foot {
   display: flex;

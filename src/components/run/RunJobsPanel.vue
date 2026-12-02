@@ -25,6 +25,7 @@ import { useAssemblyStore } from '@/stores/assembly'
 import { useWorkflowStore } from '@/stores/workflow'
 import { useRunStore } from '@/stores/run'
 import { useGateStore } from '@/stores/gate'
+import { useEffectiveRun } from '@/composables/useEffectiveRun'
 import { setStorageProject } from '@/db'
 import { packSegmentOf } from '@/domain/packInput'
 import {
@@ -35,6 +36,7 @@ import {
   type PackBuildInput
 } from '@/domain/pack'
 import { resolveWorkflowName } from '@/domain/run'
+import { modelExtrasOf, passModelKnobsOf } from '@/domain/workflow'
 import { countsText, stageText } from '@/domain/runStatus'
 import { serverById, serverByUrl } from '@/domain/comfyServer'
 
@@ -137,9 +139,9 @@ const schema = computed(() => project.fieldSchema)
 /** 全应用共用 store 里的那一份段视图：这里不再各自重算 284 段 */
 const views = computed(() => assembly.segmentViews)
 
-const cfg = computed(() =>
-  (episodeId.value ? run.configForEpisode(episodeId.value) : null) ?? run.active
-)
+/** 这一集的有效模板 + 完整运行参数（模板全局唯一，本集改动走草稿） */
+const eff = useEffectiveRun(() => episodeId.value)
+const cfg = eff.config
 
 const canvas = computed(() => ({
   width: cfg.value?.width ?? DEFAULT_OUTPUT_WIDTH,
@@ -191,28 +193,33 @@ async function buildPack() {
   return pack.value
 }
 
-/* ------------------------------ 模板与配置 ------------------------------ */
+/* ------------------------------ 模板 ------------------------------ */
 
 const templateOptions = computed(() =>
   workflow.templates.map((t) => ({ label: t.name, value: t.id }))
 )
-const templateId = ref<string | null>(null)
-const template = computed(
-  () => workflow.templates.find((t) => t.id === templateId.value) ?? workflow.active
-)
-
-const configOptions = computed(() => run.configs.map((c) => ({ label: c.name, value: c.id })))
-const configId = ref<string | null>(null)
-const runCfg = computed(() => run.configs.find((c) => c.id === configId.value) ?? cfg.value)
+/** 模板 + 完整的统一运行参数（同一份） */
+const template = eff.template
+/** 选模板 = 切全局 active；本集重新按新模板起步 */
+const templateId = computed<string | null>({
+  get: () => template.value?.id ?? null,
+  set: (id) => {
+    if (!id) return
+    workflow.select(id)
+    if (episodeId.value) workflow.resetDraft(episodeId.value)
+  }
+})
+/** 提交摘要里引用的那份运行参数 */
+const runCfg = cfg
 
 /* --------------------------- 出片机器（多台可选） --------------------------- */
 
 /**
  * 这一跑打哪台机器。
  *
- * 和「运行配置」分开：配置决定**怎么跑**（卡数、步数、模型），这里决定
- * **在哪跑**。同一套配置今天在 4090 上跑一版、明天在 A100 上跑一版，
- * 不需要复制配置，也不会把参数改乱。
+ * 和「模板参数」分开：参数决定**怎么跑**（卡数、步数、模型），这里决定
+ * **在哪跑**。同一套参数今天在 4090 上跑一版、明天在 A100 上跑一版，
+ * 不需要复制参数，也不会把参数改乱。
  */
 const serverId = ref<string | null>(null)
 const serverOptions = computed(() =>
@@ -264,19 +271,6 @@ function plainHost(url: string): string {
 }
 
 
-watch(
-  () => [workflow.templates.length, episodeId.value],
-  () => {
-    if (!templateId.value) {
-      const bound = episodeId.value ? workflow.templateForEpisode(episodeId.value) : null
-      templateId.value = bound?.id ?? workflow.activeId
-    }
-    const boundCfg = episodeId.value ? run.configForEpisode(episodeId.value) : null
-    configId.value = boundCfg?.id ?? run.activeId
-  },
-  { immediate: true }
-)
-
 const cacheDir = computed(() =>
   runCfg.value
     ? resolveWorkflowName(runCfg.value, project.current?.name ?? '')
@@ -284,23 +278,6 @@ const cacheDir = computed(() =>
 )
 
 /* ------------------------------ 提交 ------------------------------ */
-
-/**
- * 跟随左栏选中的运行配置。
- *
- * run.load() 是异步的：本组件 immediate 那次执行时 activeId 还是 null，
- * 于是"运行配置"下拉一直停在"请选择"——明明左边已经选好一个，右边还要再选一次。
- * 这里补一条跟随：左边换配置，右边提交的就是那一个；用户仍可在这里临时改。
- */
-watch(
-  () => run.activeId,
-  (id) => {
-    if (!id) return
-    const bound = episodeId.value ? run.configForEpisode(episodeId.value) : null
-    configId.value = bound?.id ?? id
-  },
-  { immediate: true }
-)
 
 /**
  * 内容门禁：这一集本身还不够出片。
@@ -330,7 +307,6 @@ const submitBlockers = computed(() => {
   if (!episodeId.value) out.push('还没选集')
   if (episodeId.value && !views.value.length) out.push('这一集还没有可交付的段')
   if (!template.value) out.push('选用的模板找不到了')
-  if (!runCfg.value) out.push('没有运行配置')
   if (!serverId.value) out.push('没有选出片服务（h3svc）')
   return out
 })
@@ -353,6 +329,8 @@ async function submit() {
     }
     const built = pack.value ?? (await buildPack())
     if (!built) return
+    // 模型配置在模板节点上（一采 model / 二采 model_b），h3svc 只认 extras 里的两套旋钮
+    const knobs = modelExtrasOf(passModelKnobsOf(tpl.api, tpl.values))
     const job = await run.submit({
       episodeId: episodeId.value,
       episodeName: project.current?.name ?? '',
@@ -360,7 +338,7 @@ async function submit() {
       timeline: built.timeline,
       // 素材本体永远要传：时间线里只有文件名，对面磁盘上没有就找不到
       packBlob: built.blob,
-      config: rc,
+      config: { ...rc, extras: { ...(rc.extras ?? {}), ...knobs } },
       // 这一跑打在哪台上：只换落点，参数还是这套配置的
       serverId: serverId.value
     })
@@ -454,12 +432,8 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
             <n-select v-model:value="episodeId" :options="episodeOptions" size="small" />
           </label>
           <label class="f">
-            <span class="f-label">工作流模板</span>
+            <span class="f-label">模板</span>
             <n-select v-model:value="templateId" :options="templateOptions" size="small" />
-          </label>
-          <label class="f">
-            <span class="f-label">运行配置</span>
-            <n-select v-model:value="configId" :options="configOptions" size="small" />
           </label>
           <label class="f">
             <span class="f-label">出片机器</span>
@@ -467,7 +441,7 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
               v-model:value="serverId"
               :options="serverOptions"
               size="small"
-              placeholder="选一台 ComfyUI"
+              placeholder="选一台出片服务"
             />
           </label>
         </div>
@@ -523,14 +497,6 @@ function duration(job: { startedAt: number | null; endedAt: number | null }): st
               提交运行
             </n-button>
             <n-button size="small" quaternary @click="buildPack">先编一次导演包</n-button>
-            <n-button
-              v-if="episodeId && configId"
-              size="small"
-              quaternary
-              @click="run.bindEpisode(episodeId!, configId)"
-            >
-              把这套配置绑到这一集
-            </n-button>
             <span v-if="pack" class="muted" style="font-size: var(--fs-base)">
               已编 {{ pack.filename }}（{{ (pack.blob.size / 1024 / 1024).toFixed(2) }} MB）
             </span>

@@ -819,6 +819,8 @@ function composePromptWhite(tpl: ShotTemplate, cast: TemplateCastMember[]): stri
   const group = tpl.cast === 'many' ? tpl.stage.group : null
   const pictures = picturePlan(named, cast)
   const lines: string[] = []
+  // 人改过就用他写的那段；没改过就按槽位现拼（两份说的是同一件事）
+  const brief = tpl.prompt.locked && tpl.prompt.text.trim() ? tpl.prompt.text.trim() : briefWhite(tpl)
 
   lines.push('subject_definitions:')
   if (!named.length) lines.push('（本模板只用背景人群，不定义具名主体）')
@@ -841,12 +843,10 @@ function composePromptWhite(tpl: ShotTemplate, cast: TemplateCastMember[]): stri
   if (!named.length) lines.push('无具名主体需要保持。')
   named.forEach((_seed, index) => {
     lines.push(
-      `<Subject ${index + 1}> (appears in [Shot 1]): 与 subject_definitions 完全一致，外观、服装、音色不随模板改变。`
+      `<Subject ${index + 1}> (appears in [Shot 1]): fully_preserved - 外观、服装与音色按 subject_definitions 完整保留，不随模板改变。`
     )
   })
 
-  // 人改过就用他写的那段；没改过就按槽位现拼（两份说的是同一件事）
-  const brief = tpl.prompt.locked && tpl.prompt.text.trim() ? tpl.prompt.text.trim() : briefWhite(tpl)
   lines.push('', 'detailed_description:', ...brief.split('\n'))
 
   lines.push('', 'overall_soundscape:', 'N/A', '', 'non_diegetic_music:', 'N/A')
@@ -868,6 +868,8 @@ function composePromptTemplate(tpl: ShotTemplate, cast: TemplateCastMember[]): s
   const group = tpl.cast === 'many' ? tpl.stage.group : null
   const pictures = picturePlan(named, cast)
   const lines: string[] = []
+  // 与白模同一条：手改过就用他写的那段，没改过就按指令 + 画面描述现拼
+  const brief = tpl.prompt.locked && tpl.prompt.text.trim() ? tpl.prompt.text.trim() : briefPrompt(tpl)
 
   lines.push('subject_definitions:')
   named.forEach((seed, index) => {
@@ -888,12 +890,10 @@ function composePromptTemplate(tpl: ShotTemplate, cast: TemplateCastMember[]): s
   lines.push('', 'retention_analysis:')
   named.forEach((_seed, index) => {
     lines.push(
-      `<Subject ${index + 1}> (appears in [Shot 1]): 与 subject_definitions 完全一致，外观、服装、音色不随模板改变。`
+      `<Subject ${index + 1}> (appears in [Shot 1]): fully_preserved - 外观、服装与音色按 subject_definitions 完整保留，不随模板改变。`
     )
   })
 
-  // 与白模同一条：手改过就用他写的那段，没改过就按指令 + 画面描述现拼
-  const brief = tpl.prompt.locked && tpl.prompt.text.trim() ? tpl.prompt.text.trim() : briefPrompt(tpl)
   lines.push('', 'detailed_description:', ...brief.split('\n'))
 
   lines.push('', 'overall_soundscape:', 'N/A', '', 'non_diegetic_music:', 'N/A')

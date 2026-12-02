@@ -52,6 +52,13 @@ SECOND_STAGE_OFF = "off"
 SECOND_STAGE_PAIR = "pair"
 SECOND_STAGE_DIRECT = "direct"
 
+#: h3svc 只有两个 checkpoint；模型配置里的 unet 文件名由前端折算成这两个之一。
+CHECKPOINTS = ("ref2va", "fl2va")
+#: extras 里属于「两套模型配置」的键，其余键 h3svc 没有对应字段。
+#: ``te_backend`` 是整 job 级的文本编码器（一二采共用），一采写在顶层。
+MODEL_EXTRA_KEYS = {"model", "loras", "attention_backend", "te_backend",
+                    "second_model", "second_loras", "second_attention_backend"}
+
 _UPSCALE_MODES = {"megapixels", "p", "scale by multiplier", "target dimensions"}
 _VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".mpg", ".mpeg"}
 _AUDIO_SUFFIXES = {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
@@ -232,6 +239,7 @@ def _keyframes_of(segment: dict[str, Any], uploaded: set[str] | None) -> list[di
         row = _file_row(item, "image", uploaded)
         if row is None:
             continue
+        row["index"] = _int(item.get("index"), 0)
         row["frame_index"] = max(0, _int(item.get("frameIdx"), 0))
         row["noise_aug"] = _noise_aug(item)
         row["fit"] = "center"
@@ -240,6 +248,7 @@ def _keyframes_of(segment: dict[str, Any], uploaded: set[str] | None) -> list[di
         row = _file_row(item, "video", uploaded)
         if row is None:
             continue
+        row["index"] = _int(item.get("index"), 0)
         row["frame_index"] = max(0, _int(item.get("frameIdx"), 0))
         row["noise_aug"] = _noise_aug(item)
         out.append(row)
@@ -247,6 +256,7 @@ def _keyframes_of(segment: dict[str, Any], uploaded: set[str] | None) -> list[di
         row = _file_row(item, "audio", uploaded)
         if row is None:
             continue
+        row["index"] = _int(item.get("index"), 0)
         row["frame_index"] = max(0, _int(item.get("frameIdx"), 0))
         row["noise_aug"] = 1.0
         out.append(row)
@@ -310,6 +320,51 @@ def _rewrite_pictures(prompt: str, mapping: dict[int, int]) -> str:
         return f"<Picture {new}>" if new is not None else match.group(0)
 
     return _PICTURE_TAG.sub(repl, prompt)
+
+
+def _apply_model_extras(
+    body: dict[str, Any], extras: dict[str, Any], *, second: bool = True
+) -> list[str]:
+    """两套模型配置（extras）→ 请求体。
+
+    一采用顶层 ``model`` / ``loras`` / ``attention_backend``，二采用
+    ``second.model`` / ``second.loras`` / ``second.attention_backend``。
+    ``model`` 就是服务上的 unet 文件名（下拉里选的那个），原样发过去；h3svc
+    自己按文件名对到 checkpoint。二采关着时连配置一起收掉：h3svc 会当场校验
+    LoRA 文件，二采根本不跑却因为「二采那一路的文件不存在」整跑 400，没有道理。
+    ``extras`` 里放不下的键由调用方记进提示。
+    """
+    model = str(extras.get("model") or "").strip()
+    if model:
+        body["model"] = model
+    loras = extras.get("loras")
+    # `[]` 是「这一路显式不加 LoRA」，字段缺省才是「走服务默认（按模型种类）」，
+    # 两者不能折叠：以前把空列表丢掉，用户选了"不加"还是会被套上生产 LoRA
+    if isinstance(loras, list):
+        body["loras"] = loras
+    attention = str(extras.get("attention_backend") or "").strip()
+    if attention:
+        body["attention_backend"] = attention
+    # 整 job 级文本编码器（native / pk）：一二采共用，写顶层
+    te_backend = str(extras.get("te_backend") or "").strip()
+    if te_backend:
+        body["te_backend"] = te_backend
+
+    if second:
+        block = body.get("second") if isinstance(body.get("second"), dict) else {}
+        second_loras = extras.get("second_loras")
+        if isinstance(second_loras, list):
+            block["loras"] = second_loras
+        second_attention = str(extras.get("second_attention_backend") or "").strip()
+        if second_attention:
+            block["attention_backend"] = second_attention
+        second_model = str(extras.get("second_model") or "").strip()
+        if second_model:
+            block["model"] = second_model
+        if block:
+            body["second"] = block
+    return [key for key in sorted(extras)
+            if key not in MODEL_EXTRA_KEYS and extras.get(key) not in (None, "", [], {})]
 
 
 def build_series(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -377,8 +432,12 @@ def build_series(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 "提示词里的编号也按剩余素材重排过。"
             )
 
-    # 一采自定义 sigmas（空 = 交给服务默认调度）
+    # 一采自定义 sigmas（空 = 交给服务默认调度）。面板上的「用 sigmas」关着时
+    # 文本只是留着下次开，不能悄悄生效 —— 和「沿用配方重跑」的 use_sigmas 同口径。
     sigmas = str(config.get("sigmas") or "").strip()
+    if sigmas and config.get("useSigmas") is not True:
+        notes.append("「用 sigmas」关着，这一次按步数 + 调度器生成调度（文本框内容没发）。")
+        sigmas = ""
     if sigmas:
         body["pass1"] = {"sigmas": sigmas}
 
@@ -394,9 +453,9 @@ def build_series(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     run_model = str(config.get("runModel") or "").strip()
     if run_model:
         body["run_model"] = run_model
-    second_model = str(config.get("secondRunModel") or "").strip()
-    if second_model:
-        body["second_run_model"] = second_model
+    # 二采 checkpoint 走 second.model（extras.second_model）；second_run_model 是
+    # 导演台的「模型支路」名，现在两套配置各自带 checkpoint，再发会被当成 same
+    # 覆盖掉显式配置，所以这里不再发。
     if stage != SECOND_STAGE_OFF:
         body["upscale"] = _upscale_of(config)
 
@@ -443,17 +502,25 @@ def build_series(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     # 否则「总开关开着、但没有段挂钩」也会让 h3svc 按上下文窗口预检帧长，
     # 把合法短片误拦成「导出不足 34 帧」。
     continuity_on = any(row.get("continuity") is True for row in cleaned)
+    overlap = _int(output.get("continuityOverlapFrames"), 22)
+    redraw = _num(output.get("continuityRedraw"), 0.1)
+    # 导演台（Opt）的判据只看重绘幅度：`continuity_redraw > 0` 走锥形重绘
+    # （continue），否则走官方 Guide 锚点（guide）。`continuityMode` 在导演台
+    # 里是摆设（剧本台的包恒写 "guide"），照它翻译会让 h3svc 走进导演台从不
+    # 走的那条路 —— 锚点和 latent 头同时写 = 两个都做 = 都不做。
     continuity: dict[str, Any] = {
         "enabled": continuity_on,
-        "mode": "guide",
+        "mode": "continue" if redraw > 0 else "guide",
     }
-    overlap = _int(output.get("continuityOverlapFrames"), 22)
     if overlap >= 22:
         continuity["context_frames"] = overlap
-    redraw = _num(output.get("continuityRedraw"), 0.1)
     continuity["seam_min"] = round(_clamp(redraw, 0.0, 0.95), 4)
-    if str(output.get("continuityMode") or "").strip() == "continue":
-        continuity["mode"] = "continue"
+    # 「引用上段」参考的是上游**成品尾**（整段跑完的终态 x0），不是上游第 1 步的
+    # 粗估计。这正是导演台取「上游尾」的语义，也是逐位验收实际证明的那一档
+    # （_six_director.py：SIX_X0_LAG=成品）。h3svc 不收到 x0_lag 时默认 1 —— 取
+    # 上游第 1 步 x0（σ≈1 的粗头），接缝就会像硬切。这里显式发「成品」。
+    if continuity_on:
+        continuity["x0_lag"] = "成品"
     body["continuity"] = continuity
 
     episode = str(meta.get("episodeId") or "").strip()
@@ -474,22 +541,24 @@ def build_series(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         if wanted and len(wanted) < len(cleaned):
             body["indices"] = wanted
 
-    cards = parse_cards(config.get("cards"))
-    if cards:
-        body["pipeline_cards"] = cards
+    raw_cards = config.get("cards")
+    if raw_cards is not None:
+        text = raw_cards.strip() if isinstance(raw_cards, str) else raw_cards
+        if text != "":
+            # 「关闭」= 显式空列表（只跑发起任务的那张卡）；只有省略这个字段
+            # 才表示"全部副本"。以前把关闭折叠成不传，等于反向打开了所有卡。
+            body["pipeline_cards"] = parse_cards(raw_cards)
     split = str(config.get("split") or "").strip()
     if split:
         body["pipeline_split"] = split
 
     extras = config.get("extras") if isinstance(config.get("extras"), dict) else {}
-    attention = str(extras.get("attention_backend") or "").strip()
-    if attention:
-        body["attention_backend"] = attention
-    loras = extras.get("loras")
-    if isinstance(loras, list) and loras:
-        body["loras"] = loras
-    elif extras:
-        notes.append("运行配置 extras 里除 attention_backend / loras 外的旋钮，h3svc 没有对应字段。")
+    leftovers = _apply_model_extras(body, extras, second=stage != SECOND_STAGE_OFF)
+    if leftovers:
+        notes.append(
+            "运行配置 extras 里除两套模型配置（model / loras / attention_backend / "
+            f"second_model / second_loras / second_attention_backend）外的旋钮，"
+            f"h3svc 没有对应字段：{', '.join(leftovers)}。")
 
     return body, notes
 
@@ -541,11 +610,14 @@ def _apply_inputs(body: dict[str, Any], inputs: dict[str, Any]) -> None:
         body["ref_max_size"] = int(
             _clamp(_int(inputs["ref_max_size"], 1024), 32, 8192))
     if "pipeline_cards" in inputs:
-        cards = parse_cards(inputs.get("pipeline_cards"))
-        if cards:
-            body["pipeline_cards"] = cards
-        else:
+        raw_cards = inputs.get("pipeline_cards")
+        blank = raw_cards is None or (
+            isinstance(raw_cards, str) and not raw_cards.strip())
+        if blank:
             body.pop("pipeline_cards", None)
+        else:
+            # 同 build_series：「关闭」要落成 []（单卡），不能当成未指定。
+            body["pipeline_cards"] = parse_cards(raw_cards)
     if "pipeline_split" in inputs:
         split = str(inputs.get("pipeline_split") or "").strip()
         if split:
@@ -555,9 +627,6 @@ def _apply_inputs(body: dict[str, Any], inputs: dict[str, Any]) -> None:
     run_model = str(inputs.get("run_model") or "").strip()
     if run_model:
         body["run_model"] = run_model
-    second_model = str(inputs.get("second_run_model") or "").strip()
-    if second_model:
-        body["second_run_model"] = second_model
     if inputs.get("second_seed") is not None:
         body["second_seed"] = second_seed_of({"secondSeed": inputs.get("second_seed")})
     if "use_sigmas" in inputs and inputs.get("use_sigmas") is not True:
@@ -607,6 +676,7 @@ def patch_series(
             SECOND_STAGE_PAIR if patch["secondOnly"] else SECOND_STAGE_OFF)
         if out["second_stage"] == SECOND_STAGE_OFF:
             out.pop("upscale", None)
+            out.pop("second", None)
 
     sp = patch.get("secondPass")
     if isinstance(sp, dict) and sp:
@@ -628,6 +698,14 @@ def patch_series(
             out["upscale"] = _upscale_of(sp)
         else:
             out.pop("upscale", None)
+            out.pop("second", None)
+        if isinstance(sp.get("extras"), dict):
+            # 交付页这次改的模型配置（两套）随 secondPass 一起过来
+            _apply_model_extras(out, sp["extras"], second=stage != SECOND_STAGE_OFF)
+    knobs = patch.get("modelKnobs")
+    if isinstance(knobs, dict):
+        _apply_model_extras(
+            out, knobs, second=out.get("second_stage") != SECOND_STAGE_OFF)
 
     picks = patch.get("onlySegments")
     if isinstance(picks, (list, tuple)):
@@ -906,6 +984,15 @@ def health(http: HttpCall, base: str, *, timeout: float = 8.0) -> dict[str, Any]
     return _json_request(http, base, "GET", "/v1/health", timeout=timeout, action="健康检查")
 
 
+def models(http: HttpCall, base: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    """这台 h3svc 自己的清单：可用模型 / LoRA / Star7 加速 / 参数枚举。
+
+    模型配置面板的候选全部来自这里，不再扫本机磁盘、也不再问 ComfyUI ——
+    多台服务各自装的东西不一样，面板显示的必须是**这一台**真有的。
+    """
+    return _json_request(http, base, "GET", "/v1/models", timeout=timeout, action="读取模型清单")
+
+
 def clear_cache(
     http: HttpCall,
     base: str,
@@ -976,6 +1063,11 @@ def _status_query(source: str | None, indices: Iterable[int] | None) -> str:
 
 def file_path(job_id: str, name: str) -> str:
     return f"{GENERATIONS}/{quote(str(job_id))}/files/{quote(str(name))}"
+
+
+def export_file_path(job_id: str, name: str) -> str:
+    """导出产物在 h3svc 的 ``output/<job>/exports/``，只有这个路由取得到。"""
+    return f"{GENERATIONS}/{quote(str(job_id))}/exports/{quote(str(name))}"
 
 
 # --------------------------------------------------------------------------- #

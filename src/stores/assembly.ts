@@ -22,6 +22,7 @@ import {
   sumPaddedFrames
 } from '@/domain/frames'
 import {
+  RETENTION_ANALYSIS_KEY,
   SUBJECT_DEFINITIONS_KEY,
   composeSegmentText,
   deriveFields,
@@ -1021,12 +1022,13 @@ export const useAssemblyStore = defineStore('assembly', () => {
       const frames = sumPaddedFrames(material.beats, settings, pad)
 
       /*
-       * 主体定义不归段落所有 —— 它整段都是从主体自己的词条拼出来的
-       * （名字 / 长相 / 服装 / 音色 + 本段谁真开口）。
+       * 主体定义与留存分析不归段落所有 —— 它们整段都是从主体自己的词条
+       * （名字 / 长相 / 服装 / 音色）与本段出场镜头拼出来的。
        *
        * 所以两侧都按**当前**主体词条重拼，不认段里存的那一份：
        *   · 改完主体英文，各段的英文定义立刻跟着变，不用回去逐段重译；
-       *   · ④ 本地化只需要翻主体那四个词条，不必每段再翻同一句话几百遍。
+       *   · ④ 本地化只需要翻主体那四个词条，不必每段再翻同一句话几百遍；
+       *   · 官方 retention 语法改过之后，旧存稿也能被重拼成合规的写法。
        * 人手动改过这一侧（by === 'user'）的段除外 —— 那是显式覆盖。
        */
       const pairBag = fieldPairs.value[x.group.id] ?? {}
@@ -1034,10 +1036,10 @@ export const useAssemblyStore = defineStore('assembly', () => {
         Object.entries(pairBag)
           .filter(([, pair]) => pair?.[lang]?.by === 'user')
           .map(([key]) => key)
-      const FIXED = [SUBJECT_DEFINITIONS_KEY]
+      const FIXED = [SUBJECT_DEFINITIONS_KEY, RETENTION_ANALYSIS_KEY]
 
       /*
-       * 派生字段要按语言各算一遍：主体名、留人分析里的称呼都取词条，
+       * 派生字段要按语言各算一遍：主体名、留存分析里的称呼都取词条，
        * 中英两份不可能是同一串字。两份都从同一段内容算出，所以天然同步。
        */
       const derivedZh = deriveFields(

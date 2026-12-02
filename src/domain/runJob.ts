@@ -34,6 +34,13 @@ export interface RunProgress {
   segmentsDone: number
   /** 还剩几段 */
   remainingSegments: number
+  /**
+   * 眼下真正占着卡在采样的段号（1 起）。
+   *
+   * 多卡波前时三段同时在采样，`segment` 这个单值说不清，后端会把它置 0，
+   * 并行宽度只能靠这个集合表达。
+   */
+  activeSegments: number[]
   /** 当前段采样：第几步 / 共几步 */
   step: number
   stepTotal: number
@@ -143,6 +150,7 @@ export function emptyProgress(): RunProgress {
     segmentTotal: 0,
     segmentsDone: 0,
     remainingSegments: 0,
+    activeSegments: [],
     step: 0,
     stepTotal: 0,
     timelineSegment: '',

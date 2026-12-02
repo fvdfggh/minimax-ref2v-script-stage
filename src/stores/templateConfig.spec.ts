@@ -1,18 +1,16 @@
 /**
- * 全局模板改造的回归测试。
+ * 单级模板回归测试。
  *
- * 现在一份模板 = 节点参数 + 统一运行参数，全局共享、跨集复用。
- * 最容易出错的是「切模板把别的集的配置一起改了」—— 这类问题跑起来不报错，
- * 只是另一集的 seed / 步数悄悄变了，所以在这里锁死。
+ * 全局只有一份模板（节点参数 + 统一运行参数）；每集在它上面改的东西先进
+ * 这一集的草稿 —— 不点「保存模板」，全局模板和别的集都不动；点了才写回。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { setDbImpl, setKvImpl } from '@/db'
 import { createMemoryDb, createMemoryKv } from '@/db/memory'
 import { useWorkflowStore } from './workflow'
-import { useRunStore } from './run'
 
-describe('全局模板：节点参数 + 统一运行参数', () => {
+describe('单级模板：全局模板 + 每集草稿', () => {
   beforeEach(() => {
     setDbImpl(createMemoryDb())
     setKvImpl(createMemoryKv())
@@ -39,29 +37,84 @@ describe('全局模板：节点参数 + 统一运行参数', () => {
     expect(b.name).not.toBe(a.name)
   })
 
-  it('一份模板一条运行配置，按集绑定且不串集', () => {
-    const run = useRunStore()
-    run.applyTemplateConfig('ep1', 'tpl1', '模板一', { seed: 7, steps: 12 })
-    const c1 = run.configForEpisode('ep1')
-    expect(c1?.seed).toBe(7)
-    expect(c1?.steps).toBe(12)
-    expect(c1?.templateId).toBe('tpl1')
+  it('每集改参数只落在本集草稿，全局模板不动', async () => {
+    const wf = useWorkflowStore()
+    await wf.load()
+    const t = wf.active!
+    t.config = { seed: 7, steps: 12 }
 
-    // 另一集选同一份模板：复用同一条配置，不新建
-    run.applyTemplateConfig('ep2', 'tpl1', '模板一', { seed: 7, steps: 12 })
-    expect(run.configForEpisode('ep2')?.id).toBe(c1?.id)
+    wf.patchConfig('ep1', { seed: 99 })
+    wf.setValue('ep1', 'VAELoader#0', 'vae_name', 'b.safetensors')
 
-    // 第一集改选模板二：只影响第一集
-    run.applyTemplateConfig('ep1', 'tpl2', '模板二', { seed: 99 })
-    const c2 = run.configForEpisode('ep1')
-    expect(c2?.seed).toBe(99)
-    expect(c2?.id).not.toBe(c1?.id)
-    expect(run.configForEpisode('ep2')?.seed).toBe(7)
+    // 本集生效值 = 全局 + 草稿
+    expect(wf.effectiveFor('ep1')?.config?.seed).toBe(99)
+    expect(wf.effectiveFor('ep1')?.config?.steps).toBe(12)
+    expect(wf.effectiveFor('ep1')?.values['VAELoader#0.vae_name']).toBe('b.safetensors')
+    // 全局模板与另一集都还是原值
+    expect(wf.masterOf()?.config?.seed).toBe(7)
+    expect(wf.masterOf()?.values['VAELoader#0.vae_name']).toBeUndefined()
+    expect(wf.effectiveFor('ep2')?.config?.seed).toBe(7)
+    expect(wf.hasDraft('ep1')).toBe(true)
   })
 
-  it('老模板没有 config 时不动这一集的运行参数', () => {
-    const run = useRunStore()
-    run.applyTemplateConfig('ep1', 'tpl-old', '老模板', null)
-    expect(run.configForEpisode('ep1')).toBeNull()
+  it('点保存模板才把本集整份写回全局，并清掉草稿', async () => {
+    const wf = useWorkflowStore()
+    await wf.load()
+    const t = wf.active!
+    t.config = { seed: 7, steps: 12 }
+
+    wf.patchConfig('ep1', { seed: 99 })
+    wf.setValue('ep1', 'VAELoader#0', 'vae_name', 'b.safetensors')
+    expect(wf.saveDraftToTemplate('ep1')).toBe(true)
+
+    expect(wf.masterOf()?.config?.seed).toBe(99)
+    expect(wf.masterOf()?.config?.steps).toBe(12)
+    expect(wf.masterOf()?.values['VAELoader#0.vae_name']).toBe('b.safetensors')
+    expect(wf.hasDraft('ep1')).toBe(false)
+    // 保存后别的集跟随新全局值
+    expect(wf.effectiveFor('ep2')?.config?.seed).toBe(99)
+  })
+
+  it('丢弃草稿就重新跟随全局模板', async () => {
+    const wf = useWorkflowStore()
+    await wf.load()
+    wf.active!.config = { seed: 7 }
+
+    wf.patchConfig('ep1', { seed: 99 })
+    expect(wf.effectiveFor('ep1')?.config?.seed).toBe(99)
+
+    wf.resetDraft('ep1')
+    expect(wf.hasDraft('ep1')).toBe(false)
+    expect(wf.effectiveFor('ep1')?.config?.seed).toBe(7)
+    expect(wf.masterOf()?.config?.seed).toBe(7)
+  })
+
+  it('新建模板沿用当前工作流的 api，参数回到该工作流的默认值', () => {
+    const wf = useWorkflowStore()
+    const api = { '1': { class_type: 'KSampler', inputs: { steps: 20 } } }
+    const t = wf.create('新模板', api)
+
+    expect(t.api).toEqual(api)
+    expect(t.values['KSampler#0.steps']).toBe(20)
+    expect(wf.activeId).toBe(t.id)
+    expect(wf.templates.map((x) => x.id)).toContain(t.id)
+  })
+
+  it('复制保留整份参数；删除后回落到剩下的第一份', () => {
+    const wf = useWorkflowStore()
+    const a = wf.create('A')
+    a.config = { seed: 7 }
+
+    const b = wf.duplicate(a.id)!
+    expect(b.config).toEqual({ seed: 7 })
+    expect(b.name).toContain('副本')
+
+    wf.remove(b.id)
+    expect(wf.templates.some((t) => t.id === b.id)).toBe(false)
+    expect(wf.activeId).toBe(a.id)
+
+    wf.remove(a.id)
+    expect(wf.templates.length).toBe(0)
+    expect(wf.activeId).toBe(null)
   })
 })

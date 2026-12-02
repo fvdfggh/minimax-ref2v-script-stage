@@ -37,6 +37,11 @@ export interface RunJobLike {
     segmentTotal: number
     /** 已完成几段 */
     segmentsDone?: number
+    /**
+     * 眼下真正占着卡在采样的段号（1 起）。多卡波前时是三段同时在跑，
+     * 这时候 `segment` 会被后端置 0，并行宽度只在这个集合里。
+     */
+    activeSegments?: number[]
     /** 当前段采样到第几步 / 共几步 */
     step?: number
     stepTotal?: number
@@ -86,14 +91,26 @@ export function percentOf(job: Pick<RunJobLike, 'progress'>): number {
   return Math.max(0, Math.min(100, Math.round((value / max) * 100)))
 }
 
+/** 眼下在采样的段号（1 起，已去重排序）。空 = 没有段占着卡 */
+export function activeSegmentsOf(p: { activeSegments?: number[] }): number[] {
+  const raw = p.activeSegments
+  if (!Array.isArray(raw)) return []
+  return Array.from(new Set(raw.filter((v) => Number.isFinite(v) && v > 0))).sort((a, b) => a - b)
+}
+
 /**
  * 阶段一句话：`第 3/12 段` 优先于 phaseLabel，再退到排队文案。
  *
  * 顺序不能反：phaseLabel 是节点自报的（"KSampler"），段号才是用户能对上
  * 时间线的东西；已经在跑第几段却显示一个节点名，等于没说。
+ *
+ * 多卡波前时三段同时采样，写「第 3/12 段」是假话 —— 这时候报 `3 段并行`，
+ * 具体是哪三段交给 countsText，别在这里挑一个段号冒充「当前段」。
  */
 export function phaseText(job: Pick<RunJobLike, 'status' | 'progress'>): string {
   const p = job.progress
+  const active = activeSegmentsOf(p)
+  if (active.length > 1) return `${active.length} 段并行`
   if (p.segment) {
     return `第 ${p.segment}/${p.segmentTotal || '?'} 段`
   }
@@ -142,11 +159,18 @@ export function stageText(job: Pick<RunJobLike, 'progress'>): string {
  * 个数一句话：`第 2/4 段 · 已完成 1 段 · 采样 12/30 步 · 还剩 2 段`。
  *
  * 段/步是用户能对上时间线的唯一坐标，比任何节点名都有用；只拼有的项。
+ * 多卡波前时改成 `3 段并行（第 1/3/5 段）`：三个段同时在采样，
+ * 只报一个「第几段」等于把另外两段藏了。
  */
 export function countsText(job: Pick<RunJobLike, 'progress'>): string {
   const p = job.progress
   const parts: string[] = []
-  if (p.segment) parts.push(`第 ${p.segment}/${p.segmentTotal || '?'} 段`)
+  const active = activeSegmentsOf(p)
+  if (active.length > 1) {
+    parts.push(`${active.length} 段并行（第 ${active.join('/')} 段）`)
+  } else if (p.segment) {
+    parts.push(`第 ${p.segment}/${p.segmentTotal || '?'} 段`)
+  }
   if (p.segmentsDone) parts.push(`已完成 ${p.segmentsDone} 段`)
   if (p.step) parts.push(`采样 ${p.step}/${p.stepTotal || '?'} 步`)
   if (p.remainingSegments) parts.push(`还剩 ${p.remainingSegments} 段`)

@@ -41,7 +41,7 @@ export const FIELD_GROUP_RULES: FieldGroupRule[] = [
   {
     id: 'narrative',
     label: '叙事',
-    hint: '这一段发生了什么、为什么留人',
+    hint: '这一段发生了什么；主体与参考图怎么保留',
     tone: 'violet',
     test: /summary|retention|narrative|story|plot|beat/i
   },
